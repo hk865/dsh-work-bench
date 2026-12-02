@@ -15,7 +15,7 @@
     # M2: .workbench/ plaintext knowledge files, formal vs observed diff, SQLite FTS5 & gitBlobId staleness
     - id: dsh-workbench-graph
       name: './packages/workbench-graph/dist/index.js'
-      disabled: true
+      disabled: false
 
     # M3: Role presets (Secretary/Advisor/Scribe/Reviewer), Epic DAG, read-only Ask, safepoint Intervene
     - id: dsh-workbench-roles-epic
