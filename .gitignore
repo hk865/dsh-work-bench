@@ -1,0 +1,11 @@
+node_modules/
+dist/
+lib/
+.turbo/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.DS_Store
+coverage/

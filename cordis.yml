@@ -1,0 +1,29 @@
+# Declarative Cordis Assembly Reference for dsh-workbench
+#
+# IMPORTANT DSH RUNTIME BEHAVIOR (verified in refs/deepseek-harness):
+#   `apps/cli/src/profile-boot.ts` overwrites `$DSH_HOME/profiles/<name>/cordis.yml`
+#   to `[]` on every boot and composes active configuration from:
+#     1. Ordered `dsh.bundle.patch` files (`./cordis.patch.yml` in this repo's package.json)
+#     2. `$DSH_HOME/profiles/<name>/cordis.patch.yml`
+#     3. `$DSH_HOME/cordis.patch.yml`
+#     4. `--patch <path>` CLI overlays
+#
+# Use `./cordis.patch.yml` as the active DSH bundle patch (or pass `--patch ./cordis.yml`
+# after ensuring workspace dependencies are installed and built).
+
+- insert:
+    - id: dsh-workbench-code-analysis
+      name: './packages/code-analysis/dist/index.js'
+      disabled: true
+    - id: dsh-workbench-graph
+      name: './packages/workbench-graph/dist/index.js'
+      disabled: true
+    - id: dsh-workbench-roles-epic
+      name: './packages/roles-epic/dist/index.js'
+      disabled: true
+    - id: dsh-workbench-quality-gate
+      name: './packages/quality-gate/dist/index.js'
+      disabled: true
+    - id: dsh-workbench-ui
+      name: './packages/workbench-ui/dist/index.js'
+      disabled: true

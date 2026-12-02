@@ -1,0 +1,33 @@
+# DSH Bundle Patch for dsh-workbench (loaded via package.json#dsh.bundle.patch)
+#
+# In DeepSeek Harness, bundles declare their Cordis entries in `cordis.patch.yml`
+# using `- insert:` with relative entry paths anchored to this file's directory
+# (see `anchorInsertedPluginNames` in `refs/deepseek-harness/packages/boot/app-boot/src/index.ts`).
+#
+# All 5 plugins start `disabled: true` in M0 and are enabled progressively across M1–M4.
+
+- insert:
+    # M1: Multi-language read-only static analysis, Git capture, and duplicate candidate detection
+    - id: dsh-workbench-code-analysis
+      name: './packages/code-analysis/dist/index.js'
+      disabled: true
+
+    # M2: .workbench/ plaintext knowledge files, formal vs observed diff, SQLite FTS5 & gitBlobId staleness
+    - id: dsh-workbench-graph
+      name: './packages/workbench-graph/dist/index.js'
+      disabled: true
+
+    # M3: Role presets (Secretary/Advisor/Scribe/Reviewer), Epic DAG, read-only Ask, safepoint Intervene
+    - id: dsh-workbench-roles-epic
+      name: './packages/roles-epic/dist/index.js'
+      disabled: true
+
+    # M3: Pre-PR deterministic quality gate (tools/pre-execute + tools.guard), raw stderr retry, K3 side-effect check
+    - id: dsh-workbench-quality-gate
+      name: './packages/quality-gate/dist/index.js'
+      disabled: true
+
+    # M4: Minimal dark-gray SPA (kit.css tokens + dual-graph grid tree) + /workbench aggregated API & SSE
+    - id: dsh-workbench-ui
+      name: './packages/workbench-ui/dist/index.js'
+      disabled: true
