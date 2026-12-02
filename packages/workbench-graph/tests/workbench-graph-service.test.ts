@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  SqlCodeIndexStore,
   WORKBENCH_SCHEMA_VERSION,
   WorkbenchGraphService,
   encodeNoteFile,
@@ -86,18 +87,19 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     expect(rowSchema.v).toBe('11');
     expect(rowWb.v).toBe(String(WORKBENCH_SCHEMA_VERSION));
 
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workbench_%' ORDER BY name")
-      .all() as Array<{ name: string }>;
-    expect(tables.map(t => t.name)).toEqual(
-      expect.arrayContaining([
-        'workbench_arch_snapshots',
-        'workbench_epics',
-        'workbench_gate_runs',
-        'workbench_knowledge_files',
-        'workbench_notes_fts',
-      ]),
-    );
+    const logicalTables = (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workbench_%' AND name NOT LIKE 'workbench_notes_fts_%' ORDER BY name")
+        .all() as Array<{ name: string }>
+    ).map(t => t.name);
+    expect(logicalTables).toEqual([
+      'workbench_arch_snapshots',
+      'workbench_code_files',
+      'workbench_epics',
+      'workbench_gate_runs',
+      'workbench_knowledge_files',
+      'workbench_notes_fts',
+    ]);
   });
 
   it('tracks clean writes, flags external edits via gitBlobId, ignores .workbench/local, and searches FTS5 trigram', async () => {
@@ -343,7 +345,9 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
       ensureWorkbenchSchema(v1Store);
 
       expect((v1Db.prepare('SELECT v FROM kv WHERE k = ?').get('schema') as { v: string }).v).toBe('11');
-      expect((v1Db.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v: string }).v).toBe('2');
+      expect((v1Db.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v: string }).v).toBe(
+        String(WORKBENCH_SCHEMA_VERSION),
+      );
 
       const uniqueRow = v1Db
         .prepare('SELECT doc_id, entity_id, verify_state, verify_reason FROM workbench_knowledge_files WHERE path = ?')
@@ -630,4 +634,118 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     expect((await graph.find(repo, 'RaceWinnerNewTopic', { kind: 'note' })).hits).toHaveLength(1);
     expect((await graph.find(repo, 'RaceExternalDisk', { kind: 'note' })).hits).toHaveLength(0);
   }, 20_000);
+
+  it('guards against schema v4 downgrade, preserves v2->v3 doc_id/FTS rows, and enforces SqlCodeIndexStore optimistic concurrency & size cap', () => {
+    const futureDb = new DatabaseSync(':memory:');
+    try {
+      futureDb.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);');
+      futureDb.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run('workbench-schema', '4');
+      expect(() => ensureWorkbenchSchema(wrapDatabaseSync(futureDb))).toThrow(/newer than supported/i);
+      expect((futureDb.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v: string }).v).toBe('4');
+    } finally {
+      futureDb.close();
+    }
+
+    // v2 -> v3 preserves doc_id & FTS.rowid identically
+    const v2Db = new DatabaseSync(':memory:');
+    try {
+      v2Db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);');
+      v2Db.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run('workbench-schema', '2');
+      v2Db.exec(`
+        CREATE TABLE workbench_knowledge_files (
+          doc_id        INTEGER PRIMARY KEY,
+          repo_key      TEXT NOT NULL,
+          line_ref      TEXT NOT NULL,
+          path          TEXT NOT NULL,
+          kind          TEXT NOT NULL,
+          blob_sha      TEXT NOT NULL,
+          verify_state  TEXT,
+          verify_reason TEXT,
+          meta_json     TEXT NOT NULL DEFAULT '{}',
+          updated_at    TEXT NOT NULL,
+          entity_id     TEXT,
+          codec_rev     INTEGER NOT NULL DEFAULT 0,
+          write_rev     INTEGER NOT NULL DEFAULT 0,
+          UNIQUE (repo_key, line_ref, path)
+        );
+        CREATE VIRTUAL TABLE workbench_notes_fts USING fts5(
+          repo_key UNINDEXED,
+          note_id UNINDEXED,
+          anchor,
+          topic,
+          conclusion,
+          body,
+          tokenize = 'trigram'
+        );
+      `);
+      v2Db
+        .prepare(
+          `INSERT INTO workbench_knowledge_files
+            (doc_id, repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at, entity_id, codec_rev, write_rev)
+           VALUES (42, 'r1', 'main', '.workbench/notes/core/n.md', 'note', 'sha', NULL, NULL, '{}', '2026-01-01T00:00:00Z', 'n', 2, 1)`,
+        )
+        .run();
+      v2Db
+        .prepare('INSERT INTO workbench_notes_fts (rowid, repo_key, note_id, anchor, topic, conclusion, body) VALUES (42, ?, ?, ?, ?, ?, ?)')
+        .run('r1', 'n', 'module:core', 'PreserveDocId', 'Keep 42', 'Body text');
+
+      ensureWorkbenchSchema(wrapDatabaseSync(v2Db));
+      expect((v2Db.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v: string }).v).toBe('3');
+      expect((v2Db.prepare('SELECT doc_id FROM workbench_knowledge_files').get() as { doc_id: number }).doc_id).toBe(42);
+      expect((v2Db.prepare('SELECT rowid FROM workbench_notes_fts').get() as { rowid: number }).rowid).toBe(42);
+    } finally {
+      v2Db.close();
+    }
+
+    // SqlCodeIndexStore optimistic concurrency, no-op write, size cap, and post-close safety
+    const codeStore = new SqlCodeIndexStore(wrapDatabaseSync(db), { maxRecordBytes: 1024 });
+    const inserted = codeStore.upsertIfUnchanged(
+      {
+        repoKey: 'rk',
+        scopeId: 'sc',
+        path: 'src/a.ts',
+        language: 'typescript',
+        blobAlgo: 'raw-sha256',
+        blobSha: 'sha-1',
+        parserKey: 'ts-nav-v1',
+        coverage: 'full',
+        exact: null,
+        byteSize: 10,
+        nonBlankLines: null,
+        facts: { v: 1, symbols: [{ kind: 'symbol', path: 'src/a.ts', name: 'fnA', symbolKind: 'function', startLine: 1, startColumn: 1, endLine: 1, endColumn: 5 }] },
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      null,
+    );
+    expect(inserted).toBe(true);
+    const read1 = codeStore.getByPath('rk', 'sc', 'src/a.ts');
+    expect(read1?.writeRev).toBe(1);
+
+    // Identical write performs 0 SQL writes
+    const changesBeforeNoop = (db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+    expect(codeStore.upsertIfUnchanged(read1!, 1)).toBe(true);
+    expect((db.prepare('SELECT total_changes() AS c').get() as { c: number }).c).toBe(changesBeforeNoop);
+
+    // Stale expectedWriteRev fails safely without overwriting
+    expect(codeStore.upsertIfUnchanged({ ...read1!, blobSha: 'sha-stale' }, 99)).toBe(false);
+    expect(codeStore.getByPath('rk', 'sc', 'src/a.ts')?.blobSha).toBe('sha-1');
+
+    // Over-budget facts_json skipped cleanly
+    expect(
+      codeStore.upsertIfUnchanged(
+        {
+          ...read1!,
+          path: 'src/huge.ts',
+          facts: { v: 1, symbols: [{ kind: 'symbol', path: 'src/huge.ts', name: 'x'.repeat(2048) }] },
+        },
+        null,
+      ),
+    ).toBe(false);
+    expect(codeStore.getByPath('rk', 'sc', 'src/huge.ts')).toBeNull();
+
+    codeStore.markClosed();
+    expect(codeStore.isOpen()).toBe(false);
+    expect(codeStore.getByPath('rk', 'sc', 'src/a.ts')).toBeNull();
+    expect(codeStore.upsertIfUnchanged(read1!, 1)).toBe(false);
+  });
 });

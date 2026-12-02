@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import { SqlCodeIndexStore } from './code-index-store.js';
 import { resolveSharedSqlStore } from './schema.js';
 import { WorkbenchGraphService } from './service.js';
 import {
@@ -53,18 +54,22 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
     config.dbPath ?? ':memory:',
   );
 
+  const codeIndexStore = new SqlCodeIndexStore(sql.store);
+
   const service = new WorkbenchGraphService({
     store: sql.store,
     resolveCodeAnalysis: () =>
       (ctx as unknown as { get?: (key: string) => unknown }).get?.('codeAnalysis') as
         | CodeAnalysisService
-        | undefined as CodeAnalysisService,
+        | undefined,
   });
 
   const reflect = (ctx as unknown as { reflect: { provide(key: string, val: unknown): void } }).reflect;
   reflect.provide('workbenchGraph', service);
+  reflect.provide('workbenchCodeIndexStore', codeIndexStore);
 
   ctx.effect(() => async () => {
+    codeIndexStore.markClosed();
     await service.close();
     sql.close();
   });
@@ -117,6 +122,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
 }
 
 export * from './schema.js';
+export * from './code-index-store.js';
 export * from './codec.js';
 export * from './formal-diff.js';
 export * from './service.js';

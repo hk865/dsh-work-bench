@@ -1,16 +1,25 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
+import { version as tsVersion } from 'typescript';
 import type { ArchitectureSourceSnapshotV1 } from './contracts/architecture-source.js';
 import type { CoreCallContext } from './contracts/core/call-context.js';
 import { messageOf } from './contracts/error-message.js';
 import type { WorkspaceRef } from './contracts/ledger.js';
 import { PathBoundary } from './path-boundary.js';
 import type { ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
+import {
+  DEFAULT_MAX_RECORD_BYTES,
+  type CodeFileIndexRecord,
+  type CodeIndexStore,
+  type CompactSymbolHit,
+} from './workspace/code-index-store.js';
 import { readContinuationCurrentFile } from './workspace/continuation-diff-reads.js';
 import { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 import { CppSourceIndex } from './workspace/cpp-source-index.js';
 import { createNativeSingleFile, type NativeSingleFilePort, type NativeSymbolV1 } from './workspace/native-single-file.js';
 import type { ProjectSourceAccess } from './workspace/project-source-snapshot.js';
+import { queryScriptPath } from './workspace/script-path.js';
 import { readSourceIdentity } from './workspace/source-identity.js';
 import type {
   DuplicateCandidateV1,
@@ -22,17 +31,21 @@ import type {
   SourceProvider,
   SourceQuery,
   UncommittedFileV1,
+  WorkspaceFile,
   WorkspaceResult,
 } from './workspace/ports.js';
 import { UNCOMMITTED_FILES_MAX_PATHS } from './workspace/ports.js';
 import { navigationItemsOf } from './workspace/single-file-syntax.js';
 import { gitBlobId, pickObjectFormat, readHead, readRef } from './workspace/workspace-change-capture.js';
 import { createWorkspaceAccessFactory } from './workspace/access.js';
+import { WorkingSetCodeIndex } from './workspace/working-set-index.js';
 import {
   DEFAULT_WORKSPACE_LIMITS,
   createWorkspaceTools,
   type WorkspaceToolsHandle,
 } from './workspace/workspace-tools.js';
+
+export type { CompactSymbolHit } from './workspace/code-index-store.js';
 
 export type CodeLanguage = 'typescript' | 'python' | 'cpp';
 export type SymbolOperation = 'symbols' | 'definitions' | 'references' | 'imports' | 'calls';
@@ -43,6 +56,11 @@ export type CodeAnalysisServiceOptions = {
   unitTimeoutMs?: number;
   languageTimeoutMs?: number;
   deniedPrefixes?: readonly string[];
+  codeIndexStore?: CodeIndexStore;
+  resolveCodeIndexStore?: () => CodeIndexStore | undefined;
+  cacheMaxBytes?: number;
+  cacheMaxRecordBytes?: number;
+  disableCache?: boolean;
 };
 
 export type SymbolQueryOptions = {
@@ -55,21 +73,6 @@ export type SymbolQueryOptions = {
   column?: number;
   limit?: number;
   offset?: number;
-};
-
-export type CompactSymbolHit = {
-  kind: SourceHit['kind'];
-  path: string;
-  name?: string;
-  symbolKind?: string;
-  expression?: string;
-  resolution?: 'resolved' | 'static_candidate' | 'unknown';
-  startLine?: number;
-  startColumn?: number;
-  endLine?: number;
-  endColumn?: number;
-  declarationRanges?: { startLine: number; endLine: number }[];
-  targets?: { path: string; line: number; column: number }[];
 };
 
 export type SymbolQueryResult = {
@@ -123,12 +126,32 @@ export type GitBlobInfo = {
 
 type WorkspaceEntry = {
   root: string;
+  scopeId: string;
   workspace: WorkspaceRef;
   boundary: PathBoundary;
   handle: WorkspaceToolsHandle;
   native: NativeSingleFilePort;
   cppIndex: CppSourceIndex;
 };
+
+let cachedPythonScriptDigest: string | null = null;
+function getPythonScriptDigest(): string {
+  if (cachedPythonScriptDigest !== null) return cachedPythonScriptDigest;
+  try {
+    const raw = readFileSync(queryScriptPath('python-source-query.py'));
+    cachedPythonScriptDigest = createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  } catch {
+    cachedPythonScriptDigest = 'unknown';
+  }
+  return cachedPythonScriptDigest;
+}
+
+function scopeIdFor(rootIdentity: string, deniedPrefixes: readonly string[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify({ rootIdentity, denied: [...deniedPrefixes].sort() }))
+    .digest('hex')
+    .slice(0, 24);
+}
 
 const DEFAULT_DIFF_MAX_BYTES = 16 * 1024;
 const PYTHON_EXTS = new Set(['.py', '.pyi']);
@@ -333,9 +356,147 @@ function formatDiffSummary(
 export class CodeAnalysisService {
   private readonly entries = new Map<string, WorkspaceEntry>();
   private readonly deniedPrefixes: readonly string[];
+  private readonly workingSet: WorkingSetCodeIndex;
+  private readonly maxRecordBytes: number;
 
   constructor(private readonly options: CodeAnalysisServiceOptions = {}) {
     this.deniedPrefixes = options.deniedPrefixes ?? WORKSPACE_DENIED_PREFIXES;
+    this.maxRecordBytes = Math.max(1024, options.cacheMaxRecordBytes ?? DEFAULT_MAX_RECORD_BYTES);
+    this.workingSet = new WorkingSetCodeIndex({
+      maxBytes: options.disableCache ? 0 : (options.cacheMaxBytes ?? 16 * 1024 * 1024),
+      maxRecordBytes: this.maxRecordBytes,
+    });
+  }
+
+  getWorkingSetStats(): { entries: number; accountedBytes: number; maxBytes: number; evictions: number } {
+    return this.workingSet.stats();
+  }
+
+  private getActiveCodeIndexStore(): CodeIndexStore | undefined {
+    if (this.options.disableCache) return undefined;
+    const resolved = this.options.resolveCodeIndexStore?.() ?? this.options.codeIndexStore;
+    if (!resolved || !resolved.isOpen()) return undefined;
+    return resolved;
+  }
+
+  private parserKeyFor(language: 'typescript' | 'python', relPath: string): string {
+    const ext = extname(relPath).toLowerCase() || '.none';
+    if (language === 'typescript') {
+      return `ts-nav-v1:${tsVersion}:${ext}`;
+    }
+    const pyBin = this.options.pythonPath ?? '/usr/bin/python3';
+    return `py-ast-v1:${getPythonScriptDigest()}:${pyBin}:${ext}`;
+  }
+
+  private async resolveCachedSingleFileSymbols(
+    entry: WorkspaceEntry,
+    ctx: CoreCallContext,
+    language: 'typescript' | 'python',
+    relPath: string,
+    file: WorkspaceFile,
+  ): Promise<
+    | { status: 'ready'; hits: CompactSymbolHit[] }
+    | { status: 'error'; code: 'unsupported' | 'rejected'; reason: string }
+  > {
+    const cacheEligible = !this.options.disableCache && file.digestBasis === 'raw_bytes';
+    const repoKey = entry.workspace.workspaceId;
+    const scopeId = entry.scopeId;
+    const parserKey = this.parserKeyFor(language, relPath);
+    const storeAtStart = cacheEligible ? this.getActiveCodeIndexStore() : undefined;
+    let observedWriteRev: number | null = null;
+
+    if (cacheEligible) {
+      const lruHit = this.workingSet.getMatching(repoKey, scopeId, relPath, {
+        language,
+        blobAlgo: 'raw-sha256',
+        blobSha: file.digest,
+        parserKey,
+      });
+      if (lruHit && lruHit.coverage === 'full' && Array.isArray(lruHit.facts.symbols)) {
+        return { status: 'ready', hits: lruHit.facts.symbols };
+      }
+
+      if (storeAtStart) {
+        const sqlRow = storeAtStart.getByPath(repoKey, scopeId, relPath);
+        observedWriteRev = sqlRow?.writeRev ?? null;
+        if (
+          sqlRow
+          && sqlRow.language === language
+          && sqlRow.blobAlgo === 'raw-sha256'
+          && sqlRow.blobSha === file.digest
+          && sqlRow.parserKey === parserKey
+          && sqlRow.coverage === 'full'
+          && Array.isArray(sqlRow.facts.symbols)
+        ) {
+          this.workingSet.put(sqlRow);
+          return { status: 'ready', hits: sqlRow.facts.symbols };
+        }
+      }
+    }
+
+    let hits: CompactSymbolHit[] = [];
+    if (language === 'typescript') {
+      const nav = navigationItemsOf(relPath, file.content);
+      hits = nav.map(item => ({
+        kind: 'symbol',
+        path: relPath,
+        name: item.name,
+        symbolKind: item.kind,
+        startLine: item.start.line,
+        startColumn: item.start.column,
+        endLine: item.end.line,
+        endColumn: item.end.column,
+        declarationRanges: item.declarationRanges,
+      }));
+    } else {
+      const lookup = await entry.native.lookup(ctx, {
+        language: 'python',
+        path: relPath,
+        text: file.content,
+        digest: file.digest,
+        mode: 'read',
+      });
+      if (lookup.status !== 'parsed') {
+        return {
+          status: 'error',
+          code: lookup.status === 'unsupported' ? 'unsupported' : 'rejected',
+          reason: lookup.status === 'syntax_error'
+            ? `Python syntax error at line ${lookup.line}: ${lookup.message}`
+            : lookup.status === 'unavailable'
+              ? lookup.reason
+              : 'Python single-file lookup unsupported',
+        };
+      }
+      hits = nativeSymbolsToHits(relPath, lookup.symbols);
+    }
+
+    if (cacheEligible) {
+      const record: CodeFileIndexRecord = {
+        repoKey,
+        scopeId,
+        path: relPath,
+        language,
+        blobAlgo: 'raw-sha256',
+        blobSha: file.digest,
+        parserKey,
+        coverage: 'full',
+        exact: null,
+        byteSize: file.sizeBytes,
+        nonBlankLines: null,
+        facts: { v: 1, symbols: hits },
+        updatedAt: new Date().toISOString(),
+      };
+      const encodedBytes = Buffer.byteLength(JSON.stringify(record.facts), 'utf8');
+      if (encodedBytes <= this.maxRecordBytes) {
+        this.workingSet.put(record, encodedBytes);
+        const storeAtPublish = this.getActiveCodeIndexStore();
+        if (storeAtStart && storeAtPublish && storeAtPublish.isOpen() && storeAtPublish.instanceId === storeAtStart.instanceId) {
+          storeAtPublish.upsertIfUnchanged(record, observedWriteRev);
+        }
+      }
+    }
+
+    return { status: 'ready', hits };
   }
 
   private async ensureWorkspace(workspaceRoot: string): Promise<WorkspaceEntry> {
@@ -400,7 +561,15 @@ export class CodeAnalysisService {
       ...(this.options.pythonPath ? { pythonPath: this.options.pythonPath } : {}),
       ...(this.options.cppLibraryPath ? { libraryPath: this.options.cppLibraryPath } : {}),
     });
-    const entry: WorkspaceEntry = { root: resolvedRoot, workspace, boundary, handle, native, cppIndex };
+    const entry: WorkspaceEntry = {
+      root: resolvedRoot,
+      scopeId: scopeIdFor(boundary.identity, this.deniedPrefixes),
+      workspace,
+      boundary,
+      handle,
+      native,
+      cppIndex,
+    };
     this.entries.set(resolvedRoot, entry);
     return entry;
   }
@@ -479,18 +648,12 @@ export class CodeAnalysisService {
         failedFiles += 1;
         continue;
       }
-      const lookup = await entry.native.lookup(ctx, {
-        language: 'python',
-        path: relPath,
-        text: fileRes.value.content,
-        digest: fileRes.value.digest,
-        mode: 'read',
-      });
-      if (lookup.status === 'parsed') {
-        hits.push(...nativeSymbolsToHits(relPath, lookup.symbols));
+      const resolved = await this.resolveCachedSingleFileSymbols(entry, ctx, 'python', relPath, fileRes.value);
+      if (resolved.status === 'ready') {
+        hits.push(...resolved.hits);
       } else if (opts.path) {
         return {
-          status: lookup.status === 'unsupported' ? 'unsupported' : 'rejected',
+          status: resolved.code,
           language: 'python',
           operation: 'symbols',
           engine: 'python-ast',
@@ -499,11 +662,7 @@ export class CodeAnalysisService {
           nextOffset: null,
           totalMatched: 0,
           items: [],
-          reason: lookup.status === 'syntax_error'
-            ? `Python syntax error at line ${lookup.line}: ${lookup.message}`
-            : lookup.status === 'unavailable'
-              ? lookup.reason
-              : 'Python single-file lookup unsupported',
+          reason: resolved.reason,
         };
       } else {
         failedFiles += 1;
@@ -580,18 +739,22 @@ export class CodeAnalysisService {
     const engine = language === 'typescript' ? 'typescript-syntactic' : 'libclang-single-file';
     let exact: boolean | undefined;
     if (language === 'typescript') {
-      const nav = navigationItemsOf(relPath, fileRes.value.content);
-      hits = nav.map(item => ({
-        kind: 'symbol',
-        path: relPath,
-        name: item.name,
-        symbolKind: item.kind,
-        startLine: item.start.line,
-        startColumn: item.start.column,
-        endLine: item.end.line,
-        endColumn: item.end.column,
-        declarationRanges: item.declarationRanges,
-      }));
+      const resolved = await this.resolveCachedSingleFileSymbols(entry, ctx, 'typescript', relPath, fileRes.value);
+      if (resolved.status !== 'ready') {
+        return {
+          status: resolved.code,
+          language: 'typescript',
+          operation: 'symbols',
+          engine,
+          complete: false,
+          hasMore: false,
+          nextOffset: null,
+          totalMatched: 0,
+          items: [],
+          reason: resolved.reason,
+        };
+      }
+      hits = resolved.hits;
     } else {
       const lookup = await entry.native.lookup(ctx, {
         language: 'cpp',
@@ -1050,9 +1213,10 @@ export class CodeAnalysisService {
   }
 
   /**
-   * Release all cached workspace handles and shut down resident Python / libclang analyzers.
+   * Release all cached workspace handles, clear in-memory working-set cache, and shut down resident Python / libclang analyzers.
    */
   async close(): Promise<void> {
+    this.workingSet.clear();
     const closing = [...this.entries.values()].map(async entry => {
       await Promise.allSettled([entry.native.close(), entry.handle.close()]);
     });

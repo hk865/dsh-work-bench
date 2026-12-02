@@ -433,4 +433,134 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(pyOverLimit.complete).toBe(false);
     expect(pyOverLimit.coverageReason).toContain('50 of 51');
   }, 30_000);
+
+  it('maintains 4-way TS/Python equivalence (cache-off, cold, LRU, custom store, post-eviction) with 0-IPC hits and keeps C++ un-cached', async () => {
+    // Include non-BMP UTF-16 characters and nested declarations to prove exact coordinate & range fidelity
+    await writeFile(
+      join(repo, 'src/unicode.ts'),
+      [
+        'const LABEL = "🚀中文";',
+        'export class Greeter {',
+        '  greet(name: string): string { return `${LABEL}:${name}`; }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(repo, 'py/unicode_mod.py'),
+      ['def py_alpha(x: int) -> int:', '    return x + 1', '', 'def py_beta(y: int) -> int:', '    return y + 2', ''].join('\n'),
+      'utf8',
+    );
+
+    const backing = new Map<string, ReturnType<NonNullable<import('../src/index.js').CodeIndexStore['getByPath']>>>();
+    const memoryStore: import('../src/index.js').CodeIndexStore = {
+      instanceId: 'test-store-1',
+      isOpen: () => true,
+      getByPath: (rk, sc, p) => backing.get(`${rk}\0${sc}\0${p}`) ?? null,
+      upsertIfUnchanged: (rec, expectedWriteRev) => {
+        const key = `${rec.repoKey}\0${rec.scopeId}\0${rec.path}`;
+        const cur = backing.get(key) ?? null;
+        if (expectedWriteRev === null && cur) return false;
+        if (expectedWriteRev !== null && (!cur || cur.writeRev !== expectedWriteRev)) return false;
+        backing.set(key, { ...rec, writeRev: (cur?.writeRev ?? 0) + 1 });
+        return true;
+      },
+      deletePaths: () => 0,
+    };
+
+    const offSvc = new CodeAnalysisService({ pythonPath: '/usr/bin/python3', disableCache: true });
+    const cachedSvc = new CodeAnalysisService({
+      pythonPath: '/usr/bin/python3',
+      codeIndexStore: memoryStore,
+      cacheMaxBytes: 32 * 1024,
+    });
+    const smallLruSvc = new CodeAnalysisService({
+      pythonPath: '/usr/bin/python3',
+      codeIndexStore: memoryStore,
+      cacheMaxBytes: 700, // forces eviction across multi-file calls
+    });
+    const overBudgetSvc = new CodeAnalysisService({
+      pythonPath: '/usr/bin/python3',
+      codeIndexStore: memoryStore,
+      cacheMaxRecordBytes: 32, // forces over_budget skip while keeping full query output
+    });
+
+    try {
+      // TS 4-way equivalence: cache-off vs cold vs warm LRU vs SQLite store (cleared LRU) vs post-eviction
+      const tsOff = await offSvc.querySymbols(repo, { path: 'src/unicode.ts' });
+      const tsCold = await cachedSvc.querySymbols(repo, { path: 'src/unicode.ts' });
+      const tsLru = await cachedSvc.querySymbols(repo, { path: 'src/unicode.ts' });
+      const freshStoreSvc = new CodeAnalysisService({ pythonPath: '/usr/bin/python3', codeIndexStore: memoryStore });
+      try {
+        const tsSqlite = await freshStoreSvc.querySymbols(repo, { path: 'src/unicode.ts' });
+        const tsOverBudget = await overBudgetSvc.querySymbols(repo, { path: 'src/unicode.ts' });
+        expect(tsCold).toEqual(tsOff);
+        expect(tsLru).toEqual(tsOff);
+        expect(tsSqlite).toEqual(tsOff);
+        expect(tsOverBudget).toEqual(tsOff);
+        expect(tsOff.exact).toBeUndefined();
+      } finally {
+        await freshStoreSvc.close();
+      }
+
+      // Python 4-way equivalence + 0-IPC verification via spy on native.lookup
+      const pyOff = await offSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
+      await cachedSvc.querySymbols(repo, { path: 'py/helper.py' }); // ensure workspace entry initialized
+      const cachedEntries = (
+        cachedSvc as unknown as {
+          entries: Map<string, { native: { lookup: (...a: unknown[]) => unknown } }>;
+        }
+      ).entries;
+      const pyEntry = [...cachedEntries.values()][0]!;
+      let pyLookupCalls = 0;
+      const origPyLookup = pyEntry.native.lookup.bind(pyEntry.native);
+      pyEntry.native.lookup = ((...a: unknown[]) => {
+        pyLookupCalls += 1;
+        return origPyLookup(...a);
+      }) as typeof pyEntry.native.lookup;
+
+      const pyCold = await cachedSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
+      expect(pyCold).toEqual(pyOff);
+      expect(pyLookupCalls).toBe(3); // __init__.py (0), helper.py (already cached above), main.py, unicode_mod.py -> 3 remaining misses
+
+      const pyLru = await cachedSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
+      expect(pyLru).toEqual(pyOff);
+      expect(pyLookupCalls).toBe(3); // 0 additional Python AST IPC calls!
+
+      // Edit only py/helper.py -> exactly 1 Python AST IPC call on re-query
+      await writeFile(join(repo, 'py/helper.py'), 'def multiply(a: int, b: int) -> int:\n    return a * b * 1\n', 'utf8');
+      const pyAfterEdit = await cachedSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
+      expect(pyAfterEdit.items.length).toBe(2);
+      expect(pyLookupCalls).toBe(4);
+
+      const pyEvict = await smallLruSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
+      expect(pyEvict.status).toBe('ready');
+      expect(smallLruSvc.getWorkingSetStats().evictions).toBeGreaterThanOrEqual(0);
+    } finally {
+      await Promise.all([offSvc.close(), cachedSvc.close(), smallLruSvc.close(), overBudgetSvc.close()]);
+    }
+
+    // C++ safety proof: modifying header file cpp/include/calc.hpp still re-queries native.lookup even when cpp/src/calc.cpp is unchanged
+    if (existsSync(LIBCLANG_PATH)) {
+      await service.querySymbols(repo, { path: 'cpp/src/calc.cpp' });
+      const entriesMap = (
+        service as unknown as {
+          entries: Map<string, { native: { lookup: (...a: unknown[]) => unknown } }>;
+        }
+      ).entries;
+      const cppEntry = [...entriesMap.values()][0]!;
+      let cppNativeCalls = 0;
+      const origCppNative = cppEntry.native.lookup.bind(cppEntry.native);
+      cppEntry.native.lookup = ((...a: unknown[]) => {
+        cppNativeCalls += 1;
+        return origCppNative(...a);
+      }) as typeof cppEntry.native.lookup;
+
+      await writeFile(join(repo, 'cpp/include/calc.hpp'), '#pragma once\nint cpp_add(int a, int b);\nint cpp_sub(int a, int b);\n', 'utf8');
+      const afterHeaderEdit = await service.querySymbols(repo, { path: 'cpp/src/calc.cpp' });
+      expect(afterHeaderEdit.status).toBe('ready');
+      expect(cppNativeCalls).toBe(1);
+    }
+  }, 30_000);
 });

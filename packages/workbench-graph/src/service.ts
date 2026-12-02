@@ -156,7 +156,7 @@ export interface BootstrapArchitectureResult {
 
 export interface WorkbenchGraphServiceOptions {
   store: WorkbenchSqlStore;
-  resolveCodeAnalysis?: () => CodeAnalysisService;
+  resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   defaultLineRef?: string;
 }
 
@@ -538,7 +538,7 @@ async function writeFileAtomicUnderRoot(root: string, relPath: string, bytes: Ui
  */
 export class WorkbenchGraphService {
   private readonly store: WorkbenchSqlStore;
-  private readonly resolveCodeAnalysis?: () => CodeAnalysisService;
+  private readonly resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   private ownedCodeAnalysis: CodeAnalysisService | null = null;
   private readonly defaultLineRef: string;
 

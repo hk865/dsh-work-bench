@@ -7,11 +7,13 @@ import {
   type DshAgentLike,
   type DshToolRunContext,
 } from './tools.js';
+import type { CodeIndexStore } from './workspace/code-index-store.js';
 import { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     codeAnalysis: CodeAnalysisService;
+    workbenchCodeIndexStore?: CodeIndexStore;
   }
 }
 
@@ -48,9 +50,11 @@ function resolveAgentWorkspaceRoot(
 }
 
 export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void {
+  const ctxLike = ctx as unknown as { get?: (key: string) => unknown };
   const service = new CodeAnalysisService({
     ...(config.pythonPath ? { pythonPath: config.pythonPath } : {}),
     ...(config.cppLibraryPath ? { cppLibraryPath: config.cppLibraryPath } : {}),
+    resolveCodeIndexStore: () => ctxLike.get?.('workbenchCodeIndexStore') as CodeIndexStore | undefined,
   });
 
   const reflect = (ctx as unknown as { reflect: { provide(key: string, val: unknown): void } }).reflect;
@@ -111,6 +115,20 @@ export {
   type DshToolRegistryLike,
   type DshToolRunContext,
 } from './tools.js';
+export {
+  CODE_FACTS_VERSION,
+  DEFAULT_MAX_RECORD_BYTES,
+  validateCodeFileFactsV1,
+  type CodeFileFactsV1,
+  type CodeFileIndexRecord,
+  type CodeIndexCoverage,
+  type CodeIndexLanguage,
+  type CodeIndexStore,
+} from './workspace/code-index-store.js';
+export {
+  WorkingSetCodeIndex,
+  type WorkingSetCodeIndexOptions,
+} from './workspace/working-set-index.js';
 export { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 export type { ProjectFileGraphNodeV1, ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
 export type {

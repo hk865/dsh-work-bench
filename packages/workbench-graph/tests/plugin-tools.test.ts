@@ -153,4 +153,33 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
       expect(await provider()).toContain('.workbench/architecture.json');
     }
   }, 20_000);
+
+  it('wires workbenchCodeIndexStore regardless of plugin load order and handles hot unload safely', async () => {
+    const revCtx = new Context();
+    // Reverse order: load workbench-graph FIRST, then code-analysis
+    const fGraph = await revCtx.plugin(workbenchGraphPlugin, { dbPath: ':memory:' });
+    const fCode = await revCtx.plugin(codeAnalysisPlugin, { pythonPath: '/usr/bin/python3' });
+    let graphDisposed = false;
+    try {
+      const sym1 = await revCtx.codeAnalysis.querySymbols(repo, { path: 'src/index.ts' });
+      expect(sym1.status).toBe('ready');
+      expect(sym1.items.some(i => i.name === 'bootWorkbench')).toBe(true);
+
+      const store = revCtx.workbenchGraph.getSqlStore();
+      const rowCount = (store.db.prepare('SELECT COUNT(*) AS cnt FROM workbench_code_files').get() as { cnt: number }).cnt;
+      expect(rowCount).toBe(1);
+
+      // Hot-unload workbench-graph while code-analysis remains alive
+      await fGraph.dispose();
+      graphDisposed = true;
+      const symAfterUnload = await revCtx.codeAnalysis.querySymbols(repo, { path: 'src/index.ts' });
+      expect(symAfterUnload.status).toBe('ready');
+      expect(symAfterUnload.items.some(i => i.name === 'bootWorkbench')).toBe(true);
+    } finally {
+      await fCode.dispose();
+      if (!graphDisposed) {
+        await fGraph.dispose();
+      }
+    }
+  }, 20_000);
 });

@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const WORKBENCH_SCHEMA_VERSION = 2;
+export const WORKBENCH_SCHEMA_VERSION = 3;
 
 export interface WorkbenchSqlStore {
   readonly db: DatabaseSync;
@@ -73,7 +73,43 @@ const TABLE_STATEMENTS: readonly string[] = [
     evidence_json TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS workbench_code_files (
+    file_id         INTEGER PRIMARY KEY,
+    repo_key        TEXT NOT NULL,
+    scope_id        TEXT NOT NULL,
+    path            TEXT NOT NULL,
+    language        TEXT NOT NULL CHECK (language IN ('typescript', 'python', 'cpp')),
+    blob_algo       TEXT NOT NULL,
+    blob_sha        TEXT NOT NULL,
+    parser_key      TEXT NOT NULL,
+    coverage        TEXT NOT NULL CHECK (coverage IN ('full', 'partial', 'error')),
+    exact           INTEGER CHECK (exact IN (0, 1)),
+    byte_size       INTEGER NOT NULL CHECK (byte_size >= 0),
+    non_blank_lines INTEGER CHECK (non_blank_lines IS NULL OR non_blank_lines >= 0),
+    facts_json      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    write_rev       INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (repo_key, scope_id, path)
+  )`,
 ];
+
+const REQUIRED_CODE_FILES_COLUMNS = [
+  'file_id',
+  'repo_key',
+  'scope_id',
+  'path',
+  'language',
+  'blob_algo',
+  'blob_sha',
+  'parser_key',
+  'coverage',
+  'exact',
+  'byte_size',
+  'non_blank_lines',
+  'facts_json',
+  'updated_at',
+  'write_rev',
+] as const;
 
 const INDEX_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS workbench_kf_blob
@@ -258,13 +294,52 @@ export function createStandaloneSqlStore(dbPath = ':memory:'): StandaloneSqlStor
   };
 }
 
+type KvSchemaBinding =
+  | { present: false }
+  | { present: true; keyCol: 'k' | 'key'; valCol: 'v' | 'value'; rawVersion: string | null };
+
+function inspectKvSchema(db: DatabaseSync): KvSchemaBinding {
+  const kvRow = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kv'")
+    .get() as { name?: string } | undefined;
+  if (kvRow?.name !== 'kv') return { present: false };
+
+  const cols = db.prepare('PRAGMA table_info(kv)').all() as Array<{ name?: string }>;
+  const colNames = cols.map(c => c.name).filter((n): n is string => typeof n === 'string');
+  if (colNames.includes('k') && colNames.includes('v')) {
+    const existing = db.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v?: string } | undefined;
+    return { present: true, keyCol: 'k', valCol: 'v', rawVersion: existing?.v ?? null };
+  }
+  if (colNames.includes('key') && colNames.includes('value')) {
+    const existing = db.prepare('SELECT value FROM kv WHERE "key" = ?').get('workbench-schema') as
+      | { value?: string }
+      | undefined;
+    return { present: true, keyCol: 'key', valCol: 'value', rawVersion: existing?.value ?? null };
+  }
+  return { present: false };
+}
+
 /**
- * Idempotently create the 5 `workbench_*` tables + FTS5 trigram virtual table,
- * migrating v1 `workbench_knowledge_files` + FTS rowids atomically when needed.
+ * Idempotently create the 6 `workbench_*` tables + FTS5 trigram virtual table,
+ * migrating v1→v2 and v2→v3 atomically while refusing to silently downgrade future versions.
  * Never alters existing `dsh-superagent` tables or overwrites `kv['schema']`.
  */
 export function ensureWorkbenchSchema(store: WorkbenchSqlStore): void {
   store.atomic(() => {
+    const kv = inspectKvSchema(store.db);
+    let storedVersion: number | null = null;
+    if (kv.present && kv.rawVersion !== null) {
+      if (!/^[1-9]\d*$/.test(kv.rawVersion)) {
+        throw new Error(`Invalid workbench-schema version in kv: ${kv.rawVersion}`);
+      }
+      storedVersion = Number(kv.rawVersion);
+      if (storedVersion > WORKBENCH_SCHEMA_VERSION) {
+        throw new Error(
+          `Database workbench-schema v${storedVersion} is newer than supported v${WORKBENCH_SCHEMA_VERSION}; refusing downgrade`,
+        );
+      }
+    }
+
     for (const ddl of TABLE_STATEMENTS) {
       store.db.exec(ddl);
     }
@@ -275,33 +350,28 @@ export function ensureWorkbenchSchema(store: WorkbenchSqlStore): void {
       migrateKnowledgeFilesV1ToV2(store.db);
     }
 
+    const cfCols = store.db.prepare('PRAGMA table_info(workbench_code_files)').all() as Array<{ name?: string }>;
+    const cfColNames = new Set(cfCols.map(c => c.name).filter((n): n is string => typeof n === 'string'));
+    for (const col of REQUIRED_CODE_FILES_COLUMNS) {
+      if (!cfColNames.has(col)) {
+        throw new Error(`Incompatible workbench_code_files table: missing column "${col}"`);
+      }
+    }
+
     for (const ddl of INDEX_STATEMENTS) {
       store.db.exec(ddl);
     }
 
-    const kvRow = store.db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kv'")
-      .get() as { name?: string } | undefined;
-    if (kvRow?.name === 'kv') {
+    if (kv.present && (storedVersion === null || storedVersion < WORKBENCH_SCHEMA_VERSION)) {
       const targetVersion = String(WORKBENCH_SCHEMA_VERSION);
-      const cols = store.db.prepare('PRAGMA table_info(kv)').all() as Array<{ name?: string }>;
-      const colNames = cols.map(c => c.name).filter((n): n is string => typeof n === 'string');
-      if (colNames.includes('k') && colNames.includes('v')) {
-        const existing = store.db.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v?: string } | undefined;
-        if (existing?.v !== targetVersion) {
-          store.db
-            .prepare('INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')
-            .run('workbench-schema', targetVersion);
-        }
-      } else if (colNames.includes('key') && colNames.includes('value')) {
-        const existing = store.db.prepare('SELECT value FROM kv WHERE "key" = ?').get('workbench-schema') as
-          | { value?: string }
-          | undefined;
-        if (existing?.value !== targetVersion) {
-          store.db
-            .prepare('INSERT INTO kv("key", value) VALUES (?, ?) ON CONFLICT("key") DO UPDATE SET value = excluded.value')
-            .run('workbench-schema', targetVersion);
-        }
+      if (kv.keyCol === 'k') {
+        store.db
+          .prepare('INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')
+          .run('workbench-schema', targetVersion);
+      } else {
+        store.db
+          .prepare('INSERT INTO kv("key", value) VALUES (?, ?) ON CONFLICT("key") DO UPDATE SET value = excluded.value')
+          .run('workbench-schema', targetVersion);
       }
     }
   });
