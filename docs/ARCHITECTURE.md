@@ -220,11 +220,16 @@ CREATE TABLE IF NOT EXISTS workbench_code_files (
 
 ### 4.1 插件依赖拓扑
 ```text
-dsh-superagent ('orchestrator') ──┬──► @dsh-workbench/code-analysis   (M1：多语言只读静态分析 + Git + 重复检测)
-                                  ├──► @dsh-workbench/workbench-graph (M2：注入 orchestrator + codeAnalysis；提供 SQLite 端口/图谱/调度器)
-                                  ├──► @dsh-workbench/roles-epic      (M3：注入 orchestrator + sessions + sessionController + agentPresets + workbenchGraph)
-                                  ├──► @dsh-workbench/quality-gate    (M3：注入 orchestrator + tools + codeAnalysis + workbenchGraph)
-                                  └──► @dsh-workbench/workbench-ui    (M4：注入 orchestrator + webServer + workbenchGraph + rolesEpic + qualityGate)
+DSH Runtime ('tools' / 'systemPrompt' / 'sessions' / 'skills' / 'agentPresets')
+  ├──► @dsh-workbench/code-analysis   (M1：多语言只读静态分析 + Git + 重复检测 + L1/L2 缓存)
+  ├──► @dsh-workbench/workbench-graph (M2：知识/记忆/分支锚点基础设施 + 只读投影端口 + ReconcileScheduler)
+  ├──► @dsh-workbench/roles-epic      (M3a：纯角色切面/Scoped SKILL/工作线上下文复用 + 轻量 Epic DAG，不耦合知识存储)
+  ├──► @dsh-workbench/quality-gate    (M3b：三层 Eval 门禁 + 双轴纯函数状态归约 + K3 + 独立盲审触发)
+  └──► @dsh-workbench/workbench-ui    (M4：IDE 四区弹性工作台 SPA + /workbench API/SSE，消费统一归约词典)
+
+可选外部桥接：dsh-superagent ('orchestrator')
+  └─ 无 Superagent 时 Workbench 在纯本地 DSH IDE 模式下独立运行（自动回退本地 SQLite）；
+     同驻时复用 orchestrator.store.db，并通过可选 ticketId 对接 GitHub / 飞书等外部工单流。
 ```
 
 ### 4.2 工具预算与契约纪律（每轮暴露 `≤ 15` 个工具）
@@ -253,11 +258,37 @@ dsh-superagent ('orchestrator') ──┬──► @dsh-workbench/code-analysis 
    - 引入结构化判定 `GateCheckOutcome`（`disabled | not_applicable | passed | failed`）：启用了检查但依赖服务不可用、检测被拒绝或中断、工作区不可访问、`.workbench/` 半初始化或 `HEAD` 曾提交过 `architecture.json` 后被删除，一律判定 `failed` 禁止放行；仅在确认空/未初始化或非 Git 仓库场景明确标记 `not_applicable`。
    - `tools/pre-execute` 遇调用信号中止返回 `{ kind: 'cancel' }`，绝不把人工中止记作失败次数写入 `workbench_gate_runs`。
 
-### 4.4 M3–M4 角色、交互与 UI 协同流
-- **Secretary / Advisor / Scribe / Reviewer**：各自作为独立 preset 注册；其中 Scribe 维护 `.workbench/` 与 FTS5 一致性，Advisor 负责把大型目标拆解为带模块契约的 `workbench_epics` DAG（默认 `plan_only` 等确认后执行），Reviewer 完全隔离 `.workbench/` 只看真实代码、单测与 Diff 证据。
-- **“问一问”只读派生（`askReadOnly`）**：基于 `ctx.sessions.fork` 复制事件前缀后用 `tools.restrict` 限制为只读工具集，在不污染工作树和主会话前缀缓存的前提下回答局部问题。
-- **“直接干预”安全点（`interveneSafepoint` + K3 核对）**：通过 `agent.cancel` / `sessionController.prompt(..., 'steer')` 安全停靠，中断后用 `k3-effects.ts` 的 `unknownCallKindOf` + `effectsOf` + `runWitnessCheck` 核算副作用窗口。
-- **极简黑灰 UI（`workbench-ui`）**：挂载 `/workbench/api/*` 聚合接口与 `/workbench/api/events` SSE 增量流，遵循 `kit.css` / `DESIGN.md` 黑灰极简 Token，展现工作区双图状态树与 280ms 悬停卡。
+### 4.4 M3–M4 角色边界、上下文接力与 IDE 双面板定位
+- **角色的四维职责拆分（对抗 Context 暴增与 Lost-in-the-middle）**：
+  - 拆角色不是拟人化排班机，而是为了做**上下文切面压缩 + 注意力防火墙 + 盲审隔离**。每个角色必须同时明确：**① 可见信息面（Context Slice）**、**② 通信层级（`Secretary / Advisor / Scribe` 负责向人聚合发“请你决定”，`Worker / Reviewer` 只出折叠的“请知悉”免打扰）**、**③ 行为契约（Scoped `SKILL.md` 承担约 90% 行为规范）**与 **④ 工具集与模型适配（6–9 个最小工具）**。
+  - **独立运行与解耦原则**：`roles-epic` **绝不维护任何知识库/记忆存储**，也不强制依赖 `dsh-superagent`；仅通过极薄的会话绑定只读投影端口 `RoleContextProvider`（宿主绑定 `{ role, repoKey, workspaceRoot, ticketId, sessionId }`，读取传入 `{ slice, maxBytes, cursor? }`，严格按 UTF-8 字节预算裁剪并带 `sourceVersion` / `availability` / `truncated`）消费上下文，Reviewer 在选源阶段即物理排除 `.workbench/` 并从干净上下文启动。
+- **三层上下文接力（复用感知 vs. 长上下文衰减）**：
+  - **同 Session 内热复用**：依赖 DSH 原生 `compaction-tool-result-pruner` + `compaction-basic` 修剪早期大工具输出，并把动态焦点的 `systemPrompt.context(...)` 投射在对话尾部，保护 KV Prefix Cache；
+  - **跨 Session 换手接力**：不携带原始长对话日志，换手前先沉淀高密度「当前理解（current understanding）」与图锚定注记，新 Session 按预算只读召回，必要细节再通过 `ctx.sessionQuery` 按需回溯；
+  - **“问一问”只读派生（`askReadOnly`）**：基于 `ctx.sessions.fork` 派生只读副本并绑定 `tools.restrict`，**必须核实 `restricted === true` 后才允许返回就绪**，绝不静默放行未受限会话。
+- **“直接干预”安全点与真实回执（`interveneSafepoint`）**：
+  - 通过 `agent.cancel` / `sessionController.prompt(..., 'steer')` 停靠安全点，中断后由 K3（`k3-effects.ts`）核算副作用窗口；回执严格区分“已派发 / 已达安全点 / 完成 K3”，并**同步通知该 Agent 的上级、在任务图显式留痕**。
+- **Workbench（IDE 导向）与 Superagent（Server 导向）的分工**：
+  - **`Superagent`（`/orchestrator`）**：专注外部 GitHub/飞书接入、策略准入、异步 Trigger/Eval/Outbox 与后台工单；
+  - **`Workbench`（`/workbench`）**：专注本地开发者主交互面（指令与裁决汇流）、可控多窗格与双图大窗格（对齐 `refs/coding-platform` `b297b2d0` 四区弹性布局）、角色协作与 PR 前门禁；二者需要联调外部工单时仅通过可选 `ticketId` 互链，不互相替代，也不在前端自造第二套工单队列或冲突状态词。
+
+### 4.5 双轴纯函数状态归约、Git 分支锚点与三层 Eval 契约
+- **双轴纯函数归约（零新 SQLite 表，对齐 `dsh-superagent` `stage.ts` 与 CI/CD Check Runs）**：
+  - 数据库只存客观运行事实，UI、`graph_look` / `graph_find`、`roles-epic` 与 `quality-gate` 共用同一组纯函数，彻底拆开**任务执行进度（`lifecycle`）**与**验证证据健康（`verification`）**：
+    - **`lifecycle(facts)`**：Ticket 复用 `ticketStage(ticket)`；Epic 节点严格区分**`runnable`（上游依赖已满足、等待启动）**与 **`ready`（Worker 已提交交付请求）**，消除 `ready` 二义性。重跑门禁或架构扫描绝不改写任务执行阶段；
+    - **`verification(latestRun, currentAnchor, policy)`**：独立输出 `{ conclusion: 'passed' | 'failed' | 'undetermined', freshness: 'current' | 'stale' | 'unknown', coverage: 'full' | 'partial' | 'not_applicable' }`，从而明确表达“已交付 · 验证失败”或“执行中 · 证据已过期”；**新一次运行未出结论前，严禁回退复用历史绿灯**。
+  - **先全量归约摘要，再折叠或分页**：在每梳 12 格折叠或 Agent 列表截断之前，先对完整子树/全量命中集计算 `summary`（失败数、待人工数、过期/未知数及首个最高严重度节点 ID），确保异常永远不会被折叠遮蔽。
+- **架构图跟着 Git 分支走：极简 `Anchor` 与 Dismiss Stale**：
+  - `.workbench/` 跟随当前分支工作树演化；除继续保留基于 `gitBlobId` 的知识文件对账（决定 121-72/75）外，架构快照（`workbench_arch_snapshots`）与门禁流水（`workbench_gate_runs.evidence_json`）补充绑定版本锚点 `Anchor = { branch, headOid, worktreeDirty, dirtyFingerprint? }`：
+    - 分支切换、`headOid` 变化、或干净/脏状态翻转 → **`stale`**；
+    - `branch` 与 `headOid` 相同且范围均干净 → **`current`**；
+    - 均脏且具备同范围小体积指纹（如 `.workbench/`）→ 相等为 `current`，不等为 `stale`；缺乏内容指纹的脏代码树标 **`unknown`**（防止同一文件连改两次产生假绿灯，且脏树绿灯绝不直接冒充该 `headOid` 的发布绿灯）。
+- **三层 Eval 薄契约（`GraderOutcome` / `CheckRun` / `canRelease`）**：
+  - 将 `workbench_gate_runs.evidence_json` 抽象为统一读取视图 `CheckRun = { anchor, verdict, k3Effects, outcomes: readonly GraderOutcome[] }`（其中 `GraderOutcome = { key, status: 'disabled' | 'not_applicable' | 'passed' | 'failed', evidenceRef? }`），清晰划分为三层：
+    1. **确定性代码/基准 Grader**：构建测试、正式架构 diff、重复检测，以及**面向算子/HPC 等深技术域的可插拔 `InvariantChecker`**（数值精度 `atol/rtol`、性能基线回归等，参数变则升级 `key` 版本号）——**唯一可自动放行的层，严格 Fail-Closed**；
+    2. **独立 Model Judge（盲审 Reviewer）**：隔离 `.workbench/` 只读审查源码、过滤后 diff 与测试证据（以 `reviewer_session_id` 追溯）——只能发现语义隐患并打回或升级人工，**绝不能豁免确定性失败或补齐缺失基准**；
+    3. **Human Gate（人工裁决）**：处理高影响决策，或初验失败后**最多 3 轮返工仍未通过进入 `escalated`**（触发两级 Rescue：一级由强只读模型给最小改法与伪代码、Worker 新 Session 落地；二级授权精准收尾且严禁自审）。人工批准同样绑定 `anchor`，代码改动即行失效。
+  - **唯一放行谓词 `canRelease`**：要求 `verdict === 'pass'`、所有适用确定性必检项均为 `passed + current + full`、`k3_effects` 已核清（`unknown` 必先核对），且触发的人工门禁在当前锚点下已获明确批准。
 
 ---
 
@@ -272,12 +303,23 @@ dsh-superagent ('orchestrator') ──┬──► @dsh-workbench/code-analysis 
 
 ---
 
-## 6. 当前仓库分支态势与后续单模块演进路线
+## 6. M1–M4 职责边界定稿与契约先行并行演进路线
 
-| 阶段 / 分支 | 负责大模块 | 当前状态 | 边界约定 |
-|---|---|---|---|
-| `fix/m1-m2-core` | **M1/M2/M3 Gate 内核巩固（Batch 1–3）** | **已完成并全量通过**（8 文件 42 测全绿 + 文档中文化） | 仅涉及 `code-analysis`、`workbench-graph`、`quality-gate`、`docs/ARCHITECTURE.md` |
-| `feat/m3-roles-skills-context` *(规划下一步)* | **M3 角色 `skills` 与动态 `context`** | 待开分支 | 仅改 `packages/roles-epic`：补全 4 角色原生 `SKILL.md`、尾部动态 `systemPrompt.context`、清理 `presets.ts:68` |
-| `feat/m3-quality-gate-runtime` *(规划)* | **M3 门禁运行时采集与 Reviewer 联动** | 待开分支 | 仅改 `packages/quality-gate`：接入 DSH K3 运行时事件采集与自动拉起独立 Reviewer 会话 |
-| `feat/m3-epic-scribe-wiring` *(规划)* | **M3 Epic 派发与 Scribe 闭环实测** | 待开分支 | 仅改 `packages/roles-epic`：接通 `plan_only -> execute` Ticket 派发与 Scribe 自动核对，完成真模型 E2E |
-| `feat/m4-workbench-ui` | **M4 前端 UI（Claude 优化中）** | 外部并行演进中（`260ffc4`） | 其余分支**严禁改动 `packages/workbench-ui`**；待 UI 定稿并合入新地基后再做 `/workbench` API 数据对齐 |
+| 阶段 / 包 | 最终职责定位 | 严格排除项（零串层） |
+|---|---|---|
+| **M1** `code-analysis` | 代码静态事实（TS/Py/C++）、Git Diff、重复候选、L1/L2 缓存与失效代次 | 不感知 `.workbench/`、角色体系或门禁规则 |
+| **M2** `workbench-graph` | **知识、记忆与分支锚点基础设施**：`.workbench/` 文件为准与对账、`Anchor` 采集与比较、受过滤的 `RoleContextProvider` 只读投影、可插拔 `Memory / Knowledge` 挂载端口 | 不承担角色交互决策、工作线生命周期或门禁仲裁 |
+| **M3a** `roles-epic` | **纯角色切面 + 上下文复用 + 轻量任务图**：4 角色与 Worker Scoped `SKILL.md`、动态尾部 `context`、工作线换手“当前理解”、诚实 `askReadOnly` / `interveneSafepoint`、不绑死 Superagent | **不维护任何知识库/记忆存储**，不写持久化成员席位/排班状态机 |
+| **M3b** `quality-gate` | **三层 Eval 门禁 + 双轴状态归约核**：共享 `lifecycle × verification` 与 `canRelease`、确定性/可插拔领域检查器、K3 采集、独立 Reviewer 会话触发、最多 3 轮返工与两级 Rescue | 不改写 Epic 任务状态，不允许模型自评豁免确定性失败 |
+| **M4** `workbench-ui` | **IDE 四区弹性工作台**：承接 `refs/coding-platform`（`b297b2d0` 及后续优化）前端布局、`/workbench` 聚合 API/SSE、消费统一归约词典 | 不复制 `Superagent` `/orchestrator` 运维列表，前端不自造状态语义 |
+
+### 契约先行 + 无冲突并行分支节奏
+1. **基线**：`fix/m1-m2-core`（已完成 M1/M2/M3 Gate Batch 1–3 与本文档基线）。
+2. **Phase 1（先定公共契约，单分支）—— `feat/m2-knowledge-memory-ports`**：
+   - 仅改 `packages/workbench-graph`：导出共享 `Anchor` / `freshness` 对比原语，为 `workbench_arch_snapshots` 落盘 `anchor`，提供面向角色的只读 `RoleContextProvider` 投影端口（含 Reviewer 物理过滤 `.workbench/`），并预留领域 `Memory / Knowledge` 挂载端口。
+3. **Phase 2（彻底解耦、真正无冲突双线并行）**：
+   - **`feat/m3-roles-skills-context`**（仅改 `packages/roles-epic`）：消费 Phase 1 的只读投影契约，落地 4 角色中文 `SKILL.md`、尾部动态 `systemPrompt.context`、清理 `presets.ts:68`、修全监听清理与 `askReadOnly`/`interveneSafepoint` 回执；
+   - **`feat/m3-quality-gate-runtime`**（仅改 `packages/quality-gate`）：消费 Phase 1 的 `Anchor` 契约，落地双轴纯函数状态归约（含先算 `summary` 再折叠）、三层 `GraderOutcome` 与可插拔 `InvariantChecker`、K3 运行时采集与独立 Reviewer 会话接线；
+   - *随后 `feat/m3-epic-scribe-wiring`*（仅改 `packages/roles-epic`）：接通 Epic `plan_only -> execute`（纯本地 DSH + 可选 `ticketId` 桥接 Superagent）及 Scribe 核对，完成真模型 E2E。
+4. **Phase 3（等 Claude 前端收口后汇合）—— `feat/m4-workbench-ui`**：
+   - 期间所有分支**严禁触碰 `packages/workbench-ui`**；待 UI 定稿再合入新底座对齐 `/workbench/api/*` 与双轴归约词典。
