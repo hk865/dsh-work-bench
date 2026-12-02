@@ -30,4 +30,4 @@
     # M4: Minimal dark-gray SPA (kit.css tokens + dual-graph grid tree) + /workbench aggregated API & SSE
     - id: dsh-workbench-ui
       name: './packages/workbench-ui/dist/index.js'
-      disabled: true
+      disabled: false
