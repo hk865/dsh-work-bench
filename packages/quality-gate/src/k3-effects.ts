@@ -181,3 +181,151 @@ export function runWitnessCheck(input: WitnessCheckInput): WitnessCheckResult {
     missingPaths: input.paths.filter(verdict => verdict.state === 'absent').map(verdict => verdict.path),
   };
 }
+
+interface AgentK3WindowState {
+  pending: Map<string, string>;
+  anonymousQueues: Map<string, string[]>;
+  cleanPairedCount: number;
+  unresolvedOrError: number;
+  uncoveredCount: number;
+  seq: number;
+}
+
+/** 按 Agent 窗口配对 `tools/pre-execute` 与 `tools/result` 的 K3 活动采集器。 */
+export interface AgentK3Tracker {
+  recordPreExecute(agentId: string, toolName: string, callId?: string | null): string;
+  cancelPreExecute(agentId: string, callKey: string, toolName: string): void;
+  recordToolResult(
+    agentId: string,
+    toolName: string,
+    options?: { callId?: string | null; isError?: boolean },
+  ): void;
+  snapshot(agentId: string): RunActivityFactsLike;
+  rotateWindow(agentId: string): void;
+  clear(): void;
+}
+
+function getOrCreateWindow(windows: Map<string, AgentK3WindowState>, agentId: string): AgentK3WindowState {
+  let state = windows.get(agentId);
+  if (!state) {
+    state = {
+      pending: new Map(),
+      anonymousQueues: new Map(),
+      cleanPairedCount: 0,
+      unresolvedOrError: 0,
+      uncoveredCount: 0,
+      seq: 0,
+    };
+    windows.set(agentId, state);
+  }
+  return state;
+}
+
+/**
+ * 创建内存态 Per-Agent K3 采集器：
+ * - 冷启动空窗口、未配对 pending 调用、报错调用或未纳入 containment 表的工具均输出 `status: 'unknown'`；
+ * - 仅当当前窗口内存在已观测调用且全部安全配对完成时输出 `status: 'counted'`。
+ */
+export function createAgentK3Tracker(): AgentK3Tracker {
+  const windows = new Map<string, AgentK3WindowState>();
+
+  return {
+    recordPreExecute(agentId, toolName, callId) {
+      const state = getOrCreateWindow(windows, agentId);
+      const explicit = typeof callId === 'string' && callId.trim().length > 0 ? callId.trim() : null;
+      if (explicit) {
+        const key = `id:${explicit}`;
+        state.pending.set(key, toolName);
+        return key;
+      }
+      state.seq += 1;
+      const key = `anon:${toolName}#${state.seq}`;
+      state.pending.set(key, toolName);
+      const q = state.anonymousQueues.get(toolName) ?? [];
+      q.push(key);
+      state.anonymousQueues.set(toolName, q);
+      return key;
+    },
+
+    cancelPreExecute(agentId, callKey, toolName) {
+      const state = windows.get(agentId);
+      if (!state) return;
+      state.pending.delete(callKey);
+      const q = state.anonymousQueues.get(toolName);
+      if (q) {
+        const idx = q.lastIndexOf(callKey);
+        if (idx >= 0) q.splice(idx, 1);
+      }
+    },
+
+    recordToolResult(agentId, toolName, options = {}) {
+      const state = getOrCreateWindow(windows, agentId);
+      const explicit =
+        typeof options.callId === 'string' && options.callId.trim().length > 0
+          ? options.callId.trim()
+          : null;
+
+      let matchedKey: string | null = null;
+      if (explicit) {
+        const candidate = `id:${explicit}`;
+        if (state.pending.has(candidate)) {
+          matchedKey = candidate;
+        }
+      } else {
+        const q = state.anonymousQueues.get(toolName);
+        if (q && q.length > 0) {
+          matchedKey = q.shift() ?? null;
+        }
+      }
+
+      if (!matchedKey || !state.pending.has(matchedKey)) {
+        // 出现无前置 pre-execute 的孤儿 result，无法证明副作用边界，记为 unresolved。
+        state.unresolvedOrError += 1;
+        return;
+      }
+
+      state.pending.delete(matchedKey);
+      if (options.isError) {
+        state.unresolvedOrError += 1;
+        return;
+      }
+      if (!containedByHostStop(toolName)) {
+        state.uncoveredCount += 1;
+        return;
+      }
+      state.cleanPairedCount += 1;
+    },
+
+    snapshot(agentId) {
+      const state = windows.get(agentId);
+      if (!state) {
+        // 冷启动空窗口不得默认按 none 放行，必须保留 unknown 供上层识别。
+        return {
+          status: 'unknown',
+          window: { turnTerminal: false, unresolvedCalls: 0 },
+        };
+      }
+      const badCount = state.pending.size + state.unresolvedOrError + state.uncoveredCount;
+      if (badCount > 0 || state.cleanPairedCount === 0) {
+        return {
+          status: 'unknown',
+          window: { turnTerminal: false, unresolvedCalls: badCount },
+        };
+      }
+      return {
+        status: 'counted',
+        window: { turnTerminal: true, unresolvedCalls: 0 },
+        changedFiles: { definite: [], possible: [], definiteOmitted: 0, possibleOmitted: 0 },
+        changedLines: { added: 0, deleted: 0 },
+      };
+    },
+
+    rotateWindow(agentId) {
+      windows.delete(agentId);
+    },
+
+    clear() {
+      windows.clear();
+    },
+  };
+}

@@ -7,14 +7,26 @@ import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
-import { wrapDatabaseSync, type WorkbenchGraphService } from '@dsh-workbench/workbench-graph';
+import {
+  captureWorkspaceAnchor,
+  wrapDatabaseSync,
+  type WorkbenchGraphService,
+  type WorkspaceAnchor,
+} from '@dsh-workbench/workbench-graph';
 import * as qualityGatePlugin from '../src/index.js';
 import {
   QualityGateService,
+  canRelease,
   containedByHostStop,
+  createAgentK3Tracker,
   effectsOf,
+  reduceVerification,
   runWitnessCheck,
+  summarizeNodeStates,
   unknownCallKindOf,
+  type CheckRunView,
+  type NodeSummaryInput,
+  type VerificationPolicy,
 } from '../src/index.js';
 
 describe('@dsh-workbench/quality-gate', () => {
@@ -368,6 +380,424 @@ describe('@dsh-workbench/quality-gate', () => {
       );
       expect(decision.kind).toBe('cancel');
       expect(ctx.qualityGate.listGateRuns('T-CANCEL')).toHaveLength(0);
+    } finally {
+      await fork.dispose();
+    }
+  });
+
+  it('双轴归约器与节点摘要：防缺项/重复/在途/过时误放行，防第 #13 号失败节点被折叠隐藏', () => {
+    const anchorA: WorkspaceAnchor = {
+      kind: 'git',
+      scope: 'workspace',
+      branch: 'feat/demo',
+      headOid: '1111111111111111111111111111111111111111',
+      worktreeDirty: false,
+      capturedAt: '2026-12-03T05:00:00.000Z',
+    };
+    const anchorB: WorkspaceAnchor = {
+      ...anchorA,
+      headOid: '2222222222222222222222222222222222222222',
+    };
+    const policy: VerificationPolicy = {
+      requiredDeterministicKeys: ['cmd:checks', 'arch:formal_diff', 'code:duplicates'],
+      requiredInvariantKeys: ['inv:contract'],
+    };
+
+    const basePassedRun: CheckRunView = {
+      runId: 'gate_1',
+      ticketId: 'T-RED-1',
+      attempt: 1,
+      inFlight: false,
+      verdict: 'pass',
+      k3Effects: 'none',
+      anchor: anchorA,
+      outcomes: [
+        { key: 'cmd:checks', tier: 'deterministic', status: 'passed', count: 1 },
+        { key: 'arch:formal_diff', tier: 'deterministic', status: 'passed', count: 0 },
+        { key: 'code:duplicates', tier: 'deterministic', status: 'passed', count: 0 },
+        { key: 'inv:contract', tier: 'invariants', status: 'passed', count: 0 },
+        { key: 'judge:reviewer', tier: 'model_judge', status: 'passed', count: 0 },
+      ],
+    };
+
+    expect(reduceVerification(basePassedRun, anchorA, policy)).toMatchObject({
+      conclusion: 'verified_pass',
+      coverage: 'complete',
+      anchorFreshness: 'current',
+    });
+    expect(canRelease(basePassedRun, anchorA, policy)).toMatchObject({
+      allowed: true,
+      via: 'verified_pass',
+    });
+
+    // 1) 缺失、disabled 或重复必需键必须标记 partial 并阻断放行。
+    const missingOutcomeRun: CheckRunView = {
+      ...basePassedRun,
+      outcomes: basePassedRun.outcomes.filter(o => o.key !== 'arch:formal_diff'),
+    };
+    expect(reduceVerification(missingOutcomeRun, anchorA, policy)).toMatchObject({
+      coverage: 'partial',
+      conclusion: 'unverified',
+      missingRequiredKeys: ['arch:formal_diff'],
+    });
+    expect(canRelease(missingOutcomeRun, anchorA, policy).allowed).toBe(false);
+
+    const disabledOutcomeRun: CheckRunView = {
+      ...basePassedRun,
+      outcomes: basePassedRun.outcomes.map(o =>
+        o.key === 'code:duplicates' ? { ...o, status: 'disabled' as const } : o,
+      ),
+    };
+    expect(reduceVerification(disabledOutcomeRun, anchorA, policy)).toMatchObject({
+      coverage: 'partial',
+      disabledKeys: ['code:duplicates'],
+    });
+    expect(canRelease(disabledOutcomeRun, anchorA, policy).allowed).toBe(false);
+
+    const duplicateOutcomeRun: CheckRunView = {
+      ...basePassedRun,
+      outcomes: [
+        ...basePassedRun.outcomes,
+        { key: 'cmd:checks', tier: 'deterministic', status: 'passed', count: 1 },
+      ],
+    };
+    expect(reduceVerification(duplicateOutcomeRun, anchorA, policy)).toMatchObject({
+      coverage: 'partial',
+      duplicateKeys: ['cmd:checks'],
+    });
+    expect(canRelease(duplicateOutcomeRun, anchorA, policy).allowed).toBe(false);
+
+    // 2) 在途状态拒绝回退且拒绝任何放行（含人工审批）；过时锚点阻断；K3 非 none 阻断。
+    const inFlightRun: CheckRunView = { ...basePassedRun, inFlight: true };
+    expect(reduceVerification(inFlightRun, anchorA, policy).conclusion).toBe('in_flight');
+    expect(
+      canRelease(inFlightRun, anchorA, policy, {
+        approvedBy: 'alice',
+        approvedAt: '2026-12-03T05:01:00.000Z',
+        anchor: anchorA,
+      }).allowed,
+    ).toBe(false);
+
+    expect(reduceVerification(basePassedRun, anchorB, policy).conclusion).toBe('stale');
+    expect(canRelease(basePassedRun, anchorB, policy).allowed).toBe(false);
+
+    for (const k3 of ['unknown', 'changed'] as const) {
+      const k3Blocked: CheckRunView = { ...basePassedRun, k3Effects: k3 };
+      expect(canRelease(k3Blocked, anchorA, policy).allowed).toBe(false);
+    }
+
+    // 3) 模型裁判通过永不能覆盖确定性失败；人工审批仅在匹配同一 currentAnchor 时生效。
+    const detFailJudgePassRun: CheckRunView = {
+      ...basePassedRun,
+      verdict: 'escalated',
+      outcomes: basePassedRun.outcomes.map(o =>
+        o.key === 'cmd:checks' ? { ...o, status: 'failed' as const, count: 1, reason: 'exit 1' } : o,
+      ),
+    };
+    const detFailSummary = reduceVerification(detFailJudgePassRun, anchorA, policy);
+    expect(detFailSummary.conclusion).toBe('verified_fail');
+    expect(detFailSummary.judgePassed).toBe(true);
+    expect(detFailSummary.deterministicOrInvariantFailed).toBe(true);
+    expect(canRelease(detFailJudgePassRun, anchorA, policy).allowed).toBe(false);
+
+    expect(
+      canRelease(detFailJudgePassRun, anchorB, policy, {
+        approvedBy: 'hyh',
+        approvedAt: '2026-12-03T05:02:00.000Z',
+        anchor: anchorA,
+        reason: 'old commit approval',
+      }),
+    ).toMatchObject({
+      allowed: false,
+      blockers: expect.arrayContaining(['human_approval_anchor_mismatch']),
+    });
+    expect(
+      canRelease(detFailJudgePassRun, anchorB, policy, {
+        approvedBy: 'hyh',
+        approvedAt: '2026-12-03T05:03:00.000Z',
+        anchor: anchorB,
+        reason: 'verified after reviewing stale diff on branch HEAD',
+      }),
+    ).toMatchObject({ allowed: true, via: 'human_approval' });
+
+    // 4) 15 个节点中第 #13 号为 failed，即便分页折叠 limit=5 也必须置顶感知。
+    const nodes15: NodeSummaryInput[] = Array.from({ length: 15 }, (_, idx) => ({
+      id: `node-${idx + 1}`,
+      title: `Task ${idx + 1}`,
+      status: idx + 1 === 13 ? 'failed' : 'done',
+    }));
+    const subtreeSummary = summarizeNodeStates(nodes15, { limit: 5 });
+    expect(subtreeSummary.total).toBe(15);
+    expect(subtreeSummary.counts.failed).toBe(1);
+    expect(subtreeSummary.counts.done).toBe(14);
+    expect(subtreeSummary.topSeverityNodeId).toBe('node-13');
+    expect(subtreeSummary.attentionNodeIds).toEqual(['node-13']);
+    expect(subtreeSummary.visibleNodes).toHaveLength(5);
+    expect(subtreeSummary.foldedCount).toBe(10);
+  });
+
+  it('QualityGateService 集成 InvariantChecker、盲审路径隔离、Tier1/Tier2 升级与在途视图锁定', async () => {
+    const execFileAsync = promisify(execFile);
+    await execFileAsync('git', ['init'], { cwd: workspace });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: workspace });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace });
+    await writeFile(join(workspace, 'a.ts'), 'export const a = 1;\n', 'utf8');
+    await execFileAsync('git', ['add', '.'], { cwd: workspace });
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: workspace });
+
+    const receivedPaths: string[][] = [];
+    let releaseReviewer!: () => void;
+    let notifyReviewerEntered: (() => void) | undefined;
+    let holdReviewer = false;
+
+    const svc = new QualityGateService({
+      store: wrapDatabaseSync(db),
+      invokeReviewer: async input => {
+        receivedPaths.push([...input.changedPaths]);
+        if (holdReviewer) {
+          await new Promise<void>(resolve => {
+            releaseReviewer = resolve;
+            notifyReviewerEntered?.();
+          });
+        }
+        return { verdict: 'pass', reviewerSessionId: 'rev-sess-42', findingsCount: 0 };
+      },
+    });
+
+    try {
+      let allowInvariant = false;
+      const disposeChecker = svc.registerInvariantChecker({
+        key: 'inv:no-forbidden-export',
+        run: () => (allowInvariant ? { status: 'passed', count: 0 } : { status: 'failed', count: 1, reason: 'bad export' }),
+      });
+
+      // Attempt 1 & 2 (maxRetries=2): 不变量失败 + 裁判 pass 绝不可覆盖失败；第2次升级 tier1_direction。
+      const changed = ['src/core.ts', '.workbench/notes/a.md', '.git/HEAD', '.env.local'];
+      const r1 = await svc.evaluatePrePrGate({
+        ticketId: 'T-SVC-1',
+        workspaceRoot: workspace,
+        changedPaths: changed,
+        maxRetries: 2,
+      });
+      expect(r1.verdict).toBe('retry');
+      expect(r1.rescueTier).toBeUndefined();
+      expect(r1.reviewerSessionId).toBe('rev-sess-42');
+      expect(receivedPaths[0]).toEqual(['src/core.ts']);
+
+      const r2 = await svc.evaluatePrePrGate({
+        ticketId: 'T-SVC-1',
+        workspaceRoot: workspace,
+        changedPaths: changed,
+        maxRetries: 2,
+      });
+      expect(r2.verdict).toBe('escalated');
+      expect(r2.rescueTier).toBe('tier1_direction');
+
+      // Attempt 3 仍失败（attempt > maxRetries）升级为 tier2_handoff。
+      const r3 = await svc.evaluatePrePrGate({
+        ticketId: 'T-SVC-1',
+        workspaceRoot: workspace,
+        changedPaths: changed,
+        maxRetries: 2,
+      });
+      expect(r3.verdict).toBe('escalated');
+      expect(r3.rescueTier).toBe('tier2_handoff');
+
+      // 恢复通过并写入历史 pass 记录，随后启动在途运行并确认视图禁止回退。
+      allowInvariant = true;
+      const r4 = await svc.evaluatePrePrGate({
+        ticketId: 'T-SVC-1',
+        workspaceRoot: workspace,
+        changedPaths: changed,
+        commands: ['node -e "process.exit(0)"'],
+        maxRetries: 2,
+      });
+      expect(r4.verdict).toBe('pass');
+      const settledView = svc.getLatestCheckRunView('T-SVC-1');
+      expect(settledView?.inFlight).toBe(false);
+      expect(settledView?.verdict).toBe('pass');
+      expect(settledView?.anchor?.kind).toBe('git');
+
+      const currentAnchor = await captureWorkspaceAnchor(workspace, 'workspace');
+      // 未开启 runFormalDiff/runDuplicateCheck 时若策略强制要求它们，则必须判定为 partial/unverified。
+      expect(
+        reduceVerification(settledView, currentAnchor, {
+          requiredDeterministicKeys: ['cmd:checks', 'arch:formal_diff', 'code:duplicates'],
+          requiredInvariantKeys: ['inv:no-forbidden-export'],
+        }),
+      ).toMatchObject({
+        conclusion: 'unverified',
+        coverage: 'partial',
+        disabledKeys: ['arch:formal_diff', 'code:duplicates'],
+      });
+      // 策略与实际开启的确定性检查对齐时，同一锚点下归约为 verified_pass。
+      expect(
+        reduceVerification(settledView, currentAnchor, {
+          requiredDeterministicKeys: ['cmd:checks'],
+          requiredInvariantKeys: ['inv:no-forbidden-export'],
+          requireModelJudge: true,
+        }).conclusion,
+      ).toBe('verified_pass');
+
+      holdReviewer = true;
+      const enteredReviewer = new Promise<void>(resolve => {
+        notifyReviewerEntered = resolve;
+      });
+      const inFlightPromise = svc.evaluatePrePrGate({
+        ticketId: 'T-SVC-1',
+        workspaceRoot: workspace,
+        changedPaths: ['src/core.ts'],
+        commands: ['node -e "process.exit(0)"'],
+        maxRetries: 2,
+      });
+      // 确定性等待进入 invokeReviewer 挂起点，避免子进程启动耗时导致的定时器竞态。
+      await enteredReviewer;
+      expect(svc.hasInFlightEvaluation('T-SVC-1')).toBe(true);
+      const liveView = svc.getLatestCheckRunView('T-SVC-1');
+      expect(liveView).toMatchObject({
+        inFlight: true,
+        verdict: null,
+        outcomes: [],
+        anchor: null,
+      });
+
+      releaseReviewer();
+      await inFlightPromise;
+      expect(svc.hasInFlightEvaluation('T-SVC-1')).toBe(false);
+      disposeChecker();
+      expect(svc.listInvariantCheckers()).toHaveLength(0);
+    } finally {
+      svc.close();
+    }
+  });
+
+  it('Cordis tools.guard 封锁 Reviewer 图谱/笔记工具，Per-Agent K3 采集器按窗口精确配对', async () => {
+    const tracker = createAgentK3Tracker();
+    expect(effectsOf(tracker.snapshot('cold-agent'))).toBe('unknown');
+
+    const callKey = tracker.recordPreExecute('worker-1', 'read', 'call-1');
+    expect(callKey).toBe('id:call-1');
+    expect(effectsOf(tracker.snapshot('worker-1'))).toBe('unknown');
+
+    tracker.recordToolResult('worker-1', 'read', { callId: 'call-1', isError: false });
+    expect(effectsOf(tracker.snapshot('worker-1'))).toBe('none');
+
+    // Cordis 集成验证：tools.guard 禁止 Reviewer 调用 graph_look/graph_find/note_record，且 K3 驱动预检通过与拦截。
+    const ctx = new Context();
+    const guards: Array<(exec: unknown) => unknown> = [];
+    (ctx as unknown as { provide(name: string, val: unknown): void }).provide('tools', {
+      guard: (fn: (exec: unknown) => unknown) => {
+        guards.push(fn);
+        return () => undefined;
+      },
+    });
+    const fork = await ctx.plugin(qualityGatePlugin, {
+      maxRetries: 2,
+      commands: ['node -e "process.exit(0)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+      defaultWorkspaceRoot: workspace,
+    });
+
+    try {
+      for (const forbidden of ['graph_look', 'graph_find', 'note_record']) {
+        const blocked = guards
+          .map(fn =>
+            fn({
+              name: forbidden,
+              arguments: {},
+              agent: { id: 'reviewer-main', preset: 'dsh-workbench-reviewer' },
+            }),
+          )
+          .find(Boolean) as { info?: { code?: string } } | undefined;
+        expect(blocked?.info?.code).toBe('REVIEWER_TOOL_DENIED');
+      }
+
+      const wf = (ctx as unknown as {
+        waterfall: (event: string, exec: unknown, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>;
+      }).waterfall.bind(ctx);
+      const emit = (ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit.bind(ctx);
+
+      // 1) 冷启动无观测活动时触发 gh pr create -> K3 判为 unknown 并拒绝（retry）。
+      const coldDecision = await wf(
+        'tools/pre-execute',
+        {
+          name: 'bash',
+          arguments: { command: 'gh pr create --title cold' },
+          agent: { id: 'worker-K3-1' },
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      expect(coldDecision.kind).toBe('deny');
+      expect(ctx.qualityGate.getLatestGateRun('K3-1')?.k3Effects).toBe('unknown');
+
+      // 2) 未配对 read (仅 pre-execute 无 result) -> 仍为 unknown。
+      await wf(
+        'tools/pre-execute',
+        {
+          id: 'c-unpaired',
+          name: 'read',
+          arguments: { path: 'src/a.ts' },
+          agent: { id: 'worker-K3-2' },
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      const unpairedDecision = await wf(
+        'tools/pre-execute',
+        {
+          name: 'bash',
+          arguments: { command: 'gh pr create --title unpaired' },
+          agent: { id: 'worker-K3-2' },
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      expect(unpairedDecision.kind).toBe('deny');
+      expect(ctx.qualityGate.getLatestGateRun('K3-2')?.k3Effects).toBe('unknown');
+
+      // 3) 干净配对 read (pre-execute + result) 后触发 gh pr create -> k3Effects=none 且放行；随后窗口自动轮转。
+      await wf(
+        'tools/pre-execute',
+        {
+          id: 'c-clean-read',
+          name: 'read',
+          arguments: { path: 'src/a.ts' },
+          agent: { id: 'worker-K3-3' },
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      emit(
+        'tools/result',
+        { id: 'c-clean-read', name: 'read', arguments: { path: 'src/a.ts' }, agent: { id: 'worker-K3-3' } },
+        { isError: false },
+      );
+      const cleanDecision = await wf(
+        'tools/pre-execute',
+        {
+          name: 'bash',
+          arguments: { command: 'gh pr create --title clean' },
+          agent: { id: 'worker-K3-3' },
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      expect(cleanDecision.kind).toBe('allow');
+      expect(ctx.qualityGate.getLatestGateRun('K3-3')?.k3Effects).toBe('none');
+
+      // 窗口轮转后再次未观测任何调用直接推 PR -> 必须重新回到 unknown。
+      const afterRotateDecision = await wf(
+        'tools/pre-execute',
+        {
+          name: 'bash',
+          arguments: { command: 'gh pr create --title stale-window' },
+          agent: { id: 'worker-K3-3' },
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      expect(afterRotateDecision.kind).toBe('deny');
+      expect(ctx.qualityGate.getLatestGateRun('K3-3')?.k3Effects).toBe('unknown');
     } finally {
       await fork.dispose();
     }
