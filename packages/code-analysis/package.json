@@ -12,10 +12,17 @@
       "default": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "scripts"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "typescript": "6.0.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5-alpha.1",
@@ -25,7 +32,6 @@
     "@deepseek-ai/cordis": "4.0.5-alpha.1",
     "@deepseek-ai/schemastery": "3.18.5-alpha.1",
     "@types/node": "22.20.0",
-    "typescript": "6.0.3",
     "vitest": "4.1.8"
   }
 }

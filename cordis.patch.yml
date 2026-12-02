@@ -10,7 +10,7 @@
     # M1: Multi-language read-only static analysis, Git capture, and duplicate candidate detection
     - id: dsh-workbench-code-analysis
       name: './packages/code-analysis/dist/index.js'
-      disabled: true
+      disabled: false
 
     # M2: .workbench/ plaintext knowledge files, formal vs observed diff, SQLite FTS5 & gitBlobId staleness
     - id: dsh-workbench-graph
