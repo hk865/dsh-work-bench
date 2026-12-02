@@ -44,6 +44,13 @@ importers:
         version: 4.1.8(@types/node@22.20.0)(vite@8.4.0(@types/node@22.20.0))
 
   packages/quality-gate:
+    dependencies:
+      '@dsh-workbench/code-analysis':
+        specifier: workspace:*
+        version: link:../code-analysis
+      '@dsh-workbench/workbench-graph':
+        specifier: workspace:*
+        version: link:../workbench-graph
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.0.5-alpha.1
@@ -62,6 +69,13 @@ importers:
         version: 4.1.8(@types/node@22.20.0)(vite@8.4.0(@types/node@22.20.0))
 
   packages/roles-epic:
+    dependencies:
+      '@dsh-workbench/code-analysis':
+        specifier: workspace:*
+        version: link:../code-analysis
+      '@dsh-workbench/workbench-graph':
+        specifier: workspace:*
+        version: link:../workbench-graph
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.0.5-alpha.1

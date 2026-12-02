@@ -256,4 +256,54 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(diff.summaryTruncated).toBe(false);
     expect(diff.summary).toContain('addNumbers');
   }, 20_000);
+
+  it('scopes C++ queries by prefix without reading unrelated oversized .cpp files outside prefix', async () => {
+    if (!existsSync(LIBCLANG_PATH)) return;
+
+    await mkdir(join(repo, 'cpp/other'), { recursive: true });
+    // > 2 MiB C++ file outside cpp/src would fail unscoped capture, but prefix='cpp/src' must skip it before reading
+    // while still keeping cpp/include/calc.hpp and compile_commands.json readable.
+    const filler = '// unrelated large translation unit\n'.repeat(80_000);
+    await writeFile(
+      join(repo, 'cpp/other/giant.cpp'),
+      `${filler}\nint unrelated_giant_fn() { return 42; }\n`,
+      'utf8',
+    );
+    await writeFile(
+      join(repo, 'compile_commands.json'),
+      JSON.stringify(
+        [
+          {
+            directory: repo,
+            file: 'cpp/src/calc.cpp',
+            arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/src/calc.cpp'],
+          },
+          {
+            directory: repo,
+            file: 'cpp/src/main.cpp',
+            arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/src/main.cpp'],
+          },
+          {
+            directory: repo,
+            file: 'cpp/other/giant.cpp',
+            arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/other/giant.cpp'],
+          },
+        ],
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const unscoped = await service.querySymbols(repo, { language: 'cpp' });
+    expect(unscoped.status).toBe('rejected');
+
+    const scoped = await service.querySymbols(repo, { language: 'cpp', prefix: 'cpp/src' });
+    expect(scoped.status).toBe('ready');
+    expect(scoped.language).toBe('cpp');
+    expect(scoped.items.some(item => item.name === 'cpp_main')).toBe(true);
+    expect(scoped.items.some(item => item.name === 'cpp_add')).toBe(true);
+    expect(scoped.items.some(item => item.name === 'unrelated_giant_fn')).toBe(false);
+    expect(scoped.items.every(item => item.path.startsWith('cpp/src/'))).toBe(true);
+  }, 20_000);
 });

@@ -1,0 +1,136 @@
+export interface WorkbenchRolePreset {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly order: number;
+  readonly allowTools: readonly string[];
+  readonly hideKnowledgeDir: boolean;
+  readonly systemPromptRole: string;
+}
+
+export interface AgentPresetRegistryLike {
+  register?: (definition: WorkbenchRolePreset & { plugins: readonly unknown[] }) => unknown;
+}
+
+export interface RegisterPresetsResult {
+  registered: string[];
+  skipped: boolean;
+  dispose: () => Promise<void>;
+}
+
+const MAX_ROLE_TOOLS = 15;
+
+export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.freeze([
+  {
+    id: 'dsh-workbench-secretary',
+    name: 'Workbench Secretary',
+    description: 'Aligns requirements and proposes 2-3 structured engineering options before execution.',
+    order: 92,
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find'],
+    hideKnowledgeDir: false,
+    systemPromptRole: [
+      'You are the Workbench Secretary.',
+      'Explore the repository read-only, clarify ambiguities, and present 2-3 concrete architectural approaches with tradeoffs.',
+      'Do not edit workspace files or trigger execution until the user confirms an approach.',
+    ].join(' '),
+  },
+  {
+    id: 'dsh-workbench-advisor',
+    name: 'Workbench Advisor',
+    description: 'Decomposes large engineering goals into an Epic DAG with explicit module interface contracts.',
+    order: 93,
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record'],
+    hideKnowledgeDir: false,
+    systemPromptRole: [
+      'You are the Workbench Advisor.',
+      'Decompose goals into acyclic Epic DAG tasks with explicit module interface contracts in plan_only mode.',
+      'Every task must specify dependencies and affected modules; wait for explicit confirmation before dispatching workers.',
+    ].join(' '),
+  },
+  {
+    id: 'dsh-workbench-scribe',
+    name: 'Workbench Scribe',
+    description: 'Maintains .workbench/ architecture, modules, and notes, and reconciles staleness.',
+    order: 94,
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find', 'note_record'],
+    hideKnowledgeDir: false,
+    systemPromptRole: [
+      'You are the Workbench Scribe.',
+      'Keep .workbench/ architecture, module descriptors, and anchored notes synchronized with verified code changes.',
+      'Verify stale knowledge entries before clearing verification flags.',
+    ].join(' '),
+  },
+  {
+    id: 'dsh-workbench-reviewer',
+    name: 'Workbench Reviewer',
+    description: 'Independent read-only code reviewer isolated from .workbench/ assumptions.',
+    order: 95,
+    allowTools: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find'],
+    hideKnowledgeDir: true,
+    systemPromptRole: [
+      'You are an independent Workbench Code Reviewer.',
+      'Note: .workbench/ is hidden during code review to prevent confirmation bias against stored architectural assumptions.',
+      'Review changes strictly from source code, tests, compiler/test outputs, workspace diffs, and declared contracts.',
+    ].join(' '),
+  },
+]);
+
+for (const preset of WORKBENCH_ROLE_PRESETS) {
+  if (preset.allowTools.length < 6 || preset.allowTools.length > 9 || preset.allowTools.length > MAX_ROLE_TOOLS) {
+    throw new Error(`Preset ${preset.id} violates tool budget (got ${preset.allowTools.length})`);
+  }
+}
+
+export function findWorkbenchRolePreset(presetId: string | undefined): WorkbenchRolePreset | undefined {
+  if (!presetId) return undefined;
+  return WORKBENCH_ROLE_PRESETS.find(preset => preset.id === presetId);
+}
+
+/**
+ * Structurally register all `dsh-workbench-*` role presets onto `ctx.get('agentPresets')` if available.
+ */
+export async function registerWorkbenchPresets(
+  ctx: { get?: (key: string) => unknown },
+): Promise<RegisterPresetsResult> {
+  const registry = ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined;
+  if (!registry || typeof registry.register !== 'function') {
+    return {
+      registered: [],
+      skipped: true,
+      dispose: async () => undefined,
+    };
+  }
+
+  const registered: string[] = [];
+  const disposers: Array<() => unknown> = [];
+
+  for (const preset of WORKBENCH_ROLE_PRESETS) {
+    try {
+      const maybeDisposer = await registry.register({
+        ...preset,
+        allowTools: [...preset.allowTools],
+        plugins: [],
+      });
+      registered.push(preset.id);
+      if (typeof maybeDisposer === 'function') {
+        disposers.push(maybeDisposer as () => unknown);
+      }
+    } catch {
+      // Ignore duplicate preset registrations on hot reload or shared registries.
+    }
+  }
+
+  return {
+    registered,
+    skipped: false,
+    dispose: async () => {
+      for (const dispose of disposers) {
+        try {
+          await dispose();
+        } catch {
+          // Best-effort cleanup on plugin teardown.
+        }
+      }
+    },
+  };
+}

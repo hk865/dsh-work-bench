@@ -242,9 +242,22 @@ def main(request):
     configs = json.loads(files[query['configPath']]['content'])
     if not isinstance(configs, list) or not configs:
         raise Unsupported('Compilation database must contain translation units')
+    source_paths = [p for p in files if re.search(r'\.(c|cc|cpp|cxx|C)$', p)]
+    prefix_scope = query.get('prefix')
+    if prefix_scope:
+        scoped_configs = []
+        for entry in configs:
+            if not isinstance(entry, dict) or not isinstance(entry.get('directory'), str) or not isinstance(entry.get('file'), str):
+                raise Unsupported('Invalid compilation database entry')
+            _, _, physical, absolute = database_source(entry)
+            if absolute:
+                if any(physical.endswith('/' + p) for p in source_paths):
+                    scoped_configs.append(entry)
+            elif physical == prefix_scope or physical.startswith(prefix_scope + '/'):
+                scoped_configs.append(entry)
+        configs = scoped_configs
     if len(configs) > 512:
         raise Unsupported('Compilation database exceeds 512 translation units; select a narrower database')
-    source_paths = [p for p in files if re.search(r'\.(c|cc|cpp|cxx|C)$', p)]
 
     units = one_variant_per_source([compile_unit(entry, source_paths, files) for entry in configs])
     diagnostics, declarations, references, calls, imports = [], [], [], [], []

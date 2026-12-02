@@ -20,12 +20,12 @@
     # M3: Role presets (Secretary/Advisor/Scribe/Reviewer), Epic DAG, read-only Ask, safepoint Intervene
     - id: dsh-workbench-roles-epic
       name: './packages/roles-epic/dist/index.js'
-      disabled: true
+      disabled: false
 
     # M3: Pre-PR deterministic quality gate (tools/pre-execute + tools.guard), raw stderr retry, K3 side-effect check
     - id: dsh-workbench-quality-gate
       name: './packages/quality-gate/dist/index.js'
-      disabled: true
+      disabled: false
 
     # M4: Minimal dark-gray SPA (kit.css tokens + dual-graph grid tree) + /workbench aggregated API & SSE
     - id: dsh-workbench-ui

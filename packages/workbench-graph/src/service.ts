@@ -141,6 +141,17 @@ export interface GraphLookResult {
   truncated: boolean;
 }
 
+export interface BootstrapArchitectureOptions {
+  maxModules?: number;
+  lineRef?: string;
+}
+
+export interface BootstrapArchitectureResult {
+  modules: number;
+  dependencies: number;
+  filesWritten: string[];
+}
+
 export interface WorkbenchGraphServiceOptions {
   store: WorkbenchSqlStore;
   resolveCodeAnalysis?: () => CodeAnalysisService;
@@ -203,6 +214,37 @@ function escapeSqlLike(input: string): string {
 
 function ftsTrigramPhrase(query: string): string {
   return `"${query.replaceAll('"', '""')}"`;
+}
+
+function sanitizeModuleId(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[-_.]+|[-_]+$/g, '');
+  return cleaned.length > 0 ? cleaned : 'module';
+}
+
+function moduleGroupingForPath(relPath: string): { id: string; pathPrefix: string } {
+  const parts = relPath.split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return { id: 'root', pathPrefix: relPath };
+  }
+  if (parts[0] === 'packages' && parts.length >= 3 && parts[1]) {
+    return {
+      id: sanitizeModuleId(parts[1]),
+      pathPrefix: `packages/${parts[1]}`,
+    };
+  }
+  if (parts[0] === 'src' && parts.length >= 3 && parts[1]) {
+    return {
+      id: sanitizeModuleId(`src-${parts[1]}`),
+      pathPrefix: `src/${parts[1]}`,
+    };
+  }
+  return {
+    id: sanitizeModuleId(parts[0]!),
+    pathPrefix: parts[0]!,
+  };
 }
 
 async function readGitHeadOid(root: string): Promise<string> {
@@ -1192,6 +1234,120 @@ export class WorkbenchGraphService {
       .join('\n');
     const suffix = rows.length > 8 ? `\n- ...and ${rows.length - 8} more` : '';
     return `[.workbench/ verification needed]\n${listed}${suffix}`;
+  }
+
+  /**
+   * Cold-start bootstrap: infer `.workbench/architecture.json` and `.workbench/modules/<id>.json`
+   * from M1 `captureFileGraph`, grouped by module path and capped at `maxModules` (default 20).
+   */
+  async bootstrapArchitecture(
+    workspaceRoot: string,
+    opts: BootstrapArchitectureOptions = {},
+    signal?: AbortSignal,
+  ): Promise<BootstrapArchitectureResult> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const graphRes = await this.getCodeAnalysis().captureFileGraph(realRoot, {}, signal);
+    if (graphRes.status !== 'ready') {
+      throw new Error(`captureFileGraph failed: ${graphRes.reason}`);
+    }
+
+    const sourceNodes = graphRes.value.nodes.filter(
+      node => node.language !== 'other' && isSafeCatalogPath(node.path),
+    );
+
+    type ModuleBucket = { id: string; paths: Set<string>; files: Set<string> };
+    const buckets = new Map<string, ModuleBucket>();
+    for (const node of sourceNodes) {
+      const { id, pathPrefix } = moduleGroupingForPath(node.path);
+      if (!isSafeCatalogPath(pathPrefix)) continue;
+      let bucket = buckets.get(id);
+      if (!bucket) {
+        bucket = { id, paths: new Set(), files: new Set() };
+        buckets.set(id, bucket);
+      }
+      bucket.paths.add(pathPrefix);
+      bucket.files.add(node.path);
+    }
+
+    const maxModules = Math.max(1, opts.maxModules ?? 20);
+    const sorted = [...buckets.values()].sort((a, b) => {
+      if (b.files.size !== a.files.size) return b.files.size - a.files.size;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+    let finalBuckets: ModuleBucket[];
+    if (sorted.length > maxModules) {
+      const keepCount = maxModules === 1 ? 0 : maxModules - 1;
+      const kept = sorted.slice(0, keepCount);
+      const overflow = sorted.slice(keepCount);
+      const existingMisc = kept.find(b => b.id === 'misc');
+      const miscBucket: ModuleBucket = existingMisc ?? { id: 'misc', paths: new Set(), files: new Set() };
+      for (const extra of overflow) {
+        for (const p of extra.paths) miscBucket.paths.add(p);
+        for (const f of extra.files) miscBucket.files.add(f);
+      }
+      finalBuckets = existingMisc ? kept : [...kept, miscBucket];
+    } else {
+      finalBuckets = sorted;
+    }
+
+    finalBuckets.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    const fileToModule = new Map<string, string>();
+    const dependsByModule = new Map<string, Set<string>>();
+    for (const bucket of finalBuckets) {
+      dependsByModule.set(bucket.id, new Set());
+      for (const f of bucket.files) {
+        fileToModule.set(f, bucket.id);
+      }
+    }
+
+    for (const edge of graphRes.value.edges) {
+      const fromMod = fileToModule.get(edge.from);
+      const toMod = fileToModule.get(edge.to);
+      if (fromMod && toMod && fromMod !== toMod) {
+        dependsByModule.get(fromMod)?.add(toMod);
+      }
+    }
+
+    const writeOpts = opts.lineRef !== undefined ? { lineRef: opts.lineRef } : {};
+    const filesWritten: string[] = [];
+
+    const archRes = await this.writeArchitecture(
+      realRoot,
+      {
+        modules: finalBuckets.map(b => b.id),
+        crossWorkspace: { dependsOn: [], contains: [] },
+      },
+      writeOpts,
+    );
+    filesWritten.push(archRes.path);
+
+    let dependencies = 0;
+    for (const bucket of finalBuckets) {
+      const sortedPaths = [...bucket.paths].sort();
+      const sortedDeps = [...(dependsByModule.get(bucket.id) ?? [])].sort();
+      dependencies += sortedDeps.length;
+      const modRes = await this.writeModule(
+        realRoot,
+        {
+          id: bucket.id,
+          name: bucket.id,
+          responsibility: `Bootstrapped module covering ${sortedPaths.join(', ')} (${bucket.files.size} source files)`,
+          paths: sortedPaths,
+          interfaces: [],
+          dependsOn: sortedDeps.map(to => ({ to, reason: 'observed import dependency' })),
+        },
+        writeOpts,
+      );
+      filesWritten.push(modRes.path);
+    }
+
+    return {
+      modules: finalBuckets.length,
+      dependencies,
+      filesWritten,
+    };
   }
 
   async close(): Promise<void> {

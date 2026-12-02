@@ -209,4 +209,56 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM workbench_arch_snapshots').get() as { cnt: number };
     expect(countRow.cnt).toBe(1);
   }, 20_000);
+
+  it('bootstraps .workbench/ architecture and modules from cold-start captureFileGraph', async () => {
+    await mkdir(join(repo, 'packages/alpha/src'), { recursive: true });
+    await writeFile(
+      join(repo, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          strict: true,
+        },
+        include: ['src/**/*.ts', 'packages/**/*.ts', 'entry.ts'],
+      }),
+      'utf8',
+    );
+    await writeFile(
+      join(repo, 'packages/alpha/src/index.ts'),
+      "import { handle } from '../../../src/api/handler.js';\nexport function runAlpha() { return handle(); }\n",
+      'utf8',
+    );
+    await writeFile(join(repo, 'entry.ts'), "import { add } from './src/core/calc.js';\nexport const v = add(1, 2);\n", 'utf8');
+
+    const result = await graph.bootstrapArchitecture(repo, { maxModules: 20 });
+    expect(result.modules).toBe(4);
+    expect(result.dependencies).toBe(3);
+    expect(result.filesWritten).toEqual(
+      expect.arrayContaining([
+        '.workbench/architecture.json',
+        '.workbench/modules/alpha.json',
+        '.workbench/modules/root.json',
+        '.workbench/modules/src-api.json',
+        '.workbench/modules/src-core.json',
+      ]),
+    );
+
+    const loaded = await graph.loadArchitecture(repo);
+    expect(loaded.status).toBe('ready');
+    expect(loaded.modules.map(m => m.id)).toEqual(['alpha', 'root', 'src-api', 'src-core']);
+    expect(loaded.modules.find(m => m.id === 'src-api')?.dependsOn).toEqual([
+      { to: 'src-core', reason: 'observed import dependency' },
+    ]);
+
+    const diffAfter = await graph.compareArchitecture(repo, { persistSnapshot: false });
+    expect(diffAfter.findings.filter(f => f.kind === 'import_undeclared')).toHaveLength(0);
+    expect(await graph.getStaleSummary(repo)).toBeNull();
+
+    // Verify maxModules cap merges overflow into misc cleanly
+    const capped = await graph.bootstrapArchitecture(repo, { maxModules: 2 });
+    expect(capped.modules).toBe(2);
+    expect(capped.filesWritten).toContain('.workbench/modules/misc.json');
+  }, 20_000);
 });
