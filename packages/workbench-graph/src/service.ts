@@ -12,6 +12,24 @@ import {
   type SymbolQueryResult,
 } from '@dsh-workbench/code-analysis';
 import {
+  captureWorkspaceAnchor,
+  parseStoredAnchor,
+  reconcileCaptureWindowAnchor,
+  unknownAnchor,
+  type SnapshotAnchors,
+  type WorkspaceAnchor,
+} from './anchor.js';
+import {
+  createWorkbenchContextProvider,
+  type ContextProjectionBackend,
+  type KnowledgeMemorySource,
+  type NoteDigestProjectionRow,
+  type RoleContextBinding,
+  type RoleContextProvider,
+  type StaleKnowledgeProjectionRow,
+} from './context-projection.js';
+import { probeGitStatusV2 } from './git-probe.js';
+import {
   ReconcileScheduler,
   type KnowledgeProbeFn,
 } from './reconcile-scheduler.js';
@@ -113,6 +131,8 @@ export interface CompareArchitectureResult {
   status: 'ready' | 'missing' | 'invalid' | 'rejected';
   snapshotId?: string;
   commitOid?: string;
+  /** 本次正式对比采集到的工作区与知识库版本锚点，供消费方做 freshness / Dismiss Stale 判定。 */
+  anchors?: SnapshotAnchors;
   catalogConflicts: KnowledgeConflictV1[];
   findings: FormalObservedFindingV1[];
   summary: FormalDiffSummary;
@@ -551,7 +571,10 @@ export class WorkbenchGraphService {
   private ownedCodeAnalysis: CodeAnalysisService | null = null;
   private readonly defaultLineRef: string;
   private readonly defaultFreshnessMode: FreshnessMode;
+  private readonly probeFn: KnowledgeProbeFn;
   private readonly scheduler: ReconcileScheduler;
+  private readonly knowledgeSources = new Map<string, KnowledgeMemorySource>();
+  private readonly knowledgeAnchorsByScope = new Map<string, WorkspaceAnchor>();
   private readonly runReconcileBound = (
     workspaceRoot: string,
     opts: { lineRef?: string; trigger?: ReconcileTrigger },
@@ -563,7 +586,134 @@ export class WorkbenchGraphService {
     this.resolveCodeAnalysis = options.resolveCodeAnalysis;
     this.defaultLineRef = options.defaultLineRef ?? 'main';
     this.defaultFreshnessMode = options.defaultFreshnessMode ?? 'hybrid';
-    this.scheduler = new ReconcileScheduler(options.probeFn ? { probeFn: options.probeFn } : {});
+    this.probeFn = options.probeFn ?? probeGitStatusV2;
+    this.scheduler = new ReconcileScheduler({ probeFn: this.probeFn });
+  }
+
+  /** 注册可插拔领域知识 / 项目记忆只读源（按唯一 id 管理，返回幂等注销函数）。 */
+  registerKnowledgeSource(source: KnowledgeMemorySource): () => void {
+    const id = source.id.trim();
+    if (!id) {
+      throw new Error('KnowledgeMemorySource id must be a non-empty string');
+    }
+    if (this.knowledgeSources.has(id)) {
+      throw new Error(`Duplicate KnowledgeMemorySource id: ${id}`);
+    }
+    this.knowledgeSources.set(id, source);
+    return () => {
+      if (this.knowledgeSources.get(id) === source) {
+        this.knowledgeSources.delete(id);
+      }
+    };
+  }
+
+  listKnowledgeSources(): readonly KnowledgeMemorySource[] {
+    return [...this.knowledgeSources.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /** 为指定 Role 作用域创建与存储解耦的只读上下文投影器（供 M3 roles-epic 消费）。 */
+  createRoleContextProvider(binding: RoleContextBinding): RoleContextProvider {
+    const backend: ContextProjectionBackend = {
+      defaultLineRef: this.defaultLineRef,
+      loadArchitectureForProjection: (workspaceRoot, _lineRef, signal) =>
+        this.loadArchitecture(workspaceRoot, signal),
+      listStaleKnowledgeForProjection: (repoKey, lineRef): readonly StaleKnowledgeProjectionRow[] => {
+        const rows = this.store.db
+          .prepare(
+            `SELECT path, kind, blob_sha, verify_state, verify_reason
+             FROM workbench_knowledge_files
+             WHERE repo_key = ? AND line_ref = ? AND verify_state = 'needs_verification'
+             ORDER BY path ASC`,
+          )
+          .all(repoKey, lineRef) as Array<{
+            path: string;
+            kind: string;
+            blob_sha: string;
+            verify_state: VerifyState;
+            verify_reason: string | null;
+          }>;
+        return rows.map(r => ({
+          path: r.path,
+          kind: r.kind,
+          blobSha: r.blob_sha,
+          verifyState: r.verify_state,
+          verifyReason: r.verify_reason,
+        }));
+      },
+      listNotesForProjection: (repoKey, lineRef, query): readonly NoteDigestProjectionRow[] => {
+        const rows = this.store.db
+          .prepare(
+            `SELECT kf.path, kf.blob_sha, kf.verify_state, kf.meta_json, kf.entity_id,
+                    COALESCE(f.topic, '') AS fts_topic,
+                    COALESCE(f.conclusion, '') AS fts_conclusion
+             FROM workbench_knowledge_files kf
+             LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+             WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'
+             ORDER BY kf.path ASC`,
+          )
+          .all(repoKey, lineRef) as Array<{
+            path: string;
+            blob_sha: string;
+            verify_state: VerifyState;
+            meta_json: string;
+            entity_id: string | null;
+            fts_topic: string;
+            fts_conclusion: string;
+          }>;
+        const q = query?.trim().toLowerCase() ?? '';
+        const out: NoteDigestProjectionRow[] = [];
+        for (const r of rows) {
+          const meta = parseMetaJson(r.meta_json);
+          if (hasDecodeError(meta)) continue;
+          const noteId = r.entity_id ?? noteRefFromFilePath(r.path)?.noteId ?? r.path;
+          const topic = r.fts_topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
+          const conclusion = r.fts_conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
+          if (q.length > 0) {
+            const hay = `${noteId}\0${topic}\0${conclusion}\0${r.path}`.toLowerCase();
+            if (!hay.includes(q)) continue;
+          }
+          out.push({
+            noteId,
+            path: r.path,
+            blobSha: r.blob_sha,
+            topic,
+            conclusion,
+            verifyState: r.verify_state,
+          });
+        }
+        return out;
+      },
+      listKnowledgeSources: () => this.listKnowledgeSources(),
+    };
+    return createWorkbenchContextProvider(backend, binding);
+  }
+
+  /** 读取最近一次持久化架构快照的锚点；旧格式快照缺锚点时安全返回 null。 */
+  async getLatestArchSnapshotAnchors(workspaceRoot: string): Promise<SnapshotAnchors | null> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const row = this.store.db
+      .prepare(
+        `SELECT summary_json
+         FROM workbench_arch_snapshots
+         WHERE repo_key = ? AND kind = 'formal_diff'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(repoKey) as { summary_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.summary_json) as Record<string, unknown>;
+      const anchors = parsed['anchors'];
+      if (!anchors || typeof anchors !== 'object' || Array.isArray(anchors)) return null;
+      const rec = anchors as Record<string, unknown>;
+      const ws = parseStoredAnchor(rec['workspace']);
+      const kb = parseStoredAnchor(rec['knowledge']);
+      if (!ws || !kb) return null;
+      return { workspace: ws, knowledge: kb };
+    } catch {
+      return null;
+    }
   }
 
   getSqlStore(): WorkbenchSqlStore {
@@ -854,6 +1004,11 @@ export class WorkbenchGraphService {
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? this.defaultLineRef;
     const trigger: ReconcileTrigger = opts.trigger ?? 'manual';
+    // 在扫描知识目录前先记录基准知识锚点，扫描写库结束后复核窗口一致性。
+    const beforeKnowledgeAnchor = await captureWorkspaceAnchor(realRoot, 'knowledge', {
+      probeFn: this.probeFn,
+      signal,
+    });
 
     const existingRows = this.store.db
       .prepare(
@@ -1063,6 +1218,15 @@ export class WorkbenchGraphService {
       });
     }
 
+    const afterKnowledgeAnchor = await captureWorkspaceAnchor(realRoot, 'knowledge', {
+      probeFn: this.probeFn,
+      signal,
+    });
+    this.knowledgeAnchorsByScope.set(
+      `${repoKey}\0${lineRef}`,
+      reconcileCaptureWindowAnchor(beforeKnowledgeAnchor, afterKnowledgeAnchor),
+    );
+
     const stalePaths = [...stalePathsSet].sort();
     return {
       repoKey,
@@ -1226,10 +1390,15 @@ export class WorkbenchGraphService {
     const bytes = encodeArchitectureFile(arch);
     const { realRoot } = await writeFileAtomicUnderRoot(workspaceRoot, ARCHITECTURE_FILE_PATH, bytes);
     const blobSha = gitBlobId(bytes, 'sha1');
-    this.upsertCleanKnowledgeRow(realRoot, opts.lineRef ?? this.defaultLineRef, ARCHITECTURE_FILE_PATH, 'architecture', blobSha, {
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    this.upsertCleanKnowledgeRow(realRoot, lineRef, ARCHITECTURE_FILE_PATH, 'architecture', blobSha, {
       moduleCount: arch.modules.length,
       architecture: arch,
     }, null);
+    this.knowledgeAnchorsByScope.set(
+      `${repoKeyFor(realRoot)}\0${lineRef}`,
+      await captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn }),
+    );
     return { path: ARCHITECTURE_FILE_PATH, blobSha };
   }
 
@@ -1248,11 +1417,16 @@ export class WorkbenchGraphService {
     const bytes = encodeModuleFile(mod);
     const { realRoot } = await writeFileAtomicUnderRoot(workspaceRoot, relPath, bytes);
     const blobSha = gitBlobId(bytes, 'sha1');
-    this.upsertCleanKnowledgeRow(realRoot, opts.lineRef ?? this.defaultLineRef, relPath, 'module', blobSha, {
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    this.upsertCleanKnowledgeRow(realRoot, lineRef, relPath, 'module', blobSha, {
       moduleId: mod.id,
       name: mod.name,
       module: mod,
     }, mod.id);
+    this.knowledgeAnchorsByScope.set(
+      `${repoKeyFor(realRoot)}\0${lineRef}`,
+      await captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn }),
+    );
     return { path: relPath, blobSha };
   }
 
@@ -1383,14 +1557,41 @@ export class WorkbenchGraphService {
     const mode: FreshnessMode = opts.freshnessMode ?? this.defaultFreshnessMode;
 
     let catalog: LoadedArchitectureCatalog;
+    let beforeKnowledgeAnchor: WorkspaceAnchor;
     if (mode === 'strict') {
-      // strict 模式直接基于同一次实盘扫描构造正式目录，并向 M1 透传 strict。
+      // strict 模式先采知识锚再实盘加载目录，避免给旧读取盖上新提交锚点。
+      beforeKnowledgeAnchor = await captureWorkspaceAnchor(realRoot, 'knowledge', {
+        probeFn: this.probeFn,
+        signal,
+      });
       catalog = await this.loadArchitecture(realRoot, signal);
     } else if (mode === 'hybrid') {
       await this.scheduler.ensureFresh(realRoot, repoKey, lineRef, 'hybrid', this.runReconcileBound, signal);
-      catalog = this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot, signal));
+      const cached = this.loadCatalogFromSqlCache(repoKey, lineRef);
+      if (cached) {
+        catalog = cached;
+        beforeKnowledgeAnchor =
+          this.knowledgeAnchorsByScope.get(`${repoKey}\0${lineRef}`) ?? unknownAnchor('knowledge');
+      } else {
+        beforeKnowledgeAnchor = await captureWorkspaceAnchor(realRoot, 'knowledge', {
+          probeFn: this.probeFn,
+          signal,
+        });
+        catalog = await this.loadArchitecture(realRoot, signal);
+      }
     } else {
-      catalog = this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot, signal));
+      const cached = this.loadCatalogFromSqlCache(repoKey, lineRef);
+      if (cached) {
+        catalog = cached;
+        beforeKnowledgeAnchor =
+          this.knowledgeAnchorsByScope.get(`${repoKey}\0${lineRef}`) ?? unknownAnchor('knowledge');
+      } else {
+        beforeKnowledgeAnchor = await captureWorkspaceAnchor(realRoot, 'knowledge', {
+          probeFn: this.probeFn,
+          signal,
+        });
+        catalog = await this.loadArchitecture(realRoot, signal);
+      }
     }
 
     if (catalog.status === 'missing' || !catalog.adopted) {
@@ -1405,6 +1606,11 @@ export class WorkbenchGraphService {
       };
     }
 
+    // 在源码观测前先采工作区锚点，分析完成后再复核同一扫描窗口。
+    const beforeWorkspaceAnchor = await captureWorkspaceAnchor(realRoot, 'workspace', {
+      probeFn: this.probeFn,
+      signal,
+    });
     const graphRes = await this.getCodeAnalysis().captureFileGraph(
       realRoot,
       {
@@ -1427,12 +1633,19 @@ export class WorkbenchGraphService {
 
     const findings = compareFormalObservedGraphs(catalog.adopted, graphRes.value);
     const summary = summarizeFormalDiff(findings, opts.maxBytes ?? MAX_OUTPUT_BYTES);
-    const commitOid = await readGitHeadOid(realRoot);
+    const [afterWorkspaceAnchor, afterKnowledgeAnchor] = await Promise.all([
+      captureWorkspaceAnchor(realRoot, 'workspace', { probeFn: this.probeFn, signal }),
+      captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn, signal }),
+    ]);
+    const anchors: SnapshotAnchors = {
+      workspace: reconcileCaptureWindowAnchor(beforeWorkspaceAnchor, afterWorkspaceAnchor),
+      knowledge: reconcileCaptureWindowAnchor(beforeKnowledgeAnchor, afterKnowledgeAnchor),
+    };
+    const commitOid = anchors.workspace.headOid ?? (await readGitHeadOid(realRoot));
     let snapshotId: string | undefined;
 
     if (opts.persistSnapshot !== false) {
       snapshotId = `arch_${randomUUID()}`;
-      const repoKey = repoKeyFor(realRoot);
       const now = new Date().toISOString();
       this.store.atomic(() => {
         this.store.db
@@ -1444,8 +1657,17 @@ export class WorkbenchGraphService {
             snapshotId!,
             repoKey,
             commitOid,
-            JSON.stringify({ total: summary.total, byKind: summary.byKind, conflictCount: catalog.conflicts.length }),
-            JSON.stringify({ findings, catalogConflicts: catalog.conflicts }),
+            JSON.stringify({
+              total: summary.total,
+              byKind: summary.byKind,
+              conflictCount: catalog.conflicts.length,
+              anchors,
+            }),
+            JSON.stringify({
+              findings,
+              catalogConflicts: catalog.conflicts,
+              anchors,
+            }),
             now,
           );
       });
@@ -1455,6 +1677,7 @@ export class WorkbenchGraphService {
       status: catalog.status === 'invalid' ? 'invalid' : 'ready',
       ...(snapshotId ? { snapshotId } : {}),
       commitOid,
+      anchors,
       catalogConflicts: catalog.conflicts,
       findings,
       summary,

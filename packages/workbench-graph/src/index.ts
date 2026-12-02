@@ -230,6 +230,8 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
   });
 }
 
+export * from './anchor.js';
+export * from './context-projection.js';
 export * from './schema.js';
 export * from './code-index-store.js';
 export * from './codec.js';
