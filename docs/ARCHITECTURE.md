@@ -1,19 +1,19 @@
-# `dsh-workbench` Architecture & Upstream Contract Alignment
+# `dsh-workbench` 架构设计与上游契约对齐
 
-> Status: **M0 Source-Verified Baseline** — Every upstream file path, symbol name, config key, SQL DDL statement, and line reference in this document was verified directly against `/home/hyh001/projects/agent-platform/refs/deepseek-harness`, `/home/hyh001/projects/agent-platform/refs/dsh-superagent-prototype`, and `/home/hyh001/projects/agent-platform/refs/coding-platform` (zero guessed APIs).
+> 状态：**M0 上游源码核验基线 + `fix/m1-m2-core`（Batch 1–3）同步更新** —— 文档中引用的上游文件路径、符号名、配置键、SQL DDL 与源码行号均直接核对自 `/home/hyh001/projects/agent-platform/refs/deepseek-harness`、`/home/hyh001/projects/agent-platform/refs/dsh-superagent-prototype` 与 `/home/hyh001/projects/agent-platform/refs/coding-platform`，SQLite Schema 与控制平面已同步当前仓库实现（无猜测 API）。
 
 ---
 
-## 1. DSH Runtime & Cordis Plugin Contract (`refs/deepseek-harness`)
+## 1. DSH 运行时与 Cordis 插件契约（`refs/deepseek-harness`）
 
-### 1.1 Cordis & Configuration Schema Packages
-- **Core framework**: `@deepseek-ai/cordis` (`4.0.5-alpha.1` in `dsh-superagent`; `4.2.0-alpha.2` in `refs/deepseek-harness/vendor/cordis`), exporting `Context`, `Service`, `Plugin.Base`, `Inject`, `ctx.plugin`, `ctx.inject`, `ctx.effect`, `ctx.on` / `ctx.once` (`emit`, `waterfall`, `bail`, `parallel`, `serial`), `ctx.isolate`, `ctx.intercept`.
-- **Plugin config schema**: `@deepseek-ai/schemastery` (`3.18.5-alpha.1` / `3.20.0-alpha.2`, forked `schemastery` with `.volatile()` patch P8), imported as `import s from '@deepseek-ai/schemastery'` to declare `export const Config = s.object(...)`.
-- **Context augmentation**: Each host/client plugin declares `declare module '@deepseek-ai/cordis' { interface Context { ... } interface Events { ... } }`. Host and client graphs run in separate Cordis realms bridged by Typert (`@deepseek-ai/dsh-api-gateway`).
+### 1.1 Cordis 框架与配置 Schema 包
+- **核心框架**：`@deepseek-ai/cordis`（`dsh-superagent` 基线为 `4.0.5-alpha.1`；`refs/deepseek-harness/vendor/cordis` 为 `4.2.0-alpha.2`），导出 `Context`、`Service`、`Plugin.Base`、`Inject`、`ctx.plugin`、`ctx.inject`、`ctx.effect`、`ctx.on` / `ctx.once`（`emit`、`waterfall`、`bail`、`parallel`、`serial`）、`ctx.isolate`、`ctx.intercept`。
+- **插件配置 Schema**：`@deepseek-ai/schemastery`（`3.18.5-alpha.1` / `3.20.0-alpha.2`，含 `.volatile()` 补丁 P8），通过 `import s from '@deepseek-ai/schemastery'`（或默认导出 `Schema`）声明 `export const Config = s.object(...)`。
+- **Context 类型扩展**：每个宿主或客户端插件通过 `declare module '@deepseek-ai/cordis' { interface Context { ... } interface Events { ... } }` 扩展类型。宿主图与客户端图运行在彼此隔离的 Cordis 实例中，通过 Typert（`@deepseek-ai/dsh-api-gateway`）桥接。
 
-### 1.2 Bundle Discovery: `cordis.patch.yml` vs `cordis.yml`
-- **Important runtime invariant**: `apps/cli/src/profile-boot.ts` overwrites `$DSH_HOME/profiles/<name>/cordis.yml` to `[]` on every boot (`apps/cli/reference/README.md:13`). DSH does **not** treat a profile-level `cordis.yml` as an authored config file.
-- **Bundle manifest (`package.json#dsh`)** (`packages/util/package-manifest/src/types.ts:32-41`):
+### 1.2 Bundle 发现机制：`cordis.patch.yml` 与 `cordis.yml`
+- **关键运行时不变量**：`apps/cli/src/profile-boot.ts` 每次启动都会将 `$DSH_HOME/profiles/<name>/cordis.yml` 覆写为 `[]`（参见 `apps/cli/reference/README.md:13`）。DSH **不会**把 profile 目录下的 `cordis.yml` 当作手写主配置。
+- **Bundle 清单（`package.json#dsh`）**（`packages/util/package-manifest/src/types.ts:32-41`）：
   ```json
   "dsh": {
     "manifestVersion": 1,
@@ -21,117 +21,122 @@
     "client": { "platform": "web", "inject": ["..."] }
   }
   ```
-- **Patch composition order**:
-  1. Empty root `[]`
-  2. Each bundle's `dsh.bundle.patch` files in `dsh.profile.bundles` order
+- **Patch 叠加顺序**：
+  1. 空根配置 `[]`
+  2. 按 `dsh.profile.bundles` 顺序加载各个 Bundle 的 `dsh.bundle.patch`
   3. `$DSH_HOME/profiles/<name>/cordis.patch.yml`
   4. `$DSH_HOME/cordis.patch.yml`
-  5. `--patch <path>` CLI overlays
-- **Patch semantics**: `- insert: [{ id, name, config?, disabled?, inject?, isolate?, intercept? }]` appends entries; `{ id, config }` patches an existing row and **replaces the entire `config` object** rather than deep-merging (`vendor/include/src/patch.ts:165-178`). Relative `./` entry paths in `insert` are anchored to the patch file's directory (`anchorInsertedPluginNames`, `packages/boot/app-boot/src/index.ts:566-576`).
-- **Home isolation (`$DSH_HOME`)**: `resolveDshHome()` (`packages/util/home-paths/src/index.ts:101-137`) reads `process.env.DSH_HOME` before defaulting to `~/.dsh`. **`.env` files are forbidden from setting `DSH_*` (`BOOTSTRAP_PREFIXES`, `app-boot/src/index.ts:163`)**, so `DSH_HOME` must be exported in the process environment.
+  5. `--patch <path>` 命令行覆盖文件
+- **Patch 合并语义**：`- insert: [{ id, name, config?, disabled?, inject?, isolate?, intercept? }]` 用于追加插件节点；`{ id, config }` 用于覆写既有条目，注意它会**整块替换 `config` 对象**而不是深合并（`vendor/include/src/patch.ts:165-178`）。`insert` 中的 `./` 相对路径会锚定到所在 patch 文件目录（`anchorInsertedPluginNames`，`packages/boot/app-boot/src/index.ts:566-576`）。
+- **主目录隔离（`$DSH_HOME`）**：`resolveDshHome()`（`packages/util/home-paths/src/index.ts:101-137`）优先读取 `process.env.DSH_HOME`，否则回退到 `~/.dsh`。**`.env` 文件严禁设置 `DSH_*` 变量（`BOOTSTRAP_PREFIXES`，`app-boot/src/index.ts:163`）**，因此必须在父进程环境变量中导出 `DSH_HOME`。
 
-### 1.3 Model Tools (`@deepseek-ai/dsh-tools`, `ctx.tools`)
-- Registered via `ctx.tools.register(definition)` (`packages/core/tools/src/index.ts:34-38,166-196`).
-- Schema accepts either DSH's `defineTool` DSL (`ParameterSchemaSpec` / `ValueSchemaSpec`, `packages/core/tools/src/schema.ts`) or standard JSON Schema (`z.toJSONSchema(schema)` as used in `dsh-superagent/src/app/sessions.ts:208`).
-- Execution lifecycle events (`packages/core/tools/src/events.ts:18-49`):
-  - `'tools/pre-execute'` (waterfall returning `PreToolDecision`: `'allow' | 'deny' | 'cancel' | 'ask'`)
-  - `'tools/execute'` (waterfall)
-  - `'tools/post-execute'` (waterfall -> `'accept' | 'block'`)
-  - `'tools/result'` (emit)
-- Scoped controls (`packages/core/tools/src/index.ts:261-359,533-550`):
-  - `agent.ctx.tools.restrict({ allow?, deny? })` filters **inherited/global** tools while keeping **`own.candidates`** (tools registered directly on `agent.ctx.tools`) exempt.
-  - `ctx.tools.guard(fn)` adds a monotonic denial check evaluated after `tools/pre-execute`.
-  - `ToolBatch` defaults `maxParallelToolCalls = 10` (`packages/core/tools/src/batch.ts:24`).
+### 1.3 模型工具系统（`@deepseek-ai/dsh-tools`，`ctx.tools`）
+- 通过 `ctx.tools.register(definition)` 注册工具（`packages/core/tools/src/index.ts:34-38,166-196`）。
+- 参数 Schema 既可使用 DSH `defineTool` DSL（`ParameterSchemaSpec` / `ValueSchemaSpec`，`packages/core/tools/src/schema.ts`），也可使用标准 JSON Schema（例如 `dsh-superagent/src/app/sessions.ts:208` 的 `z.toJSONSchema(schema)`）。
+- 工具执行生命周期事件（`packages/core/tools/src/events.ts:18-49`）：
+  - `'tools/pre-execute'`（waterfall，返回 `PreToolDecision`：`'allow' | 'deny' | 'cancel' | 'ask'`）
+  - `'tools/execute'`（waterfall）
+  - `'tools/post-execute'`（waterfall -> `'accept' | 'block'`）
+  - `'tools/result'`（emit）
+- 作用域隔离控制（`packages/core/tools/src/index.ts:261-359,533-550`）：
+  - `agent.ctx.tools.restrict({ allow?, deny? })` 会过滤**继承/全局注册**的工具，但**保留 `own.candidates`**（即直接注册在当前 `agent.ctx.tools` 上的自有工具）。
+  - `ctx.tools.guard(fn)` 提供单调拒绝检查，在 `tools/pre-execute` 之后执行。
+  - `ToolBatch` 默认 `maxParallelToolCalls = 10`（`packages/core/tools/src/batch.ts:24`）。
 
-### 1.4 System Prompts, Presets & Prompt Prefix Cache (`ctx.systemPrompt`, `ctx.agentPresets`)
-- `ctx.systemPrompt` (`packages/core/system-prompt/src/index.ts:547-640`):
-  - `.section({ name, order, interpolate, text, complete? })`: static/semi-static system instructions. Setting `complete: true` discards all other sections (`L808-811`).
-  - `.context({ name, order, text })`: dynamic runtime facts projected by `RuntimeContextProjection` (`packages/core/agent-loop/src/runtime-context.ts:76-92`) as a trailing `user/message` snapshot **only when changed**, preserving the KV prefix cache.
-  - `.variable(name, provider)` & `'system-prompt/assemble'` waterfall.
-- **Prefix Cache discipline**: System prompt mutations emit delta `system/message` (`surfaceOp: 'append'`) via `assembleSystemAdmission()` (`system-prompt/src/admission.ts:87-194`); full rebuild (`surfaceOp: 'replace'`) happens only on compaction or `complete` mode switch. Tools stay constant across turns/modes (mid-session changes append `developer/message` referencing `headerSeq`).
-- `ctx.agentPresets.register(...)` (`packages/preset/agent-preset-registry/src/index.ts:107-127`) or `@deepseek-ai/dsh-agent-preset` YAML rows mount isolated plugin sets per preset without leaking services to root.
+### 1.4 系统提示词、角色预设与 KV 前缀缓存（`ctx.systemPrompt`、`ctx.agentPresets`）
+- `ctx.systemPrompt`（`packages/core/system-prompt/src/index.ts:547-640`）：
+  - `.section({ name, order, interpolate, text, complete? })`：用于静态或半静态系统指令。若设置 `complete: true`，会丢弃其他外部注入的 section（`L808-811`）。
+  - `.context({ name, order, text })`：用于动态运行时事实，由 `RuntimeContextProjection`（`packages/core/agent-loop/src/runtime-context.ts:76-92`）**仅在内容发生变化时**投影为尾部 `user/message` 快照，从而保护模型 KV Prefix Cache 不被击穿。
+  - `.variable(name, provider)` 与 `'system-prompt/assemble'` waterfall。
+- **前缀缓存纪律**：常规系统提示词增量通过 `assembleSystemAdmission()`（`system-prompt/src/admission.ts:87-194`）以 `system/message`（`surfaceOp: 'append'`）追加；仅在压缩或切换 `complete` 模式时才全量重建（`surfaceOp: 'replace'`）。工具列表在会话轮次间保持稳定（中途变更会追加引用 `headerSeq` 的 `developer/message`）。
+- **Agent Presets**：`ctx.agentPresets.register(...)`（`packages/preset/agent-preset-registry/src/index.ts:107-127`）或 `@deepseek-ai/dsh-agent-preset` YAML 条目可为每个角色预设挂载隔离的插件集合，避免服务污染根作用域。
 
-### 1.5 Filesystem, Shell & Sandbox (`ctx.fs`, `ctx.subprocess`, `ctx.sandbox`)
-- `ctx.fs` (`@deepseek-ai/dsh-fs`, `SandboxedFileSystem` in `packages/fs/fs-sandbox/src/index.ts`): wraps `resolve`, `processPath`, `stat`, `lstat`, `readText`, `readBytes`, `listDir`, `writeText`, `editText`, `patchText`, `deleteFile`, `moveFile`, and `fs/*-intent` waterfalls.
-- `ctx.sandbox` (`LocalSandboxProvider`, `packages/sandbox/sandbox-local/src/index.ts:178-185,553-564`):
-  - `PLATFORM_CHAINS.linux = ['bwrap', 'landlock']`.
-  - **Host verification**: On Ubuntu 24.04 with AppArmor unprivileged userns restrictions, `bwrap` exits `1` (`bwrap: setting up uid map: Permission denied`). DSH automatically falls back to `landlock`: the prebuilt `@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run` bundled with `@deepseek-ai/dsh@0.2.1-rc.3` was verified on this host (`landlock-run --probe` -> `landlock: fully enforced`, `exit=0`).
-  - **Fail-closed rule**: If running from source (`refs/deepseek-harness`) where `--host-addon-only` skips `landlock-run` and `musl-gcc` is absent, DSH throws `SandboxUnavailableError` (`SANDBOX_UNAVAILABLE`) and **never** falls back to unconfined execution unless `DSH_PERMISSION_MODE=danger-full-access` or `sandbox.runnerCommand` is set (`dsh-superagent` managed sessions already run with `danger-full-access`).
+### 1.5 文件系统、子进程与沙箱（`ctx.fs`、`ctx.subprocess`、`ctx.sandbox`）
+- `ctx.fs`（`@deepseek-ai/dsh-fs`，`SandboxedFileSystem` 位于 `packages/fs/fs-sandbox/src/index.ts`）：封装 `resolve`、`processPath`、`stat`、`lstat`、`readText`、`readBytes`、`listDir`、`writeText`、`editText`、`patchText`、`deleteFile`、`moveFile` 以及 `fs/*-intent` waterfall 钩子。
+- `ctx.sandbox`（`LocalSandboxProvider`，`packages/sandbox/sandbox-local/src/index.ts:178-185,553-564`）：
+  - `PLATFORM_CHAINS.linux = ['bwrap', 'landlock']`。
+  - **宿主机实测结果**：在启用了 AppArmor 非特权 userns 限制的 Ubuntu 24.04 上，`bwrap` 会退出 `1`（`bwrap: setting up uid map: Permission denied`）。DSH 会自动回退到 `landlock`：随 `@deepseek-ai/dsh@0.2.1-rc.3` 附带的 `@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run` 已在本机实测通过（`landlock-run --probe` -> `landlock: fully enforced`，`exit=0`）。
+  - **Fail-Closed 规则**：若从 `refs/deepseek-harness` 源码构建运行且 `--host-addon-only` 跳过了 `landlock-run`、宿主机又无 `musl-gcc`，DSH 会直接抛出 `SandboxUnavailableError`（`SANDBOX_UNAVAILABLE`），**绝不会**静默退回无沙箱执行，除非显式设置 `DSH_PERMISSION_MODE=danger-full-access` 或配置 `sandbox.runnerCommand`（`dsh-superagent` 托管会话本身以 `danger-full-access` 运行）。
 
-### 1.6 Append-Only Event Log, Forking & Safepoints (`ctx.sessions`, `ctx.sessionQuery`, `ctx.sessionController`)
-- `SESSION_FORMAT_VERSION = 4` (`packages/core/session/src/types.ts:90`), persisted by default via `@deepseek-ai/dsh-session-persistence-jsonl` at `$DSH_HOME/sessions/<projectKey>/<encodedSessionId>/session.v4.jsonl[.zstd]`.
-- `ctx.sessionQuery` (`@deepseek-ai/dsh-session-query`): non-activating read-only queries (`observeSession`, `readSession`, `listSessions`, `searchSessions`).
-- `ctx.sessions.fork` (`core/session/src/fork.ts:21-30`, `index.ts:1149-1201`): copies inclusive event prefix `events[0..boundary]`, appends `session/end-seed { inherited: true }`, and closes open tails with `openTurnClosers(..., { kind: 'forked' })`.
-- `agent.cancel(cause, { keepInbox? })` (`agent-loop/src/agent.ts:188-198,285-591`): enforces clean safepoints at `preStep`, stream `interruptedBlocks()` (`assistant/message { interrupted: true }`), mid-`ToolBatch` (`TOOL_ABORTED_BEFORE_DISPATCH`), and crash recovery `interruptedTurnClosers()`.
+### 1.6 只追加事件日志、会话派生与安全点（`ctx.sessions`、`ctx.sessionQuery`、`ctx.sessionController`）
+- `SESSION_FORMAT_VERSION = 4`（`packages/core/session/src/types.ts:90`），默认通过 `@deepseek-ai/dsh-session-persistence-jsonl` 持久化在 `$DSH_HOME/sessions/<projectKey>/<encodedSessionId>/session.v4.jsonl[.zstd]`。
+- `ctx.sessionQuery`（`@deepseek-ai/dsh-session-query`）：非激活式只读查询接口（`observeSession`、`readSession`、`listSessions`、`searchSessions`）。
+- `ctx.sessions.fork`（`core/session/src/fork.ts:21-30`，`index.ts:1149-1201`）：复制闭区间事件前缀 `events[0..boundary]`，追加 `session/end-seed { inherited: true }`，并用 `openTurnClosers(..., { kind: 'forked' })` 收口未闭合尾部。
+- `agent.cancel(cause, { keepInbox? })`（`agent-loop/src/agent.ts:188-198,285-591`）：在 `preStep`、流中断 `interruptedBlocks()`（`assistant/message { interrupted: true }`）、`ToolBatch` 中途（`TOOL_ABORTED_BEFORE_DISPATCH`）及崩溃恢复 `interruptedTurnClosers()` 上提供干净的停靠安全点。
 
-### 1.7 WebServer, SSE & Client UI Slots (`ctx.webServer`, `ctx.slots`, `ctx.sidebarRightTabs`)
-- `ctx.webServer` (`@deepseek-ai/dsh-host-webserver/src/index.ts`): registers `kind: 'exact' | 'prefix'` HTTP routes (duplicate prefix paths throw `L522-524`); `handler(req, res, peer)` owns the full Node response lifecycle for SSE (`Content-Type: text/event-stream` bypasses gzip at `L322`).
-- `dsh.client` bundles (`tsdown` CJS `window.__ModuleLoader__.load`, loaded by `@deepseek-ai/dsh-client-modules`) register UI components into `ctx.slots` (`'sidebar.panellist'` + `'main'`, `'sidebar.panellist.trailing'`, `'shell.overlay'`, or `'sidebar.right.pane.tab'` via `ctx.sidebarRightTabs`).
+### 1.7 WebServer、SSE 与前端 Slot（`ctx.webServer`、`ctx.slots`、`ctx.sidebarRightTabs`）
+- `ctx.webServer`（`@deepseek-ai/dsh-host-webserver/src/index.ts`）：注册 `kind: 'exact' | 'prefix'` HTTP 路由（重复注册同路径 prefix 会抛错，`L522-524`）；`handler(req, res, peer)` 对 SSE 响应直接接管生命周期（返回 `Content-Type: text/event-stream` 时会在 `L322` 自动跳过 gzip 压缩）。
+- `dsh.client` 前端 Bundle（`tsdown` CJS，经 `@deepseek-ai/dsh-client-modules` 由 `window.__ModuleLoader__.load` 加载）向 `ctx.slots` 注册组件（`'sidebar.panellist'` + `'main'`、`'sidebar.panellist.trailing'`、`'shell.overlay'`，或通过 `ctx.sidebarRightTabs` 注册 `'sidebar.right.pane.tab'`）。
 
-### 1.8 Runtime Baseline & `0.2.1-rc.3` vs `0.2.3-alpha.3` Version Skew
-| Dimension | `dsh-superagent` Baseline (`0.2.1-rc.3`) | `refs/deepseek-harness` (`0.2.3-alpha.3`) | Impact on `dsh-workbench` |
+### 1.8 运行时基线与 `0.2.1-rc.3` vs `0.2.3-alpha.3` 版本差异对照
+| 对比维度 | `dsh-superagent` 基线（`0.2.1-rc.3`） | `refs/deepseek-harness`（`0.2.3-alpha.3`） | 对 `dsh-workbench` 的影响 |
 |---|---|---|---|
-| Node `engines` | `^22.19.0 \|\| >=24.0.0` | `^24.22.3 \|\| >=26.13.1` | Host runs Node `v24.22.3`; satisfies both |
-| `@deepseek-ai/cordis` | `4.0.5-alpha.1` | `4.2.0-alpha.2` | `dsh-workbench` pins `4.0.5-alpha.1` peer/devDep matching `dsh-superagent` in M0–M4 |
-| `WebRoute.auth` default | Implicit cookie/sameOrigin patterns (`http.ts:234` omits `auth`) | Defaults to `'required'` (`webserver/src/index.ts:124,781`) | Workbench `/workbench` routes MUST explicitly verify cookie/launch-token auth AND loopback `sameOrigin` |
-| `dsh` binary in M0 | `@deepseek-ai/dsh@0.2.1-rc.3` | Source build (`apps/cli/src/bin.ts`) | M0 Demo uses `@deepseek-ai/dsh@0.2.1-rc.3` per `docs/006-deployment.md:76` |
+| Node `engines` | `^22.19.0 \|\| >=24.0.0` | `^24.22.3 \|\| >=26.13.1` | 宿主机使用 Node `v24.22.3`，同时满足两边 |
+| `@deepseek-ai/cordis` | `4.0.5-alpha.1` | `4.2.0-alpha.2` | `dsh-workbench` 固定对等/开发依赖为 `4.0.5-alpha.1` 以匹配 `dsh-superagent` |
+| `WebRoute.auth` 默认值 | 隐式按 cookie / sameOrigin 校验（`http.ts:234` 省略了 `auth`） | 默认 `'required'`（`webserver/src/index.ts:124,781`） | Workbench `/workbench` 路由必须显式校 cookie/launch-token 鉴权与 loopback `sameOrigin` |
+| `dsh` 可执行文件 | `@deepseek-ai/dsh@0.2.1-rc.3` | 源码构建（`apps/cli/src/bin.ts`） | 本地 Demo 遵循 `docs/006-deployment.md:76` 使用 `@deepseek-ai/dsh@0.2.1-rc.3` |
 
 ---
 
-## 2. `dsh-superagent-prototype` Architecture & Non-Forking Extension Points
+## 2. `dsh-superagent-prototype` 架构与 5 个非侵入扩展点
 
-### 2.1 Core Flow (`docs/000`–`008` + `src/`)
-- **Ingress & Observe Mode**: `SourceKind` plugins (`github`, `feishu`) push `Trigger`s to `Intake.receive()` (`src/core/intake.ts`). Subscribed threads wake existing Tickets; unowned threads batch into `Evals` -> deterministic `policy.gate()` (`src/policy.ts`, 3-cell `admission` matrix in `src/admission.ts`) -> `MasterAssessor` (`ROUTER_PRESET` `masterId` session). Under default `eval.mode = 'observe'`, inferred accepts downgrade to `ignore` with `audit.would_accept = true` without spawning Tickets (`src/policy.ts:55-58`).
-- **Execution & Worktree Isolation**: Accepted Requests become `Ticket`s (`src/core/tickets.ts`, 7-stage precedence in `src/core/stage.ts`). `DshExecutor` (`src/executor/dsh.ts`) runs `settings.executor.prepare` in an isolated worktree `<kebab-name>-<ticketId.slice(0,12)>`, installs shims (`worker-bin`, `worker-gitconfig`, `src/infra/environment.ts`), and spawns `worker-<ticketId>` under `WORKER_PRESET` (`5s` foreground shell/job timeout, `maxWorkers` + 1 `'person'` slot).
-- **Effects & Outbox**: Durable SQLite `effect` queue (`assessment`, `launch`, `delivery`, `relay`, `notice`, `reply`) and ordered idempotent `outbox` delivery (`src/app/effects.ts`, `src/app/outbox.ts`).
+### 2.1 核心主流程（`docs/000`–`008` 与 `src/`）
+- **接入与 Observe 模式**：`SourceKind` 插件（`github`、`feishu`）把 `Trigger` 推入 `Intake.receive()`（`src/core/intake.ts`）。已订阅线程唤醒既有 Ticket；未归属线程汇总成 `Evals` -> 经过确定性 `policy.gate()`（`src/policy.ts`，含 `src/admission.ts` 3 格矩阵）-> 由 `MasterAssessor`（`ROUTER_PRESET` 的 `masterId` 会话）裁决。在默认 `eval.mode = 'observe'` 下，推断为受理的条目会被降级为 `ignore` 并记录 `audit.would_accept = true`，不实际派发 Ticket（`src/policy.ts:55-58`）。
+- **执行与 Worktree 隔离**：通过的请求生成 `Ticket`（`src/core/tickets.ts`，`src/core/stage.ts` 7 阶段状态优先级）。`DshExecutor`（`src/executor/dsh.ts`）在隔离 worktree `<kebab-name>-<ticketId.slice(0,12)>` 中运行 `settings.executor.prepare`，安装 shims（`worker-bin`、`worker-gitconfig`，`src/infra/environment.ts`），并用 `WORKER_PRESET` 拉起 `worker-<ticketId>`（前台 shell/job 默认 5 秒转后台，`maxWorkers` + 1 个 `'person'` 槽位）。
+- **副作用与 Outbox**：使用持久化 SQLite `effect` 队列（`assessment`、`launch`、`delivery`、`relay`、`notice`、`reply`）以及幂等有序 `outbox` 投递（`src/app/effects.ts`、`src/app/outbox.ts`）。
 
-### 2.2 Existing `node:sqlite` Storage (`<stateDir>/orchestrator.sqlite`)
-- Driver: Node built-in `node:sqlite` (`DatabaseSync`, `src/app/store.ts:2`), `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;`, cross-process directory lock via `proper-lockfile` (`lockSync(stateDir)`), nested in-process transactions via `SAVEPOINT` (`store.atomic()`).
-- **9 existing tables** (`src/app/store.ts:30-44,64,71-87`): `kv` (holds `'schema' = 11`), `trigger`, `disposition`, `thread`, `ticket`, `decision`, `outbox`, `trigger_thread`, `effect` (plus generated columns + partial indexes inspected via `sqlite_master` `sql` string comparison at `L107-111`).
+### 2.2 既有 `node:sqlite` 存储（`<stateDir>/orchestrator.sqlite`）
+- **驱动与并发锁**：采用 Node 内置 `node:sqlite`（`DatabaseSync`，`src/app/store.ts:2`），启用 `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;`，跨进程通过 `proper-lockfile`（`lockSync(stateDir)`）加目录锁，进程内嵌套事务通过 `SAVEPOINT`（`store.atomic()`）实现。
+- **既有 9 张表**（`src/app/store.ts:30-44,64,71-87`）：`kv`（内含 `'schema' = 11`）、`trigger`、`disposition`、`thread`、`ticket`、`decision`、`outbox`、`trigger_thread`、`effect`（包含生成列与部分索引；启动时会在 `L107-111` 通过比对 `sqlite_master` 的 `sql` 文本校验结构）。
 
-### 2.3 Five Concrete Non-Forking Extension Points
-1. **Shared SQLite (`store.db` + `store.atomic()`)**:
-   - `Runtime` exposes `super(ctx, 'orchestrator')` (`src/app/runtime.ts:88`). Although its TS augmentation narrows `ctx.orchestrator` to `SourceHost`, runtime `ctx.orchestrator` IS `Runtime`, holding `readonly store: { db: DatabaseSync; atomic: <T>(op: () => T) => T }`.
-   - `workbench-graph` injects `['orchestrator']`, obtains `(ctx.orchestrator as OrchestratorRuntimeInternal).store` behind a typed adapter interface (accepting `:memory:` `DatabaseSync` in tests), initializes `workbench_*` tables, and stores workbench schema version in `kv['workbench-schema']` (never altering `dsh-superagent`'s 9 tables or `kv['schema']`).
-2. **Pre-PR Interception (Replacing Nonexistent `before_pr`)**:
-   - **Verified**: `before_pr` / `beforePr` does **not** exist in either upstream repo. Workers run `gh pr create` via `bash`/`pwsh` (`worker-bin/gh`) and report PR numbers via `orchestrator_report` (`src/app/tools/executor.ts:82-102`), while `Engine` `DomainEvents` remain private to `Runtime`.
-   - **Solution**: `quality-gate` hooks `ctx.on('tools/pre-execute', ...)` (waterfall) and `ctx.tools.guard(...)`:
-     - When `exec.agent?.id.startsWith('worker-')` and (`exec.name` is `'bash'`|`'pwsh'` with `command` matching `gh pr create` or `git push`, OR `exec.name === 'orchestrator_report'` with `pr_number != null || state === 'ready'`), run deterministic checks + K3 tally + Reviewer verdict.
-     - On failure below `maxRetries`, return `{ kind: 'deny', reason: <raw command + exitCode + stderr> }` so the Worker fixes and retries directly. After `maxRetries`, escalate to `person/review` / `blocked`.
-3. **Bypassing `tools.restrict()` Masking**:
-   - `Sessions.decorate` (`src/app/sessions.ts:263,293`) calls `agent.ctx.tools.restrict({ allow: ... })` inside `ctx.on('agent/created')` on `masterId`, `worker-<ticketId>`, and worker subagents. Globally registered `ctx.tools.register(...)` tools are invisible!
-   - **Solution**: Register Workbench tools inside `ctx.on('agent/created', ({ agent }) => ...)` directly onto `agent.ctx.tools.register(...)` (landing in `own.candidates`, exempt from `restrict()`).
-4. **Router `complete: true` System Prompt Constraint**:
-   - `masterId` registers `dsh-superagent-policy` with `complete: true` (`src/app/sessions.ts:249`), discarding external `systemPrompt.section` calls on the Router.
-   - **Solution**: Worker sessions (`!master`) accept additional `systemPrompt.section` / `context` injections (used by `code-analysis` & `workbench-graph`), while Secretary / Advisor / Scribe / Reviewer run as dedicated `dsh-workbench-*` Agent Presets (`order: 92–95`, `roles-epic`).
-5. **Panel UI & `/workbench` HTTP/SSE Routes**:
-   - `dsh-superagent`'s `src/client/app.tsx` has closed hardcoded tabs (zero slots), and `ctx.webServer.register` forbids duplicate `/orchestrator` prefix routes.
-   - **Solution**: `workbench-ui` mounts `/workbench` on `ctx.webServer` (loopback `127.0.0.1`, `sameOrigin`, `x-workbench-request: 1`, `text/event-stream` SSE) and ships its own `dsh.client` browser bundle claiming DSH Web Shell slots (`'sidebar.panellist'` + `'main'`, plus optional `'sidebar.right.pane.tab'` / `'sidebar.panellist.trailing'`).
+### 2.3 五个非侵入扩展接入点（严禁修改参考仓源码）
+1. **共享 SQLite（`store.db` + `store.atomic()`）**：
+   - `Runtime` 通过 `super(ctx, 'orchestrator')` 暴露自身（`src/app/runtime.ts:88`）。虽然 TS 类型声明将 `ctx.orchestrator` 收窄为 `SourceHost`，但运行时对象实际上就是 `Runtime`，内部持有 `readonly store: { db: DatabaseSync; atomic: <T>(op: () => T) => T }`。
+   - `workbench-graph` 注入 `['orchestrator']`，通过类型化适配器接口读取 `(ctx.orchestrator as OrchestratorRuntimeInternal).store`（单测下可直接传入 `:memory:` `DatabaseSync`），初始化 `workbench_*` 扩展表，并将版本号保存在 `kv['workbench-schema']`（当前版本 `3`，绝不改动上游 9 张表及 `kv['schema']`）。
+2. **PR 前门禁拦截（替代并不存在的 `before_pr`）**：
+   - **源码实查结论**：上下游仓库均**不存在** `before_pr` / `beforePr` 钩子。Worker 是通过 `bash`/`pwsh` 执行 `gh pr create`（`worker-bin/gh`）并在 `orchestrator_report` 中回报 PR 编号（`src/app/tools/executor.ts:82-102`），而 `Engine` `DomainEvents` 是 `Runtime` 私有成员。
+   - **实现方案**：`quality-gate` 挂载 `ctx.on('tools/pre-execute', ...)`（waterfall）与 `ctx.tools.guard(...)`：当 `exec.agent?.id.startsWith('worker-')` 且（工具为 `bash`/`pwsh` 匹配 `gh pr create` / `git push`，或工具为 `orchestrator_report` 且 `pr_number != null || state === 'ready'`）时，执行确定性检查、正式架构 diff、重复代码检测与 K3/Reviewer 校验；不通过则在重试次数上限内返回 `{ kind: 'deny', reason }` 并透传原始命令与截断后 `stderr`，超限则升级为 `escalated`（转交人工/审阅者）。
+3. **绕过 `tools.restrict()` 掩蔽**：
+   - `Sessions.decorate`（`src/app/sessions.ts:263,293`）在 `ctx.on('agent/created')` 中对 `masterId`、`worker-<ticketId>` 及 Worker 子代理调用了 `agent.ctx.tools.restrict({ allow: ... })`，导致全局 `ctx.tools.register(...)` 工具不可见。
+   - **实现方案**：面向会话的工具在 `ctx.on('agent/created', ({ agent }) => ...)` 中直接调用 `agent.ctx.tools.register(...)` 注册到当前 Agent 的 `own.candidates`，天然豁免 `restrict()` 白名单过滤。
+4. **尊重 Router `complete: true` 约束**：
+   - `masterId` 在 `dsh-superagent-policy` 上设置了 `complete: true`（`src/app/sessions.ts:249`），会丢弃外部给 Router 注册的 `systemPrompt.section`。
+   - **实现方案**：只对非 Router 的工作会话注入 `systemPrompt.section` / `context`；秘书、参谋、书记、审阅者作为独立 `dsh-workbench-*` Agent Preset（`order: 92–95`）注册。
+5. **独立 `/workbench` 路由与客户端 UI Slot**：
+   - `dsh-superagent` 的 `src/client/app.tsx` 页签写死且 `ctx.webServer.register` 禁止 `/orchestrator` 重复前缀。
+   - **实现方案**：`workbench-ui` 挂载独立的 `/workbench` 路由前缀（强制 loopback `127.0.0.1` + `sameOrigin` + 鉴权，SSE 返回 `text/event-stream`），并通过 `dsh.client` 接入 DSH Web Shell Slot。
 
 ---
 
-## 3. Shared SQLite Extension Schema (5 Tables Total, `≤ 6` Limit)
+## 3. 共享 SQLite 扩展 Schema（`schema v3`，严格 6 张表，≤ 6 红线）
 
-All tables live in `<stateDir>/orchestrator.sqlite` (and `:memory:` in Vitest), adhering to **"core relational columns + JSON extension column"** with `WAL` + `FTS5 trigram` (verified natively supported in host Node `v22.23.1` & `v24.22.3` `node:sqlite`):
+与 [packages/workbench-graph/src/schema.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/schema.ts) 保持 100% 一致。所有表全部遵循**「核心关系列 + JSON 扩展列」**原则，运行在 `<stateDir>/orchestrator.sqlite`（单测为 `:memory:`），开启 `WAL` 与 `FTS5 trigram`：
 
 ```sql
--- 1. Tracked .workbench/ files & gitBlobId staleness (标脏) state
+-- 1. 受跟踪的 .workbench/ 明文知识文件元数据与 gitBlobId 标脏状态（doc_id 与 FTS rowid 严格绑定）
 CREATE TABLE IF NOT EXISTS workbench_knowledge_files (
-  repo_key TEXT NOT NULL,
-  line_ref TEXT NOT NULL,
-  path TEXT NOT NULL,
-  kind TEXT NOT NULL,                  -- 'architecture' | 'module' | 'note'
-  blob_sha TEXT NOT NULL,              -- gitBlobId(body, sha1|sha256)
-  verify_state TEXT,                   -- NULL | 'needs_verification'
-  verify_reason TEXT,                  -- NULL | 'external_edit' | 'merged' | 'joined_existing_checkout'
-  meta_json TEXT NOT NULL DEFAULT '{}',
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (repo_key, line_ref, path)
+  doc_id        INTEGER PRIMARY KEY,
+  repo_key      TEXT NOT NULL,
+  line_ref      TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  kind          TEXT NOT NULL,                  -- 'architecture' | 'module' | 'note'
+  blob_sha      TEXT NOT NULL,                  -- gitBlobId(body, sha1|sha256)
+  verify_state  TEXT,                           -- NULL | 'needs_verification'
+  verify_reason TEXT,                           -- NULL | 'external_edit' | 'merged' | 'joined_existing_checkout'
+  meta_json     TEXT NOT NULL DEFAULT '{}',
+  updated_at    TEXT NOT NULL,
+  entity_id     TEXT,                           -- 冗余实体 ID 加速精确匹配
+  codec_rev     INTEGER NOT NULL DEFAULT 0,
+  write_rev     INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (repo_key, line_ref, path)
 );
 CREATE INDEX IF NOT EXISTS workbench_kf_blob
   ON workbench_knowledge_files (repo_key, line_ref, blob_sha);
+CREATE INDEX IF NOT EXISTS workbench_kf_entity
+  ON workbench_knowledge_files (repo_key, line_ref, kind, entity_id, path)
+  WHERE entity_id IS NOT NULL;
 
--- 2. Substring/CJK-friendly trigram FTS5 index for graph_find & note search
+-- 2. 支持中英文子串检索的 FTS5 trigram 全文虚表（rowid 对齐 workbench_knowledge_files.doc_id）
 CREATE VIRTUAL TABLE IF NOT EXISTS workbench_notes_fts USING fts5(
   repo_key UNINDEXED,
   note_id UNINDEXED,
@@ -142,12 +147,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS workbench_notes_fts USING fts5(
   tokenize = 'trigram'
 );
 
--- 3. Formal & source-observed architecture snapshots + diff summaries
+-- 3. 源码观测图谱、正式架构对比 diff 与重复代码快照
 CREATE TABLE IF NOT EXISTS workbench_arch_snapshots (
   id TEXT PRIMARY KEY,
   repo_key TEXT NOT NULL,
   commit_oid TEXT NOT NULL,
-  kind TEXT NOT NULL,                  -- 'observed' | 'formal_diff' | 'duplicates'
+  kind TEXT NOT NULL,                           -- 'observed' | 'formal_diff' | 'duplicates'
   summary_json TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -155,14 +160,14 @@ CREATE TABLE IF NOT EXISTS workbench_arch_snapshots (
 CREATE INDEX IF NOT EXISTS workbench_arch_repo_time
   ON workbench_arch_snapshots (repo_key, created_at DESC);
 
--- 4. Epic DAG decompositions & interface contracts (plan_only / execute)
+-- 4. Epic DAG 任务拆解与模块接口契约（plan_only / execute）
 CREATE TABLE IF NOT EXISTS workbench_epics (
   id TEXT PRIMARY KEY,
   repo_key TEXT NOT NULL,
   root_ticket_id TEXT,
   title TEXT NOT NULL,
-  status TEXT NOT NULL,                -- 'draft' | 'awaiting_confirm' | 'active' | 'done' | 'cancelled'
-  mode TEXT NOT NULL,                  -- 'plan_only' | 'execute'
+  status TEXT NOT NULL,                         -- 'draft' | 'awaiting_confirm' | 'active' | 'done' | 'cancelled'
+  mode TEXT NOT NULL,                           -- 'plan_only' | 'execute'
   dag_json TEXT NOT NULL,
   contracts_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
@@ -171,82 +176,108 @@ CREATE TABLE IF NOT EXISTS workbench_epics (
 CREATE INDEX IF NOT EXISTS workbench_epics_repo
   ON workbench_epics (repo_key, status, updated_at DESC);
 
--- 5. Deterministic pre-PR quality gate, independent reviewer & K3 side-effect records
+-- 5. PR 前确定性门禁、独立 Reviewer 与 K3 副作用评估流水
 CREATE TABLE IF NOT EXISTS workbench_gate_runs (
   id TEXT PRIMARY KEY,
   ticket_id TEXT NOT NULL,
   pr_number INTEGER,
   attempt INTEGER NOT NULL,
-  verdict TEXT NOT NULL,               -- 'pass' | 'retry' | 'escalated'
-  k3_effects TEXT NOT NULL,            -- 'none' | 'changed' | 'unknown'
+  verdict TEXT NOT NULL,                        -- 'pass' | 'retry' | 'escalated'
+  k3_effects TEXT NOT NULL,                     -- 'none' | 'changed' | 'unknown'
   reviewer_session_id TEXT,
   evidence_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS workbench_gate_ticket
   ON workbench_gate_runs (ticket_id, attempt DESC);
+
+-- 6. M1 单文件结构化符号缓存表（v3 新增，受控写穿、按 blob_sha 校验、有界记录大小）
+CREATE TABLE IF NOT EXISTS workbench_code_files (
+  file_id         INTEGER PRIMARY KEY,
+  repo_key        TEXT NOT NULL,
+  scope_id        TEXT NOT NULL,
+  path            TEXT NOT NULL,
+  language        TEXT NOT NULL CHECK (language IN ('typescript', 'python', 'cpp')),
+  blob_algo       TEXT NOT NULL,
+  blob_sha        TEXT NOT NULL,
+  parser_key      TEXT NOT NULL,
+  coverage        TEXT NOT NULL CHECK (coverage IN ('full', 'partial', 'error')),
+  exact           INTEGER CHECK (exact IN (0, 1)),
+  byte_size       INTEGER NOT NULL CHECK (byte_size >= 0),
+  non_blank_lines INTEGER CHECK (non_blank_lines IS NULL OR non_blank_lines >= 0),
+  facts_json      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  write_rev       INTEGER NOT NULL DEFAULT 1,
+  UNIQUE (repo_key, scope_id, path)
+);
 ```
+
+- **原子版本迁移**：`ensureWorkbenchSchema` 支持 `v1 -> v2 -> v3` 幂等迁移，严格拒绝 `schema > 3` 的降级覆盖；`v1 -> v2` 重建 `workbench_knowledge_files` 并重新校准 `workbench_notes_fts.rowid = workbench_knowledge_files.doc_id`，彻底消除孤立幽灵文本与错位行。
 
 ---
 
-## 4. Five-Plugin Architecture, Tool Budget (`≤ 15`), & Event Flows
+## 4. 五插件架构、工具预算与控制平面设计
 
-### 4.1 Plugin Dependency Graph & Lifecycle
+### 4.1 插件依赖拓扑
 ```text
-dsh-superagent ('orchestrator') ──┬──► @dsh-workbench/code-analysis (M1, stateless read-only analysis + Git)
-                                  ├──► @dsh-workbench/workbench-graph (M2, injects orchestrator + code-analysis)
-                                  ├──► @dsh-workbench/roles-epic (M3, injects orchestrator + sessions + sessionController + agentPresets + graph)
-                                  ├──► @dsh-workbench/quality-gate (M3, injects orchestrator + tools + code-analysis + graph)
-                                  └──► @dsh-workbench/workbench-ui (M4, injects orchestrator + webServer + graph + roles-epic + quality-gate)
+dsh-superagent ('orchestrator') ──┬──► @dsh-workbench/code-analysis   (M1：多语言只读静态分析 + Git + 重复检测)
+                                  ├──► @dsh-workbench/workbench-graph (M2：注入 orchestrator + codeAnalysis；提供 SQLite 端口/图谱/调度器)
+                                  ├──► @dsh-workbench/roles-epic      (M3：注入 orchestrator + sessions + sessionController + agentPresets + workbenchGraph)
+                                  ├──► @dsh-workbench/quality-gate    (M3：注入 orchestrator + tools + codeAnalysis + workbenchGraph)
+                                  └──► @dsh-workbench/workbench-ui    (M4：注入 orchestrator + webServer + workbenchGraph + rolesEpic + qualityGate)
 ```
 
-### 4.2 Tool Budget Discipline (`≤ 15` Tools Exposed Per Turn)
-- **Verified upstream baseline (`dsh-superagent-prototype/src/app/sessions.ts:61-62, 263, 292`)**:
-  - `masterId` (Router) allows **7** DSH tools (`skill`, `bash`, `read`, `read_image`, `job_output`, `job_list`, `job_kill`) + `mainTools`.
-  - `worker-<ticketId>` inherits `WORK_TOOLS` (20 names in array; on Linux with `pwsh` disabled & `web_fetch: false`, ~18 active tools) + **6** `executorTools` (`orchestrator_read`, `orchestrator_ack`, `orchestrator_thread_unrelated`, `orchestrator_thread_follow`, `orchestrator_trigger_handback`, `orchestrator_report`).
-- **Workbench additions (5 flat tools total, zero nested unions, context injected by closure)**:
-  1. `code_symbols` (`code-analysis`): `{ path, mode?: 'symbols'|'refs'|'imports', query?, limit? }`
-  2. `workspace_diff` (`code-analysis`): `{ baseRef?, includeDuplicates?: boolean }`
-  3. `graph_look` (`workbench-graph`): `{ target, depth?: number }`
-  4. `graph_find` (`workbench-graph`): `{ query, kind?: 'module'|'file'|'note'|'all', limit? }`
-  5. `note_record` (`workbench-graph`): `{ anchor, topic, conclusion, body, basisPaths? }`
-- **Enforcing `≤ 15` per turn**:
-  - **Workbench Role Presets** (`secretary`, `advisor`, `scribe`, `reviewer` — `order: 92–95`): each mounts only the strict minimal subset (e.g., Scribe: `read`, `glob`, `grep`, `graph_look`, `graph_find`, `note_record`, `code_symbols` = **7 tools**; Reviewer: `read`, `glob`, `grep`, `bash`, `code_symbols`, `workspace_diff`, `graph_look`, `graph_find` = **8 tools**; Secretary/Advisor: **6–9 tools**).
-  - **Worker Sessions**: Register our 5 tools via `agent/created` -> `agent.ctx.tools.register(...)` with `deferLoading: true` (or PTC `tools:sdk` mode when `@deepseek-ai/dsh-tool-registry-ptc` is active, which exposes only `run_code` + SDK), and provide an optional Workbench worker preset trimming low-value `WORK_TOOLS` (e.g., `web_search`, `read_image`, `todo_write`, multi-agent relay tools when unused) so active immediate tools stay `≤ 15`.
+### 4.2 工具预算与契约纪律（每轮暴露 `≤ 15` 个工具）
+- **Worker 侧仅增量挂载 5 个扁平工具**（所有内部参数如 `workspaceRoot`、`freshnessMode`、`writeThrough` 均由可信闭包或插件配置注入，绝不暴露给模型参数 Schema）：
+  1. `code_symbols`（M1）：查询单文件/前缀的符号、定义、引用、导入或调用关系；支持 `limit` 分页截断。
+  2. `workspace_diff`（M1）：对比 Git 变更行数及重复代码候选。
+  3. `graph_look`（M2）：查看架构总览、指定模块职责/依赖或具体文件归属（不直读业务源码，但可结合 M1 结构信息）。
+  4. `graph_find`（M2）：基于模块元数据（优先走 SQLite）+ FTS5 trigram（短词触发词表混合降级检索）快速检索模块与知识笔记。
+  5. `note_record`（M2）：把架构结论或踩坑笔记原子写回 `.workbench/notes/`（自动生成稳定前缀 + 更新 `workbench_knowledge_files` 与 FTS5）。
+- **独立角色 Preset 工具限制**：4 个独立预设（`order: 92–95`）每轮只开放 **6–9 个**必要工具，远低于 `15` 个红线。
 
-### 4.3 Key M2–M4 Plugin Flows
-- **Scribe Observe Mode (`workbench-graph` + `roles-epic`)**: Periodically / on git change & `dsh-superagent` `observe` audit hits (`would_accept = 1`), inspects diffs, flags `gitBlobId` staleness (`needs_verification`), updates `.workbench/` modules/notes (only via explicit Scribe write path), and re-indexes `workbench_notes_fts`.
-- **Secretary / Advisor / Epic DAG (`roles-epic`)**:
-  - **Secretary**: Aligns 2–3 structured approaches before execution.
-  - **Advisor**: Decomposes large goals into `workbench_epics` DAG + explicit module interface contracts (`plan_only` default requires user confirmation before dispatching `dsh-superagent` Tickets/Workers).
-  - **Ask ("问一问")**: Forks the active DSH session log read-only via `ctx.sessions.fork(sessionId, seq)` + `tools.restrict({ allow: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find'] })`, answers without mutating worktree or primary conversation prefix cache.
-  - **Direct Intervention ("直接干预")**: Waits for or requests DSH safepoint via `agent.cancel` / `sessionController.prompt(..., 'steer')`, verifies any interrupted turn via K3 side-effect check (`tallyTurnActivity`), then resumes cleanly.
-- **Pre-PR Quality Gate & K3 Check (`quality-gate`)**:
-  - Intercepts `worker-<ticketId>` `gh pr create` / `git push` / `orchestrator_report(ready|pr_number)` via `tools/pre-execute` + `tools.guard`.
-  - Runs configured deterministic checks (`typecheck`, `test`, `lint`, `formal_comparison`, `duplicateCandidates`); attaches raw command + exit code + verbatim `stderr` on failure (`maxRetries: 3`, then escalates).
-  - Triggers independent read-only **Reviewer** session (`dsh-workbench-reviewer` preset, `.workbench/` hidden from raw code review via `reviewerSourcePathAllowed` rules) + runs **K3 side-effect classification** (`unknownCallKindOf` + `tallyTurnActivity` + `runWitnessCheck`) on interrupted/crashed tool windows before allowing PR bind.
-- **Minimal Dark-Gray SPA (`workbench-ui`)**:
-  - ~20 aggregated `GET`/`POST` endpoints under `/workbench/api/*` + incremental SSE `/workbench/api/events` (disabling gzip automatically via `text/event-stream`).
-  - Browser bundle (`dsh.client`) consumes `refs/coding-platform/docs/ui-reference/workbench-2026-10/kit.css` & `DESIGN.md` tokens (`--side: #181818`, `--ground: #1F1F1F`, `--surface: #262626`, `--raised: #262626`, 4-px grid, `<= 12` squares per comb, `.s-notyet` / `.s-future` state semantics, 280ms CSS `.hcard` hover card, single-path `<svg class="deps">` bezier relation overlay) inside DSH's `'sidebar.panellist'` + `'main'` slots.
+### 4.3 检索加速与一致性控制平面（`fix/m1-m2-core` Batch 1–3）
+1. **M1 分层索引与防复活缓存（`code-analysis`）**：
+   - **单文件快路径**：传入明确单文件 `path` 查询 TS/Python/C++ 时直接定位解析，跳过整仓扫描；大仓 C++ 传入目录 `prefix` 时跳过无关目录的超大文件。
+   - **L1 有界工作集 LRU + L2 SQLite 写穿**：通过内存有界 `WorkingSetCodeIndex` 与 `workbench_code_files`（由 `workbench-graph` 经 `CodeIndexStore` 端口提供并随插件卸载安全关闭 `markClosed()`）形成两级缓存，每次命中均需通过 `PathBoundary` 读取实际文件并用 SHA-256 与文件元信息比对校验（避免外部软链替换或删除后返回过期事实），做到 `cache-off` / `cold` / `LRU` / `SQLite` 四路输出严格等价。
+   - **失效代次防晚到复活**：按工作区（`workspaceInvalidationGen`）与路径（上限 4096 的 `pathInvalidationGen`）推进失效代次。监听 Cordis `'tools/result'` 事件，对写文件工具精确 `invalidatePath`，对 `bash`/`pwsh` 全工作区失效。若在失效前启动的慢速解析于失效后才返回，代次校验失败后禁止写入 L1/L2。
+   - **策略模式（`freshnessMode` & `writeThrough`）**：支持 `cache_first`、`hybrid`（默认）、`strict`；其中对 `dsh-workbench-reviewer` / `reviewer-*` 工具通过可信闭包强制锁定 `strict`（绕过一切 L1/L2 读写）。
+
+2. **M2 受控 Git 探针与调度收敛器（`workbench-graph`）**：
+   - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`LANG=C`/`LANGUAGE=C`、`GIT_OPTIONAL_LOCKS=0`），按 NUL 字节与字段计数解析 `branch.oid`、`branch.head` 及类型 `1`/`2`(重命名同时收录新旧双路径)/`u`/`?` 变更记录；非 Git 仓库通过 `computeKnowledgeDirFingerprint` 对 `.workbench/` 下各层受跟踪文件收集 `(relPath, size, mtimeMs)` 生成指纹。
+   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维度维护 `requestedGen` / `appliedGen` 与唯一 `inFlight` 扫描。`hybrid` 在无 pending 线索时 **0 磁盘 / 0 Git I/O**；触发 `'tools/result'`（写入 `.workbench/` 或执行 shell）或 Worker `'agent/status' === 'idle'` 时探测并合并对账，运行期间若产生新写入自动补跑下一代（连续失败上限 `3` 次）；单请求中止仅拒绝调用方自身等待，不打断共享后台扫描；`strict` 会等待先发在途扫描结束并强制启动一轮覆盖当前时间点的新扫描。
+   - **Reviewer 运行时双隔离**（`workbench-graph/src/index.ts`）：检测到 Reviewer 角色后，**既不挂载 M2 知识库工具，也不注入 `dsh-workbench-stale-knowledge` 上下文**，同时通过 `WeakSet` 防止重复 `agent/created` 多次注册，停机时先停定时器与事件监听，等待 `scheduler.close()` 收敛后再关闭数据库。
+
+3. **M3 质量门禁 Fail-Closed 控制面（`quality-gate`）**：
+   - 正式架构比较强制使用 `{ persistSnapshot: false, freshnessMode: 'strict' }`；重复检测强制 `{ includeDuplicates: true, freshnessMode: 'strict' }`。
+   - 引入结构化判定 `GateCheckOutcome`（`disabled | not_applicable | passed | failed`）：启用了检查但依赖服务不可用、检测被拒绝或中断、工作区不可访问、`.workbench/` 半初始化或 `HEAD` 曾提交过 `architecture.json` 后被删除，一律判定 `failed` 禁止放行；仅在确认空/未初始化或非 Git 仓库场景明确标记 `not_applicable`。
+   - `tools/pre-execute` 遇调用信号中止返回 `{ kind: 'cancel' }`，绝不把人工中止记作失败次数写入 `workbench_gate_runs`。
+
+### 4.4 M3–M4 角色、交互与 UI 协同流
+- **Secretary / Advisor / Scribe / Reviewer**：各自作为独立 preset 注册；其中 Scribe 维护 `.workbench/` 与 FTS5 一致性，Advisor 负责把大型目标拆解为带模块契约的 `workbench_epics` DAG（默认 `plan_only` 等确认后执行），Reviewer 完全隔离 `.workbench/` 只看真实代码、单测与 Diff 证据。
+- **“问一问”只读派生（`askReadOnly`）**：基于 `ctx.sessions.fork` 复制事件前缀后用 `tools.restrict` 限制为只读工具集，在不污染工作树和主会话前缀缓存的前提下回答局部问题。
+- **“直接干预”安全点（`interveneSafepoint` + K3 核对）**：通过 `agent.cancel` / `sessionController.prompt(..., 'steer')` 安全停靠，中断后用 `k3-effects.ts` 的 `unknownCallKindOf` + `effectsOf` + `runWitnessCheck` 核算副作用窗口。
+- **极简黑灰 UI（`workbench-ui`）**：挂载 `/workbench/api/*` 聚合接口与 `/workbench/api/events` SSE 增量流，遵循 `kit.css` / `DESIGN.md` 黑灰极简 Token，展现工作区双图状态树与 280ms 悬停卡。
 
 ---
 
-## 5. M1 Extraction Plan (`refs/coding-platform` → `packages/code-analysis`)
+## 5. M1 从 `refs/coding-platform` 抽取清单与边界
 
-### 5.1 Extraction Inventory (Zero `RecordStore` Coupling Confirmed)
-1. **Python & C++ Source Analyzers** (verbatim/minimal adaptation from `refs/coding-platform/scripts/`):
-   - `scripts/cpp-source-query.py` (`1730` lines): Uses `ctypes.CDLL` directly (zero `clang.cindex` dependency). Receives explicit `libraryPath` defaulting to `'/usr/lib/llvm-18/lib/libclang.so.1'` (verified present on host). Supports `import_graph`, `single_file`, and `cpp_index` modes over isolated `python3 -I -S`.
-   - `scripts/python-source-query.py` (`832` lines): Uses Python 3.12 stdlib only (`ast`, `tomllib`, `configparser`) for `single_file` and `import_graph`; optional `analyzers.zip` (`jedi`/`parso`) for `python_index` with graceful `status: 'unsupported'` fallback.
-2. **TypeScript Modules to Extract from `refs/coding-platform/src/core/workspace/`**:
-   - **Core static analysis**: `typescript-light-scan.ts` (438L), `typescript-source-query.ts` (376L), `single-file-syntax.ts` (216L), `project-source-snapshot.ts` (337L), `analysis-runner.ts` (686L), `architecture-language-provider.ts` (321L), `architecture-source.ts` (121L), `python-source-index.ts` (102L), `cpp-source-index.ts` (86L), `native-single-file.ts` (223L), `source-index.ts` (151L), `source-query.ts` (206L), `capture.ts` (969L).
-   - **Git & Duplicate Detection**: `git-read.ts` (738L), `uncommitted-files.ts` (91L), `workspace-change-capture.ts` (752L, minus `RecordStore`/`ArtifactRef` bundle-only bits if unused), `duplicate-candidates.ts` (125L), `denied-prefixes.ts` (45L), `path-validation.ts` (13L), `workspace-read.ts` (201L), `reviewer-source-reader.ts` (8L).
-   - **Omit / Replace**: Do **not** port `vendor/coding-agent` dependency or `WorkspaceBaselineArtifact` (`ArtifactRef`) glue unless needed.
+### 5.1 已抽取的纯内核模块（零 `RecordStore` 耦合）
+1. **Python 与 C++ 解析脚本**（位于 `packages/code-analysis/scripts/`）：
+   - `cpp-source-query.py`：直接 `ctypes.CDLL` 加载显式 `libraryPath`（默认 `/usr/lib/llvm-18/lib/libclang.so.1`，不依赖外部 `clang.cindex`），通过隔离参数 `python3 -I -S` 运行，支持单文件、导入图与按目录前缀索引查询。
+   - `python-source-query.py`：仅依赖 Python 3.12 标准库（`ast`、`tomllib`、`configparser`），在无可选第三方依赖时优雅降级返回明确状态。
+2. **TypeScript 核心分析器与 Git/重复检测模块**：包含 TS 轻量扫描与深度符号查询、单文件快路径、多语言架构观察图构建、Git 未提交变更统计、重复代码候选检测，以及 `contracts/` 下的纯类型与校验辅助函数。
+3. **剔除与替代**：完全剥离 `vendor/coding-agent` 与 `RecordStore` 耦合，用轻量的 `PathBoundary`（`realpath` + `lstat` + `O_NOFOLLOW` + `WORKSPACE_DENIED_PREFIXES` 敏感前缀屏蔽）统一把关路径越界。
 
-### 5.2 External Dependency Resolution
-- **`vendor/coding-agent/dist/public-api.js` (`access.ts:2`)**: Replace `WorkspaceSandbox` + `DefaultPermissionPolicy` with a lightweight internal `PathBoundaryAccess` helper backed by Node `realpath` / `lstat` / `O_NOFOLLOW` + DSH `ctx.fs.contains` and `WORKSPACE_DENIED_PREFIXES` (`.git`, `.env*`, `.workbench/local`, etc.).
-- **Pure `src/contracts/*` dependencies**: Extract only the small pure types & pure functions (`canonicalJson`, `sha256Hex`, `messageOf`, `gitLines`, `lineEditCounts`, `ownerNodesOf`, `ownershipRuleOf`, `architectureSourceIssues`, `compactUnresolvedLines`, `withinKnowledgeDirectory`, `KNOWLEDGE_DIRECTORY`, plus pure snapshot/location TS interfaces) into an internal `packages/code-analysis/src/contracts/` directory.
+---
 
-### 5.3 M1 Acceptance Criteria
-1. Expose 2 flat DSH tools (`code_symbols`, `workspace_diff`) registered via `ctx.on('agent/created', ...)` with known `workspaceRoot` / `branch` injected from session/ticket context.
-2. Unit + fixture tests (`vitest`) covering TS, Python, C++ (`libclang-18` `/usr/lib/llvm-18/lib/libclang.so.1`), Git uncommitted/tree diff, and `duplicateCandidates`.
-3. End-to-end verification with a real model turn in DSH producing a PR summary with observed architecture diff + duplicate candidate report.
+## 6. 当前仓库分支态势与后续单模块演进路线
+
+| 阶段 / 分支 | 负责大模块 | 当前状态 | 边界约定 |
+|---|---|---|---|
+| `fix/m1-m2-core` | **M1/M2/M3 Gate 内核巩固（Batch 1–3）** | **已完成并全量通过**（8 文件 42 测全绿 + 文档中文化） | 仅涉及 `code-analysis`、`workbench-graph`、`quality-gate`、`docs/ARCHITECTURE.md` |
+| `feat/m3-roles-skills-context` *(规划下一步)* | **M3 角色 `skills` 与动态 `context`** | 待开分支 | 仅改 `packages/roles-epic`：补全 4 角色原生 `SKILL.md`、尾部动态 `systemPrompt.context`、清理 `presets.ts:68` |
+| `feat/m3-quality-gate-runtime` *(规划)* | **M3 门禁运行时采集与 Reviewer 联动** | 待开分支 | 仅改 `packages/quality-gate`：接入 DSH K3 运行时事件采集与自动拉起独立 Reviewer 会话 |
+| `feat/m3-epic-scribe-wiring` *(规划)* | **M3 Epic 派发与 Scribe 闭环实测** | 待开分支 | 仅改 `packages/roles-epic`：接通 `plan_only -> execute` Ticket 派发与 Scribe 自动核对，完成真模型 E2E |
+| `feat/m4-workbench-ui` | **M4 前端 UI（Claude 优化中）** | 外部并行演进中（`260ffc4`） | 其余分支**严禁改动 `packages/workbench-ui`**；待 UI 定稿并合入新地基后再做 `/workbench` API 数据对齐 |
