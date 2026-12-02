@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { posix } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { join, posix } from 'node:path';
 import {
   WORKSPACE_DENIED_PREFIXES,
   type CodeAnalysisService,
@@ -8,6 +9,7 @@ import {
 import {
   createStandaloneSqlStore,
   ensureWorkbenchSchema,
+  gitHeadHasPath,
   withinKnowledgeDirectory,
   type WorkbenchGraphService,
   type WorkbenchSqlStore,
@@ -19,6 +21,13 @@ import {
 } from './k3-effects.js';
 
 export type GateVerdict = 'pass' | 'retry' | 'escalated';
+export type GateCheckStatus = 'disabled' | 'not_applicable' | 'passed' | 'failed';
+
+export interface GateCheckOutcome {
+  status: GateCheckStatus;
+  count: number;
+  reason?: string;
+}
 
 export interface EvaluatePrePrGateInput {
   ticketId: string;
@@ -44,6 +53,8 @@ export interface GateEvaluationResult {
   feedback: string;
   findingsCount: number;
   duplicateCount: number;
+  formalDiffCheck?: GateCheckOutcome;
+  duplicateCheck?: GateCheckOutcome;
 }
 
 export interface GateRunRecord {
@@ -227,6 +238,7 @@ export class QualityGateService {
     input: EvaluatePrePrGateInput,
     signal?: AbortSignal,
   ): Promise<GateEvaluationResult> {
+    signal?.throwIfAborted();
     const ticketId = input.ticketId.trim();
     if (!ticketId) throw new Error('ticketId must be a non-empty string');
 
@@ -247,44 +259,145 @@ export class QualityGateService {
 
     let findingsCount = 0;
     const archFindings: Array<{ kind: string; moduleId: string | null; path: string | null; detail: string }> = [];
+    let formalDiffCheck: GateCheckOutcome = { status: 'disabled', count: 0 };
     if (input.runFormalDiff) {
+      signal?.throwIfAborted();
       const graph = this.resolveWorkbenchGraph?.();
-      if (graph) {
-        const diff = await graph.compareArchitecture(input.workspaceRoot, { persistSnapshot: false }, signal);
-        for (const finding of diff.findings) {
-          if ((finding.kind === 'import_undeclared' || finding.kind === 'cycle') && finding.certainty === 'proven') {
-            archFindings.push({
-              kind: finding.kind,
-              moduleId: finding.moduleId,
-              path: finding.path,
-              detail: finding.detail,
-            });
+      if (!graph) {
+        // 已启用正式架构检查但图谱服务缺失时，严禁按 0 计数放行。
+        formalDiffCheck = { status: 'failed', count: 0, reason: 'workbenchGraph service unavailable' };
+      } else {
+        const diff = await graph.compareArchitecture(
+          input.workspaceRoot,
+          { persistSnapshot: false, freshnessMode: 'strict' },
+          signal,
+        );
+        if (diff.status === 'ready') {
+          const fatalConflicts = diff.catalogConflicts.filter(
+            c => c.kind === 'duplicate_module_id' || c.kind === 'dangling_reference' || c.kind === 'cycle',
+          );
+          for (const finding of diff.findings) {
+            if ((finding.kind === 'import_undeclared' || finding.kind === 'cycle') && finding.certainty === 'proven') {
+              archFindings.push({
+                kind: finding.kind,
+                moduleId: finding.moduleId,
+                path: finding.path,
+                detail: finding.detail,
+              });
+            }
           }
+          findingsCount = archFindings.length;
+          if (fatalConflicts.length > 0 || findingsCount > 0) {
+            formalDiffCheck = {
+              status: 'failed',
+              count: findingsCount + fatalConflicts.length,
+              reason:
+                fatalConflicts.length > 0
+                  ? `Architecture catalog has ${fatalConflicts.length} fatal conflict(s)`
+                  : `Architecture formal diff found ${findingsCount} proven violation(s)`,
+            };
+          } else {
+            formalDiffCheck = { status: 'passed', count: 0 };
+          }
+        } else if (diff.status === 'missing') {
+          // 只有确认工作区可读、既无 .workbench 目录且 HEAD 也从未记录过 architecture.json 时，才判为 not_applicable。
+          let rootAccessible = false;
+          let knowledgeDirPresent = false;
+          try {
+            const rootStat = await lstat(input.workspaceRoot);
+            rootAccessible = rootStat.isDirectory();
+          } catch {
+            rootAccessible = false;
+          }
+          if (rootAccessible) {
+            try {
+              await lstat(join(input.workspaceRoot, '.workbench'));
+              knowledgeDirPresent = true;
+            } catch (error) {
+              const code = error && typeof error === 'object' ? (error as { code?: string }).code : undefined;
+              knowledgeDirPresent = code !== 'ENOENT';
+            }
+          }
+          const hadArchInHead = rootAccessible
+            ? await gitHeadHasPath(input.workspaceRoot, '.workbench/architecture.json', signal)
+            : false;
+          if (!rootAccessible || knowledgeDirPresent || hadArchInHead) {
+            formalDiffCheck = {
+              status: 'failed',
+              count: 0,
+              reason: !rootAccessible
+                ? 'workspace root inaccessible during strict architecture check'
+                : 'formal .workbench/architecture.json is missing while .workbench/ or HEAD baseline exists',
+            };
+          } else {
+            formalDiffCheck = {
+              status: 'not_applicable',
+              count: 0,
+              reason: 'workspace has not initialized .workbench/ formal architecture',
+            };
+          }
+        } else {
+          formalDiffCheck = {
+            status: 'failed',
+            count: 0,
+            reason:
+              diff.reason
+              ?? (diff.issues.length > 0
+                ? diff.issues.map(i => `${i.path}: ${i.reason}`).join('; ')
+                : `architecture check finished with status "${diff.status}"`),
+          };
         }
-        findingsCount = archFindings.length;
       }
     }
 
     let duplicateCount = 0;
+    let duplicateCheck: GateCheckOutcome = { status: 'disabled', count: 0 };
     if (input.runDuplicateCheck) {
+      signal?.throwIfAborted();
       const codeAnalysis = this.resolveCodeAnalysis?.();
-      if (codeAnalysis) {
+      if (!codeAnalysis) {
+        // 已启用重复检测但分析服务缺失时，严禁按 0 候选放行。
+        duplicateCheck = { status: 'failed', count: 0, reason: 'codeAnalysis service unavailable' };
+      } else {
         const diff = await codeAnalysis.analyzeWorkspaceDiff(
           input.workspaceRoot,
-          { includeDuplicates: true },
+          { includeDuplicates: true, freshnessMode: 'strict' },
           signal,
         );
-        duplicateCount = diff.duplicates?.candidates.length ?? 0;
+        if (diff.status === 'ready' && diff.duplicates !== null) {
+          duplicateCount = diff.duplicates.candidates.length;
+          duplicateCheck =
+            duplicateCount === 0
+              ? { status: 'passed', count: 0 }
+              : {
+                  status: 'failed',
+                  count: duplicateCount,
+                  reason: `Duplicate detector found ${duplicateCount} candidate(s).`,
+                };
+        } else if (diff.status === 'not_git') {
+          duplicateCheck = {
+            status: 'not_applicable',
+            count: 0,
+            reason: 'workspace is not a Git repository',
+          };
+        } else {
+          duplicateCheck = {
+            status: 'failed',
+            count: 0,
+            reason: diff.reason ?? 'duplicate candidate report unavailable under strict check',
+          };
+        }
       }
     }
 
+    signal?.throwIfAborted();
     const k3Effects: K3Effects = input.k3Facts ? effectsOf(input.k3Facts) : 'none';
     const maxRetries = Math.max(1, input.maxRetries ?? 3);
 
     const passed =
       failedCommand === undefined
-      && findingsCount === 0
-      && duplicateCount === 0
+      && formalDiffCheck.status !== 'failed'
+      && duplicateCheck.status !== 'failed'
       && k3Effects === 'none';
 
     const id = `gate_${randomUUID()}`;
@@ -303,13 +416,17 @@ export class QualityGateService {
           `Command failed (${exitCode ?? 1}): ${failedCommand}${stderrTail ? `\n${stderrTail}` : ''}`,
         );
       }
-      if (findingsCount > 0) {
-        reasons.push(
-          `Architecture formal diff found ${findingsCount} violation(s): ${archFindings.map(f => `${f.kind}:${f.detail}`).join('; ')}`,
-        );
+      if (formalDiffCheck.status === 'failed') {
+        if (findingsCount > 0) {
+          reasons.push(
+            `Architecture formal diff found ${findingsCount} violation(s): ${archFindings.map(f => `${f.kind}:${f.detail}`).join('; ')}`,
+          );
+        } else if (formalDiffCheck.reason) {
+          reasons.push(`Architecture formal diff failed: ${formalDiffCheck.reason}`);
+        }
       }
-      if (duplicateCount > 0) {
-        reasons.push(`Duplicate detector found ${duplicateCount} candidate(s).`);
+      if (duplicateCheck.status === 'failed') {
+        reasons.push(duplicateCheck.reason ?? `Duplicate detector found ${duplicateCount} candidate(s).`);
       }
       if (k3Effects !== 'none') {
         reasons.push(`K3 side-effect check reported "${k3Effects}" unresolved/unverified effects.`);
@@ -327,6 +444,8 @@ export class QualityGateService {
         findingsCount,
         archFindings,
         duplicateCount,
+        formalDiffCheck,
+        duplicateCheck,
         k3Effects,
         feedback,
       };
@@ -361,6 +480,8 @@ export class QualityGateService {
       feedback: persisted.feedback,
       findingsCount,
       duplicateCount,
+      formalDiffCheck,
+      duplicateCheck,
     };
   }
 

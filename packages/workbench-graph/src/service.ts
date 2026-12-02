@@ -7,9 +7,14 @@ import {
   CodeAnalysisService,
   PathBoundary,
   gitBlobId,
+  type FreshnessMode,
   type ProjectFileGraphV1,
   type SymbolQueryResult,
 } from '@dsh-workbench/code-analysis';
+import {
+  ReconcileScheduler,
+  type KnowledgeProbeFn,
+} from './reconcile-scheduler.js';
 import {
   ARCHITECTURE_FILE_PATH,
   KNOWLEDGE_DIRECTORY,
@@ -158,6 +163,10 @@ export interface WorkbenchGraphServiceOptions {
   store: WorkbenchSqlStore;
   resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   defaultLineRef?: string;
+  /** 默认新鲜度策略（默认 hybrid）。 */
+  defaultFreshnessMode?: FreshnessMode;
+  /** 可注入的知识库变更探针（测试可替换为确定性探针）。 */
+  probeFn?: KnowledgeProbeFn;
 }
 
 type ScannedKnowledgeFile = {
@@ -541,15 +550,79 @@ export class WorkbenchGraphService {
   private readonly resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   private ownedCodeAnalysis: CodeAnalysisService | null = null;
   private readonly defaultLineRef: string;
+  private readonly defaultFreshnessMode: FreshnessMode;
+  private readonly scheduler: ReconcileScheduler;
+  private readonly runReconcileBound = (
+    workspaceRoot: string,
+    opts: { lineRef?: string; trigger?: ReconcileTrigger },
+    signal?: AbortSignal,
+  ) => this.reconcile(workspaceRoot, opts, signal);
 
   constructor(options: WorkbenchGraphServiceOptions) {
     this.store = options.store;
     this.resolveCodeAnalysis = options.resolveCodeAnalysis;
     this.defaultLineRef = options.defaultLineRef ?? 'main';
+    this.defaultFreshnessMode = options.defaultFreshnessMode ?? 'hybrid';
+    this.scheduler = new ReconcileScheduler(options.probeFn ? { probeFn: options.probeFn } : {});
   }
 
   getSqlStore(): WorkbenchSqlStore {
     return this.store;
+  }
+
+  getScheduler(): ReconcileScheduler {
+    return this.scheduler;
+  }
+
+  /** 同步标脏或按已知根路径推进请求代次（供 write 工具事件调用）。 */
+  async markDirty(workspaceRoot: string, lineRef?: string): Promise<void> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    this.scheduler.markDirty(realRoot, repoKeyFor(realRoot), lineRef ?? this.defaultLineRef);
+  }
+
+  /** 按事件驱动调度去重对账：可选先跑只读 Git/目录探针再决定是否扫描。 */
+  async scheduleReconcile(
+    workspaceRoot: string,
+    opts: { lineRef?: string; trigger?: ReconcileTrigger; probeFirst?: boolean } = {},
+    signal?: AbortSignal,
+  ): Promise<{ triggered: boolean; report?: ReconcileReport }> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    const trigger: ReconcileTrigger = opts.trigger ?? 'run_end';
+    if (opts.probeFirst) {
+      return this.scheduler.probeAndScheduleIfChanged(
+        realRoot,
+        repoKey,
+        lineRef,
+        trigger,
+        this.runReconcileBound,
+        signal,
+      );
+    }
+    const report = await this.scheduler.runCoalesced(
+      realRoot,
+      repoKey,
+      lineRef,
+      trigger,
+      this.runReconcileBound,
+      { markDirtyBeforeRun: true },
+    );
+    return { triggered: true, report };
+  }
+
+  async hasPendingReconcile(workspaceRoot: string, lineRef?: string): Promise<boolean> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    return this.scheduler.hasPending(repoKeyFor(realRoot), lineRef ?? this.defaultLineRef);
+  }
+
+  async getLastSchedulerError(workspaceRoot: string, lineRef?: string): Promise<string | null> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    return this.scheduler.getLastError(repoKeyFor(realRoot), lineRef ?? this.defaultLineRef);
+  }
+
+  startReconcileInterval(intervalMs: number): void {
+    this.scheduler.startInterval(intervalMs, this.runReconcileBound);
   }
 
   private getCodeAnalysis(): CodeAnalysisService {
@@ -1301,11 +1374,25 @@ export class WorkbenchGraphService {
    */
   async compareArchitecture(
     workspaceRoot: string,
-    opts: { prefix?: string; persistSnapshot?: boolean; maxBytes?: number } = {},
+    opts: { prefix?: string; persistSnapshot?: boolean; maxBytes?: number; lineRef?: string; freshnessMode?: FreshnessMode } = {},
     signal?: AbortSignal,
   ): Promise<CompareArchitectureResult> {
     const realRoot = await realpath(resolve(workspaceRoot));
-    const catalog = await this.loadArchitecture(realRoot, signal);
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    const mode: FreshnessMode = opts.freshnessMode ?? this.defaultFreshnessMode;
+
+    let catalog: LoadedArchitectureCatalog;
+    if (mode === 'strict') {
+      // strict 模式直接基于同一次实盘扫描构造正式目录，并向 M1 透传 strict。
+      catalog = await this.loadArchitecture(realRoot, signal);
+    } else if (mode === 'hybrid') {
+      await this.scheduler.ensureFresh(realRoot, repoKey, lineRef, 'hybrid', this.runReconcileBound, signal);
+      catalog = this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot, signal));
+    } else {
+      catalog = this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot, signal));
+    }
+
     if (catalog.status === 'missing' || !catalog.adopted) {
       return {
         status: 'missing',
@@ -1320,7 +1407,10 @@ export class WorkbenchGraphService {
 
     const graphRes = await this.getCodeAnalysis().captureFileGraph(
       realRoot,
-      opts.prefix ? { prefix: opts.prefix } : {},
+      {
+        ...(opts.prefix ? { prefix: opts.prefix } : {}),
+        freshnessMode: mode,
+      },
       signal,
     );
     if (graphRes.status !== 'ready') {
@@ -1380,11 +1470,14 @@ export class WorkbenchGraphService {
   async find(
     workspaceRoot: string,
     query: string,
-    opts: { kind?: 'module' | 'file' | 'note' | 'all'; limit?: number; lineRef?: string } = {},
+    opts: { kind?: 'module' | 'file' | 'note' | 'all'; limit?: number; lineRef?: string; freshnessMode?: FreshnessMode } = {},
+    signal?: AbortSignal,
   ): Promise<GraphFindResult> {
     const realRoot = await realpath(resolve(workspaceRoot));
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? this.defaultLineRef;
+    const mode: FreshnessMode = opts.freshnessMode ?? this.defaultFreshnessMode;
+    await this.scheduler.ensureFresh(realRoot, repoKey, lineRef, mode, this.runReconcileBound, signal);
     const kind = opts.kind ?? 'all';
     const limit = Math.max(1, Math.min(opts.limit ?? 20, 50));
     const trimmed = query.trim();
@@ -1496,7 +1589,10 @@ export class WorkbenchGraphService {
     }
 
     if (kind === 'module' || kind === 'all') {
-      const catalog = this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot));
+      const catalog =
+        mode === 'strict'
+          ? await this.loadArchitecture(realRoot, signal)
+          : (this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot, signal)));
       for (const mod of catalog.modules) {
         const fieldsByTier = [
           { tier: 3, values: [mod.id, mod.name] },
@@ -1600,12 +1696,14 @@ export class WorkbenchGraphService {
   async look(
     workspaceRoot: string,
     target: string,
-    opts: { depth?: number; lineRef?: string } = {},
+    opts: { depth?: number; lineRef?: string; freshnessMode?: FreshnessMode } = {},
     signal?: AbortSignal,
   ): Promise<GraphLookResult> {
     const realRoot = await realpath(resolve(workspaceRoot));
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? this.defaultLineRef;
+    const mode: FreshnessMode = opts.freshnessMode ?? this.defaultFreshnessMode;
+    await this.scheduler.ensureFresh(realRoot, repoKey, lineRef, mode, this.runReconcileBound, signal);
     const trimmed = target.trim();
     const depth = Math.max(1, Math.min(opts.depth ?? 1, 3));
 
@@ -1758,7 +1856,7 @@ export class WorkbenchGraphService {
         observed = {
           symbols: await this.getCodeAnalysis().querySymbols(
             realRoot,
-            { prefix: matchedModule.paths[0], limit: 20 },
+            { prefix: matchedModule.paths[0], limit: 20, freshnessMode: mode },
             signal,
           ),
         };
@@ -1791,7 +1889,11 @@ export class WorkbenchGraphService {
       catalog.modules.map(m => ({ value: m, paths: m.paths })),
     );
     const notes = await this.find(realRoot, filePath, { kind: 'note', limit: 10, lineRef });
-    const symbols = await this.getCodeAnalysis().querySymbols(realRoot, { path: filePath, limit: 30 }, signal);
+    const symbols = await this.getCodeAnalysis().querySymbols(
+      realRoot,
+      { path: filePath, limit: 30, freshnessMode: mode },
+      signal,
+    );
 
     const ownerSummary =
       ownership.status === 'owner'
@@ -1977,6 +2079,7 @@ export class WorkbenchGraphService {
   }
 
   async close(): Promise<void> {
+    await this.scheduler.close();
     if (this.ownedCodeAnalysis) {
       await this.ownedCodeAnalysis.close();
       this.ownedCodeAnalysis = null;

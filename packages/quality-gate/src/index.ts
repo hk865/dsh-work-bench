@@ -125,11 +125,24 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     return id.slice('worker-'.length) || id;
   };
 
-  ctxLike.on('tools/pre-execute', async (exec, next) => {
+  const activeEvaluations = new Set<Promise<unknown>>();
+  let closing = false;
+
+  const offPreExecute = ctxLike.on('tools/pre-execute', async (exec, next) => {
     const ticketId = workerTicketId(exec);
     const args = exec.arguments ?? exec.args;
     if (!ticketId || !service.isPrePrInterceptTarget(exec.name, args)) {
       return next();
+    }
+    if (closing) {
+      return {
+        kind: 'deny',
+        reason: 'Quality gate plugin is shutting down.',
+        info: { name: 'QualityGateRetry', code: 'QUALITY_GATE_RETRY', reason: 'shutting down' },
+      };
+    }
+    if (exec.signal?.aborted) {
+      return { kind: 'cancel' };
     }
 
     const prNumber =
@@ -137,7 +150,7 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
         ? (args as { pr_number: number }).pr_number
         : null;
 
-    const result = await service.evaluatePrePrGate(
+    const evalPromise = service.evaluatePrePrGate(
       {
         ticketId,
         workspaceRoot: resolveWorkspaceRoot(ctxLike, exec, config.defaultWorkspaceRoot),
@@ -149,6 +162,25 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
       },
       exec.signal,
     );
+    activeEvaluations.add(evalPromise);
+
+    let result;
+    try {
+      result = await evalPromise;
+    } catch (error) {
+      if (exec.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        // 调用方取消时透传取消信号，不写入虚假通过或失败记录。
+        return { kind: 'cancel' };
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        kind: 'deny',
+        reason: `Quality gate evaluation error: ${msg}`,
+        info: { name: 'QualityGateRetry', code: 'QUALITY_GATE_RETRY', reason: msg },
+      };
+    } finally {
+      activeEvaluations.delete(evalPromise);
+    }
 
     if (result.verdict === 'pass') {
       return next();
@@ -216,13 +248,23 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     attachGuard(childCtx as unknown as { get?: (key: string) => unknown });
   });
 
-  ctx.effect(() => () => {
+  // 严格停机顺序：阻断新拦截 -> 摘除监听与 guard -> 等待在途门禁落库后再关闭数据库。
+  ctx.effect(() => async () => {
+    closing = true;
+    try {
+      if (typeof offPreExecute === 'function') offPreExecute();
+    } catch {
+      // 忽略清理异常。
+    }
     for (const dispose of guardDisposers) {
       try {
         dispose();
       } catch {
-        // Ignore cleanup errors on teardown.
+        // 忽略清理异常。
       }
+    }
+    if (activeEvaluations.size > 0) {
+      await Promise.allSettled([...activeEvaluations]);
     }
     service.close();
     closeSql();

@@ -121,6 +121,20 @@ export class WorkingSetCodeIndex {
     return this.entries.delete(key);
   }
 
+  /** 按工作区清除内存缓存条目，避免 bash 修改波及其他已缓存仓库。 */
+  invalidateRepo(repoKey: string): number {
+    const prefix = `${repoKey}\0`;
+    let removed = 0;
+    for (const [key, entry] of [...this.entries.entries()]) {
+      if (key.startsWith(prefix)) {
+        this.accountedBytes -= entry.accountedBytes;
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   clear(): void {
     this.entries.clear();
     this.accountedBytes = 0;

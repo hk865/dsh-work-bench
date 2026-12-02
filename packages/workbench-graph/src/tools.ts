@@ -24,6 +24,7 @@ export interface DshToolDefinition {
 
 export interface DshAgentLike {
   readonly id?: string;
+  readonly preset?: string;
   readonly session?: {
     readonly header?: {
       readonly cwd?: string;
@@ -83,7 +84,7 @@ export function createWorkbenchGraphTools(
       const root = resolveWorkspaceRoot(exec);
       const target = typeof args['target'] === 'string' ? args['target'] : 'architecture';
       const depth = typeof args['depth'] === 'number' ? args['depth'] : undefined;
-      const result = await service.look(root, target, ...(depth !== undefined ? [{ depth }] : []), exec.signal);
+      const result = await service.look(root, target, depth !== undefined ? { depth } : {}, exec.signal);
       return result as unknown as Record<string, unknown>;
     },
   };
@@ -125,7 +126,7 @@ export function createWorkbenchGraphTools(
       const kind =
         rawKind === 'module' || rawKind === 'file' || rawKind === 'note' || rawKind === 'all' ? rawKind : 'all';
       const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
-      const result = await service.find(root, query, { kind, limit });
+      const result = await service.find(root, query, { kind, limit }, exec.signal);
       return result as unknown as Record<string, unknown>;
     },
   };

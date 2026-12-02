@@ -7,12 +7,18 @@ import { promisify } from 'node:util';
 import { CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  ReconcileScheduler,
   SqlCodeIndexStore,
   WORKBENCH_SCHEMA_VERSION,
   WorkbenchGraphService,
+  computeKnowledgeDirFingerprint,
   encodeNoteFile,
   ensureWorkbenchSchema,
+  gitHeadHasPath,
+  parseGitPorcelainV2Z,
+  probeGitStatusV2,
   wrapDatabaseSync,
+  type ReconcileReport,
 } from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -747,5 +753,218 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     expect(codeStore.isOpen()).toBe(false);
     expect(codeStore.getByPath('rk', 'sc', 'src/a.ts')).toBeNull();
     expect(codeStore.upsertIfUnchanged(read1!, 1)).toBe(false);
+  });
+});
+
+describe('M2 Batch 3 Git 探测与 ReconcileScheduler 调度闭环', () => {
+  const tempDirs: string[] = [];
+  const schedulers: ReconcileScheduler[] = [];
+
+  afterEach(async () => {
+    while (schedulers.length > 0) {
+      await schedulers.pop()!.close();
+    }
+    while (tempDirs.length > 0) {
+      await rm(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function makeDummyReport(trigger: 'manual' | 'run_end' = 'manual'): ReconcileReport {
+    return {
+      repoKey: 'rk',
+      workspaceRoot: '/tmp',
+      lineRef: 'HEAD',
+      trigger,
+      scanned: 0,
+      inserted: 0,
+      updated: 0,
+      deleted: 0,
+      skipped: 0,
+      malformed: [],
+      conflicts: [],
+      reconciledAt: new Date().toISOString(),
+    };
+  }
+
+  it('probeGitStatusV2 精准识别 OID 切换、porcelain v2 rename 双路径与非 Git 目录指纹', async () => {
+    // 合成 porcelain v2 -z type-2 重命名报文应同时提取新旧路径。
+    const synthetic = Buffer.from(
+      '# branch.oid abc123def456\x00# branch.head main\x002 R. N... 100644 100644 100644 aaaa bbbb R100 .workbench/modules/new name.json\x00.workbench/notes/old\tname.md\x00',
+      'utf8',
+    );
+    const parsed = parseGitPorcelainV2Z(synthetic);
+    expect(parsed.kind).toBe('git');
+    if (parsed.kind === 'git') {
+      expect(parsed.oid).toBe('abc123def456');
+      expect(parsed.head).toBe('main');
+      expect(parsed.dirtyPaths).toEqual([
+        '.workbench/modules/new name.json',
+        '.workbench/notes/old\tname.md',
+      ]);
+    }
+
+    // 真实 Git 仓库同分支提交切换 HEAD OID 与 gitHeadHasPath 检测。
+    const gitRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-b3-probe-'));
+    tempDirs.push(gitRepo);
+    await runGit(gitRepo, ['init']);
+    await runGit(gitRepo, ['config', 'user.name', 'Test User']);
+    await runGit(gitRepo, ['config', 'user.email', 'test@example.com']);
+    await mkdir(join(gitRepo, '.workbench'), { recursive: true });
+    await writeFile(join(gitRepo, '.workbench/architecture.json'), '{"v":1}', 'utf8');
+    await runGit(gitRepo, ['add', '.']);
+    await runGit(gitRepo, ['commit', '-m', 'c1']);
+
+    const p1 = await probeGitStatusV2(gitRepo);
+    expect(p1.kind).toBe('git');
+    expect(await gitHeadHasPath(gitRepo, '.workbench/architecture.json')).toBe(true);
+
+    // 同分支提交新变更 -> OID 必须变化，probeAndScheduleIfChanged 能触发补跑。
+    await writeFile(join(gitRepo, '.workbench/architecture.json'), '{"v":2,"updated":true}', 'utf8');
+    await runGit(gitRepo, ['add', '.']);
+    await runGit(gitRepo, ['commit', '-m', 'c2']);
+    const p2 = await probeGitStatusV2(gitRepo);
+    expect(p2.kind).toBe('git');
+    if (p1.kind === 'git' && p2.kind === 'git') {
+      expect(p2.oid).not.toBe(p1.oid);
+    }
+
+    // M -> M 与 M -> clean（dirty -> clean 交集仍含知识文件）都必须触发对账，随后双 clean 跳过。
+    const probeSched = new ReconcileScheduler();
+    schedulers.push(probeSched);
+    let gitRunCount = 0;
+    const realGitRunner = async () => {
+      gitRunCount += 1;
+      return makeDummyReport('run_end');
+    };
+    await probeSched.probeAndScheduleIfChanged(gitRepo, 'rk-git', 'HEAD', 'run_end', realGitRunner);
+    expect(gitRunCount).toBe(1); // 首次建立基线
+
+    await writeFile(join(gitRepo, '.workbench/architecture.json'), '{"v":3,"dirty":1}', 'utf8');
+    const dirty1 = await probeSched.probeAndScheduleIfChanged(gitRepo, 'rk-git', 'HEAD', 'run_end', realGitRunner);
+    expect(dirty1.triggered).toBe(true);
+    expect(gitRunCount).toBe(2);
+
+    // M -> M（同一个 dirty 路径再次修改，dirtyPaths 集合相同仍应继续对账）。
+    await writeFile(join(gitRepo, '.workbench/architecture.json'), '{"v":4,"dirty":2}', 'utf8');
+    const dirty2 = await probeSched.probeAndScheduleIfChanged(gitRepo, 'rk-git', 'HEAD', 'run_end', realGitRunner);
+    expect(dirty2.triggered).toBe(true);
+    expect(gitRunCount).toBe(3);
+
+    // M -> clean（回滚工作区变更后，因上次基线有 dirty 知识路径，本次仍需收敛一次）。
+    await runGit(gitRepo, ['checkout', '--', '.workbench/architecture.json']);
+    const backToClean = await probeSched.probeAndScheduleIfChanged(gitRepo, 'rk-git', 'HEAD', 'run_end', realGitRunner);
+    expect(backToClean.triggered).toBe(true);
+    expect(gitRunCount).toBe(4);
+
+    // 连续双 clean 无变化时不触发对账。
+    const steadyClean = await probeSched.probeAndScheduleIfChanged(gitRepo, 'rk-git', 'HEAD', 'run_end', realGitRunner);
+    expect(steadyClean.triggered).toBe(false);
+    expect(gitRunCount).toBe(4);
+
+    // 非 Git 目录指纹对嵌套子文件改动保持敏感。
+    const nonGitDir = await mkdtemp(join(tmpdir(), 'dsh-wb-b3-dirfp-'));
+    tempDirs.push(nonGitDir);
+    expect(await probeGitStatusV2(nonGitDir)).toEqual({ kind: 'not_git' });
+    expect(await computeKnowledgeDirFingerprint(nonGitDir)).toBe('missing');
+
+    await mkdir(join(nonGitDir, '.workbench/modules'), { recursive: true });
+    await writeFile(join(nonGitDir, '.workbench/architecture.json'), '{"modules":[]}', 'utf8');
+    const fp1 = await computeKnowledgeDirFingerprint(nonGitDir);
+    await writeFile(join(nonGitDir, '.workbench/modules/m1.json'), '{"id":"m1","name":"M1"}', 'utf8');
+    const fp2 = await computeKnowledgeDirFingerprint(nonGitDir);
+    expect(fp1).not.toBeNull();
+    expect(fp2).not.toBe(fp1);
+  });
+
+  it('ReconcileScheduler 保证单飞补跑收敛、单等待者取消不打断后台及各 freshnessMode 行为', async () => {
+    let probeCalls = 0;
+    const scheduler = new ReconcileScheduler({
+      probeFn: async () => {
+        probeCalls += 1;
+        return { kind: 'git', oid: 'oid-1', head: 'main', dirtyPaths: [], truncated: false };
+      },
+    });
+    schedulers.push(scheduler);
+
+    type DeferredRun = {
+      resolve: (r: ReconcileReport) => void;
+      reject: (err: Error) => void;
+      trigger: string;
+    };
+    const runs: DeferredRun[] = [];
+    let maxActive = 0;
+    let active = 0;
+
+    const runner = (_root: string, opts: { trigger?: 'manual' | 'run_end' }) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      return new Promise<ReconcileReport>((resolve, reject) => {
+        runs.push({
+          trigger: opts.trigger ?? 'manual',
+          resolve: r => {
+            active -= 1;
+            resolve(r);
+          },
+          reject: err => {
+            active -= 1;
+            reject(err);
+          },
+        });
+      });
+    };
+
+    const repoKey = 'rk-1';
+    const lineRef = 'HEAD';
+    const root = '/tmp/fake-ws';
+
+    // 启动第 1 轮对账，并在其运行期间再次 markDirty 以验证补跑闭环与并发上限=1。
+    scheduler.markDirty(root, repoKey, lineRef);
+    const firstPromise = scheduler.runCoalesced(root, repoKey, lineRef, 'run_end', runner);
+    expect(runs).toHaveLength(1);
+    expect(maxActive).toBe(1);
+
+    // cache_first 绝不阻塞即使存在 inFlight / pending。
+    scheduler.markDirty(root, repoKey, lineRef);
+    expect(scheduler.hasPending(repoKey, lineRef)).toBe(true);
+    await expect(
+      scheduler.ensureFresh(root, repoKey, lineRef, 'cache_first', runner),
+    ).resolves.toBeUndefined();
+
+    // 两个调用方同时等待 hybrid/strict 对账；中止 callerA 不应打断 callerB 或共享对账任务。
+    const acA = new AbortController();
+    const waitA = scheduler.ensureFresh(root, repoKey, lineRef, 'hybrid', runner, acA.signal);
+    const waitB = scheduler.ensureFresh(root, repoKey, lineRef, 'hybrid', runner);
+    acA.abort();
+    await expect(waitA).rejects.toThrow();
+
+    // 结束第 1 轮，调度器应自动串行补跑第 2 轮以覆盖 gen=2。
+    runs[0]!.resolve(makeDummyReport('run_end'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(runs).toHaveLength(2);
+    expect(maxActive).toBe(1);
+
+    runs[1]!.resolve(makeDummyReport('run_end'));
+    await Promise.all([firstPromise, waitB]);
+    expect(scheduler.hasPending(repoKey, lineRef)).toBe(false);
+
+    // 干净状态下 hybrid 保持 0 次探测与 0 次扫描。
+    const probeBeforeHybrid = probeCalls;
+    const runsBeforeHybrid = runs.length;
+    await scheduler.ensureFresh(root, repoKey, lineRef, 'hybrid', runner);
+    expect(probeCalls).toBe(probeBeforeHybrid);
+    expect(runs.length).toBe(runsBeforeHybrid);
+
+    // strict 总是启动覆盖当前调用时间点的新扫描。
+    const strictPromise = scheduler.ensureFresh(root, repoKey, lineRef, 'strict', runner);
+    expect(runs.length).toBe(runsBeforeHybrid + 1);
+    runs[runs.length - 1]!.resolve(makeDummyReport('manual'));
+    await strictPromise;
+
+    // 后台扫描失败时记录 lastError 且不抛出未捕获拒绝。
+    scheduler.markDirty(root, repoKey, lineRef);
+    const failingPromise = scheduler.runCoalesced(root, repoKey, lineRef, 'run_end', runner);
+    runs[runs.length - 1]!.reject(new Error('boom-reconcile'));
+    await expect(failingPromise).rejects.toThrow('boom-reconcile');
+    expect(scheduler.getLastError(repoKey, lineRef)).toBe('boom-reconcile');
   });
 });

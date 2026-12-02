@@ -1,11 +1,18 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CodeAnalysisService } from '../src/index.js';
+import { Context } from '@deepseek-ai/cordis';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as codeAnalysisPlugin from '../src/index.js';
+import {
+  CodeAnalysisService,
+  createCodeAnalysisTools,
+  type CodeFileIndexRecord,
+  type CodeIndexStore,
+} from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
 const LIBCLANG_PATH = '/usr/lib/llvm-18/lib/libclang.so.1';
@@ -563,4 +570,289 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
       expect(cppNativeCalls).toBe(1);
     }
   }, 30_000);
+});
+
+function createSpyCodeIndexStore() {
+  const records = new Map<string, CodeFileIndexRecord>();
+  const stats = {
+    getByPathCalls: 0,
+    upsertCalls: 0,
+    deleteCalls: 0,
+  };
+  const keyOf = (repoKey: string, scopeId: string, path: string) => `${repoKey}\0${scopeId}\0${path}`;
+
+  const store: CodeIndexStore = {
+    instanceId: 'spy-code-store',
+    isOpen: () => true,
+    getByPath(repoKey, scopeId, path) {
+      stats.getByPathCalls += 1;
+      return records.get(keyOf(repoKey, scopeId, path)) ?? null;
+    },
+    upsertIfUnchanged(record, expectedWriteRev) {
+      stats.upsertCalls += 1;
+      const key = keyOf(record.repoKey, record.scopeId, record.path);
+      const existing = records.get(key);
+      if (existing && expectedWriteRev !== null && existing.writeRev !== expectedWriteRev) {
+        return false;
+      }
+      const nextRev = (existing?.writeRev ?? 0) + 1;
+      records.set(key, { ...record, writeRev: nextRev });
+      return true;
+    },
+    deletePaths(repoKey, scopeId, paths) {
+      stats.deleteCalls += 1;
+      let removed = 0;
+      for (const path of paths) {
+        if (records.delete(keyOf(repoKey, scopeId, path))) {
+          removed += 1;
+        }
+      }
+      return removed;
+    },
+  };
+
+  return { store, records, stats };
+}
+
+describe('M1 Batch 3 新鲜度策略、写穿控制、失效代次与审阅者隔离', () => {
+  let repo: string;
+  const services: CodeAnalysisService[] = [];
+
+  beforeEach(async () => {
+    repo = await mkdtemp(join(tmpdir(), 'dsh-wb-b3-m1-'));
+    await runGit(repo, ['init']);
+    await runGit(repo, ['config', 'user.name', 'Test User']);
+    await runGit(repo, ['config', 'user.email', 'test@example.com']);
+
+    await mkdir(join(repo, 'src'), { recursive: true });
+    await mkdir(join(repo, 'py'), { recursive: true });
+    await writeFile(
+      join(repo, 'tsconfig.json'),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'NodeNext',
+            moduleResolution: 'NodeNext',
+            strict: true,
+          },
+          include: ['src/**/*.ts'],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    await writeFile(
+      join(repo, 'src/calc.ts'),
+      'export function addOne(n: number): number {\n  return n + 1;\n}\n',
+      'utf8',
+    );
+    await writeFile(join(repo, 'py/app.py'), 'def py_v1():\n    return 1\n', 'utf8');
+    await runGit(repo, ['add', '.'],);
+    await runGit(repo, ['commit', '-m', 'init']);
+  });
+
+  afterEach(async () => {
+    while (services.length > 0) {
+      services.pop()!.close();
+    }
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('strict 模式绕过索引读写，writeThrough=false 禁止回写索引', async () => {
+    const { store, records, stats } = createSpyCodeIndexStore();
+
+    // writeThrough=false 时不写回 SQLite 索引。
+    const noWriteSvc = new CodeAnalysisService({
+      freshnessMode: 'hybrid',
+      writeThrough: false,
+      resolveCodeIndexStore: () => store,
+    });
+    services.push(noWriteSvc);
+    const r0 = await noWriteSvc.querySymbols(repo, { path: 'src/calc.ts' });
+    expect(r0.status).toBe('ready');
+    expect(stats.upsertCalls).toBe(0);
+
+    // hybrid 默认写穿后，冷 LRU 新实例应从 SQLite CodeIndexStore 命中（0 次新 upsert）。
+    const hybridSvc = new CodeAnalysisService({
+      freshnessMode: 'hybrid',
+      writeThrough: true,
+      resolveCodeIndexStore: () => store,
+    });
+    services.push(hybridSvc);
+    await hybridSvc.querySymbols(repo, { path: 'src/calc.ts' });
+    expect(stats.upsertCalls).toBe(1);
+
+    const getsBeforeCold = stats.getByPathCalls;
+    const coldHybridSvc = new CodeAnalysisService({
+      freshnessMode: 'hybrid',
+      writeThrough: true,
+      resolveCodeIndexStore: () => store,
+    });
+    services.push(coldHybridSvc);
+    await coldHybridSvc.querySymbols(repo, { path: 'src/calc.ts' });
+    expect(stats.getByPathCalls).toBeGreaterThan(getsBeforeCold);
+    expect(stats.upsertCalls).toBe(1);
+
+    // 在 store 中注入带有相同 blobSha 的标记符号；hybrid 会读出标记，而 strict 必须绕过 L1/L2 直接解析真实源码。
+    for (const [k, rec] of records.entries()) {
+      records.set(k, {
+        ...rec,
+        facts: {
+          v: 1,
+          symbols: [{ kind: 'symbol', path: 'src/calc.ts', name: 'poisonedCachedSymbol', symbolKind: 'function', startLine: 1, startColumn: 1 }],
+        },
+      });
+    }
+    const coldHybridSvc2 = new CodeAnalysisService({
+      freshnessMode: 'hybrid',
+      writeThrough: true,
+      resolveCodeIndexStore: () => store,
+    });
+    services.push(coldHybridSvc2);
+    const cachedHit = await coldHybridSvc2.querySymbols(repo, { path: 'src/calc.ts' });
+    expect(cachedHit.items.some(i => i.name === 'poisonedCachedSymbol')).toBe(true);
+
+    // strict 模式（包含单次查询覆盖与实例默认）既不读索引也不回写索引，且忽略已预热的 L1 LRU。
+    const prevGets = stats.getByPathCalls;
+    const prevUpserts = stats.upsertCalls;
+    const strictOverride = await coldHybridSvc2.querySymbols(repo, { path: 'src/calc.ts', freshnessMode: 'strict' });
+    expect(strictOverride.status).toBe('ready');
+    expect(strictOverride.items.some(i => i.name === 'addOne')).toBe(true);
+    expect(strictOverride.items.some(i => i.name === 'poisonedCachedSymbol')).toBe(false);
+
+    const strictSvc = new CodeAnalysisService({
+      freshnessMode: 'strict',
+      resolveCodeIndexStore: () => store,
+    });
+    services.push(strictSvc);
+    const strictRes = await strictSvc.querySymbols(repo, { path: 'src/calc.ts' });
+    expect(strictRes.status).toBe('ready');
+    expect(strictRes.items.some(i => i.name === 'addOne')).toBe(true);
+    expect(stats.getByPathCalls).toBe(prevGets);
+    expect(stats.upsertCalls).toBe(prevUpserts);
+  });
+
+  it('解析进行中收到 invalidatePath 后阻止过期解析结果写回缓存', async () => {
+    const { store, stats } = createSpyCodeIndexStore();
+    const controlDir = await mkdtemp(join(tmpdir(), 'dsh-wb-py-gate-'));
+    const startedFile = join(controlDir, 'started');
+    const releaseFile = join(controlDir, 'release');
+    const wrapperPath = join(controlDir, 'python-gate.sh');
+
+    // 通过轻量包装脚本在 Python AST 解析期间制造确定性并发窗口，仅首次触发阻塞。
+    await writeFile(
+      wrapperPath,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `if [ ! -f "${startedFile}" ]; then`,
+        `  touch "${startedFile}"`,
+        '  i=0',
+        `  while [ ! -f "${releaseFile}" ] && [ "$i" -lt 250 ]; do`,
+        '    sleep 0.02',
+        '    i=$((i + 1))',
+        '  done',
+        'fi',
+        'exec python3 "$@"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(wrapperPath, 0o755);
+
+    try {
+      const svc = new CodeAnalysisService({
+        pythonPath: wrapperPath,
+        freshnessMode: 'hybrid',
+        writeThrough: true,
+        resolveCodeIndexStore: () => store,
+      });
+      services.push(svc);
+
+      const inflight = svc.querySymbols(repo, { path: 'py/app.py' });
+      // 等待包装脚本进入阻塞窗口。
+      for (let i = 0; i < 250 && !existsSync(startedFile); i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(existsSync(startedFile)).toBe(true);
+
+      // 解析完成前收到文件写入失效并更新源码为 py_v2。
+      await writeFile(join(repo, 'py/app.py'), 'def py_v2():\n    return 2\n', 'utf8');
+      svc.invalidatePath(repo, 'py/app.py');
+      await writeFile(releaseFile, 'go', 'utf8');
+
+      const staleResult = await inflight;
+      expect(staleResult.status).toBe('ready');
+      // 失效前的解析结果绝不能回写到缓存或 LRU。
+      expect(stats.upsertCalls).toBe(0);
+
+      // 重新查询必须解析出最新的 py_v2，并正常写入索引。
+      const freshResult = await svc.querySymbols(repo, { path: 'py/app.py' });
+      expect(freshResult.status).toBe('ready');
+      expect(freshResult.items.some(i => i.name === 'py_v2')).toBe(true);
+      expect(stats.upsertCalls).toBe(1);
+    } finally {
+      await rm(controlDir, { recursive: true, force: true });
+    }
+  });
+
+  it('为 Reviewer 创建扁平工具时即使省略 exec.agent 也强制使用 strict', async () => {
+    const { store, stats } = createSpyCodeIndexStore();
+    const svc = new CodeAnalysisService({
+      freshnessMode: 'hybrid',
+      writeThrough: true,
+      resolveCodeIndexStore: () => store,
+    });
+    services.push(svc);
+
+    await svc.querySymbols(repo, { path: 'src/calc.ts' });
+    const warmGets = stats.getByPathCalls;
+    const warmUpserts = stats.upsertCalls;
+
+    const reviewerTools = createCodeAnalysisTools(svc, () => repo, {
+      id: 'agent-review',
+      preset: 'dsh-workbench-reviewer',
+      ctx: { tools: { register: () => () => {} } },
+    });
+    const codeSymbols = reviewerTools.find(t => t.name === 'code_symbols')!;
+    const out = await codeSymbols.execute(
+      { path: 'src/calc.ts' },
+      { signal: new AbortController().signal },
+    );
+    expect(out['status']).toBe('ready');
+    expect(stats.getByPathCalls).toBe(warmGets);
+    expect(stats.upsertCalls).toBe(warmUpserts);
+  });
+
+  it('Cordis 插件仅对成功的文件写入和工作区 shell 工具推进失效代次', async () => {
+    const ctx = new Context();
+    const fork = await ctx.plugin(codeAnalysisPlugin, {
+      defaultWorkspaceRoot: repo,
+      registerTools: false,
+    });
+    try {
+      const svc = ctx.get('codeAnalysis') as CodeAnalysisService;
+      const pathSpy = vi.spyOn(svc, 'invalidatePath');
+      const wsSpy = vi.spyOn(svc, 'invalidateWorkspace');
+      const emitResult = (ctx as unknown as {
+        emit: (event: string, exec: unknown, result: unknown) => void;
+      }).emit.bind(ctx);
+
+      // 失败的文件写工具不标脏。
+      emitResult('tools/result', { name: 'write_file', arguments: { path: 'src/calc.ts' } }, { isError: true });
+      expect(pathSpy).not.toHaveBeenCalled();
+
+      // 成功的文件编辑推进对应相对路径代次。
+      emitResult('tools/result', { name: 'edit_file', arguments: { file_path: 'src/calc.ts' } }, { isError: false });
+      expect(pathSpy).toHaveBeenCalledWith(repo, 'src/calc.ts');
+
+      // bash 即便出错也按工作区整体失效。
+      emitResult('tools/result', { name: 'bash', arguments: { command: 'false' } }, { isError: true });
+      expect(wsSpy).toHaveBeenCalledWith(repo);
+    } finally {
+      await fork.dispose();
+    }
+  });
 });

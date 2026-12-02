@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import * as codeAnalysisPlugin from '@dsh-workbench/code-analysis';
 import { Context } from '@deepseek-ai/cordis';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as workbenchGraphPlugin from '../src/index.js';
 import { WorkbenchGraphService, type DshToolDefinition } from '../src/index.js';
 
@@ -182,4 +182,123 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
       }
     }
   }, 20_000);
+
+  it('Reviewer 角色隔离生效，事件重复触发不重复注册工具', async () => {
+    const reviewerTools: DshToolDefinition[] = [];
+    const reviewerContexts: Array<{ name: string }> = [];
+    const reviewerAgent = {
+      id: 'review-slot-1',
+      preset: 'dsh-workbench-reviewer',
+      session: { header: { cwd: repo } },
+      ctx: {
+        tools: {
+          register: (tool: DshToolDefinition) => {
+            reviewerTools.push(tool);
+            return () => undefined;
+          },
+        },
+        systemPrompt: {
+          context: (spec: { name: string }) => {
+            reviewerContexts.push(spec);
+            return () => undefined;
+          },
+        },
+      },
+    };
+
+    const legacyReviewerTools: DshToolDefinition[] = [];
+    const legacyReviewerContexts: Array<{ name: string }> = [];
+    const legacyReviewerAgent = {
+      id: 'reviewer-legacy',
+      session: { header: { cwd: repo } },
+      ctx: {
+        tools: {
+          register: (tool: DshToolDefinition) => {
+            legacyReviewerTools.push(tool);
+            return () => undefined;
+          },
+        },
+        systemPrompt: {
+          context: (spec: { name: string }) => {
+            legacyReviewerContexts.push(spec);
+            return () => undefined;
+          },
+        },
+      },
+    };
+
+    const workerTools: DshToolDefinition[] = [];
+    const mockWorker = {
+      id: 'worker-dedupe',
+      session: { header: { cwd: repo } },
+      ctx: {
+        tools: {
+          register: (tool: DshToolDefinition) => {
+            workerTools.push(tool);
+            return () => undefined;
+          },
+        },
+      },
+    };
+
+    const emit = (ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit.bind(ctx);
+    emit('agent/created', { agent: reviewerAgent });
+    emit('agent/created', { agent: legacyReviewerAgent });
+    // 同一个 Worker 触发两次 agent/created 不应重复挂载 M2 工具。
+    emit('agent/created', { agent: mockWorker });
+    emit('agent/created', { agent: mockWorker });
+
+    expect(reviewerTools.map(t => t.name)).toEqual(
+      expect.arrayContaining(['code_symbols', 'workspace_diff']),
+    );
+    expect(reviewerTools).toHaveLength(2);
+    expect(reviewerContexts).toHaveLength(0);
+
+    expect(legacyReviewerTools.map(t => t.name)).toEqual(
+      expect.arrayContaining(['code_symbols', 'workspace_diff']),
+    );
+    expect(legacyReviewerTools).toHaveLength(2);
+    expect(legacyReviewerContexts).toHaveLength(0);
+
+    const m2Count = workerTools.filter(t => ['graph_look', 'graph_find', 'note_record'].includes(t.name)).length;
+    expect(m2Count).toBe(3);
+  });
+
+  it('tools/result 与 worker idle 事件按策略合并触发对账，忽略 master 与 reviewer', async () => {
+    const markSpy = vi.spyOn(ctx.workbenchGraph, 'markDirty');
+    const schedSpy = vi.spyOn(ctx.workbenchGraph, 'scheduleReconcile');
+    const emit = (ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit.bind(ctx);
+
+    // 非 .workbench 路径写文件不应标脏或启动对账。
+    emit(
+      'tools/result',
+      { name: 'write_file', arguments: { path: 'src/index.ts' }, agent: { id: 'worker-1', session: { header: { cwd: repo } } } },
+      { isError: false },
+    );
+    expect(markSpy).not.toHaveBeenCalled();
+
+    // 写入正式知识文件触发标脏 + 合并对账。
+    emit(
+      'tools/result',
+      {
+        name: 'write_file',
+        arguments: { path: '.workbench/notes/architecture/note-1.md' },
+        agent: { id: 'worker-1', session: { header: { cwd: repo } } },
+      },
+      { isError: false },
+    );
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(markSpy).toHaveBeenCalledWith(repo);
+    expect(schedSpy).toHaveBeenCalledWith(repo, { trigger: 'run_end' });
+
+    schedSpy.mockClear();
+
+    // master 与 reviewer 进入 idle 时跳过探测，只有普通 worker 会 probeFirst。
+    emit('agent/status', { agent: { id: 'master', session: { header: { cwd: repo } } }, status: 'idle' });
+    emit('agent/status', { agent: { preset: 'dsh-workbench-reviewer', session: { header: { cwd: repo } } }, status: 'idle' });
+    expect(schedSpy).not.toHaveBeenCalled();
+
+    emit('agent/status', { agent: { id: 'worker-1', session: { header: { cwd: repo } } }, status: 'idle' });
+    expect(schedSpy).toHaveBeenCalledWith(repo, { trigger: 'run_end', probeFirst: true });
+  });
 });

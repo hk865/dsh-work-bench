@@ -1,10 +1,13 @@
+import { execFile } from 'node:child_process';
 import { Context } from '@deepseek-ai/cordis';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { wrapDatabaseSync } from '@dsh-workbench/workbench-graph';
+import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import { wrapDatabaseSync, type WorkbenchGraphService } from '@dsh-workbench/workbench-graph';
 import * as qualityGatePlugin from '../src/index.js';
 import {
   QualityGateService,
@@ -216,5 +219,157 @@ describe('@dsh-workbench/quality-gate', () => {
     expect(d2.reason).toContain('ESCALATED');
 
     await fork.dispose();
+  });
+
+  it('strict 门禁检查在缺少服务、半初始化知识库、已提交但被删除及重复检测 rejected 时 fail-closed，未初始化仓库返回 not_applicable', async () => {
+    const execFileAsync = promisify(execFile);
+
+    // 1) 缺少 workbenchGraph / codeAnalysis 服务时必须判定失败，不得 silently pass。
+    const missingServicesGate = new QualityGateService({ store: wrapDatabaseSync(db) });
+    try {
+      const missingRes = await missingServicesGate.evaluatePrePrGate({
+        ticketId: 'T-STRICT-1',
+        workspaceRoot: workspace,
+        runFormalDiff: true,
+        runDuplicateCheck: true,
+        maxRetries: 2,
+      });
+      expect(missingRes.verdict).toBe('retry');
+      expect(missingRes.formalDiffCheck?.status).toBe('failed');
+      expect(missingRes.duplicateCheck?.status).toBe('failed');
+    } finally {
+      missingServicesGate.close();
+    }
+
+    // 2) 未初始化的空仓库应明确标记 formalDiffCheck=not_applicable 且 verdict=pass。
+    const fakeGraph = {
+      compareArchitecture: async () => ({
+        status: 'missing',
+        issues: [],
+        findings: [],
+        catalogConflicts: [],
+      }),
+    } as unknown as WorkbenchGraphService;
+    const fakeAnalysis = {
+      analyzeWorkspaceDiff: async () => ({ status: 'not_git', reason: 'not git repo' }),
+    } as unknown as CodeAnalysisService;
+
+    const okUninitializedGate = new QualityGateService({
+      store: wrapDatabaseSync(db),
+      resolveWorkbenchGraph: () => fakeGraph,
+      resolveCodeAnalysis: () => fakeAnalysis,
+    });
+    try {
+      const uninitRes = await okUninitializedGate.evaluatePrePrGate({
+        ticketId: 'T-STRICT-2',
+        workspaceRoot: workspace,
+        runFormalDiff: true,
+        runDuplicateCheck: true,
+      });
+      expect(uninitRes.verdict).toBe('pass');
+      expect(uninitRes.formalDiffCheck?.status).toBe('not_applicable');
+      expect(uninitRes.duplicateCheck?.status).toBe('not_applicable');
+    } finally {
+      okUninitializedGate.close();
+    }
+
+    // 3) 若 .workbench 目录存在但缺少 architecture.json（半初始化），或 HEAD 曾提交后被删，必须失败。
+    await mkdir(join(workspace, '.workbench'), { recursive: true });
+    const halfInitGate = new QualityGateService({
+      store: wrapDatabaseSync(db),
+      resolveWorkbenchGraph: () => fakeGraph,
+      resolveCodeAnalysis: () => fakeAnalysis,
+    });
+    try {
+      const halfRes = await halfInitGate.evaluatePrePrGate({
+        ticketId: 'T-STRICT-3',
+        workspaceRoot: workspace,
+        runFormalDiff: true,
+        runDuplicateCheck: false,
+      });
+      expect(halfRes.verdict).toBe('retry');
+      expect(halfRes.formalDiffCheck?.status).toBe('failed');
+    } finally {
+      halfInitGate.close();
+    }
+
+    // 在真实 Git 仓库中提交 .workbench/architecture.json 后整目录删除 -> gitHeadHasPath 命中 -> failed。
+    await execFileAsync('git', ['init'], { cwd: workspace });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: workspace });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace });
+    await writeFile(join(workspace, '.workbench/architecture.json'), '{"modules":[]}', 'utf8');
+    await execFileAsync('git', ['add', '.'], { cwd: workspace });
+    await execFileAsync('git', ['commit', '-m', 'init kb'], { cwd: workspace });
+    await rm(join(workspace, '.workbench'), { recursive: true, force: true });
+
+    const deletedKbGate = new QualityGateService({
+      store: wrapDatabaseSync(db),
+      resolveWorkbenchGraph: () => fakeGraph,
+      resolveCodeAnalysis: () => fakeAnalysis,
+    });
+    try {
+      const deletedRes = await deletedKbGate.evaluatePrePrGate({
+        ticketId: 'T-STRICT-4',
+        workspaceRoot: workspace,
+        runFormalDiff: true,
+        runDuplicateCheck: false,
+      });
+      expect(deletedRes.verdict).toBe('retry');
+      expect(deletedRes.formalDiffCheck?.status).toBe('failed');
+    } finally {
+      deletedKbGate.close();
+    }
+
+    // 4) analyzeWorkspaceDiff 返回 rejected 时必须失败。
+    const rejectedAnalysis = {
+      analyzeWorkspaceDiff: async () => ({ status: 'rejected', reason: 'scan timeout' }),
+    } as unknown as CodeAnalysisService;
+    const dupFailGate = new QualityGateService({
+      store: wrapDatabaseSync(db),
+      resolveWorkbenchGraph: () => fakeGraph,
+      resolveCodeAnalysis: () => rejectedAnalysis,
+    });
+    try {
+      const dupRes = await dupFailGate.evaluatePrePrGate({
+        ticketId: 'T-STRICT-5',
+        workspaceRoot: workspace,
+        runFormalDiff: false,
+        runDuplicateCheck: true,
+      });
+      expect(dupRes.verdict).toBe('retry');
+      expect(dupRes.duplicateCheck?.status).toBe('failed');
+    } finally {
+      dupFailGate.close();
+    }
+  });
+
+  it('tools/pre-execute 信号已中止时返回 cancel 且不写入 gate_runs 失败记录', async () => {
+    const ctx = new Context();
+    const fork = await ctx.plugin(qualityGatePlugin, {
+      maxRetries: 2,
+      commands: ['node -e "process.exit(0)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+    });
+    try {
+      const ac = new AbortController();
+      ac.abort(new Error('caller cancelled'));
+      const decision = await (ctx as unknown as {
+        waterfall: (event: string, exec: unknown, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>;
+      }).waterfall(
+        'tools/pre-execute',
+        {
+          name: 'orchestrator_report',
+          arguments: { state: 'ready' },
+          agent: { id: 'worker-T-CANCEL' },
+          signal: ac.signal,
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      expect(decision.kind).toBe('cancel');
+      expect(ctx.qualityGate.listGateRuns('T-CANCEL')).toHaveLength(0);
+    } finally {
+      await fork.dispose();
+    }
   });
 });

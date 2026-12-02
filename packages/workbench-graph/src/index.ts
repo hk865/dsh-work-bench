@@ -1,7 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
-import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import type { CodeAnalysisService, FreshnessMode } from '@dsh-workbench/code-analysis';
 import { SqlCodeIndexStore } from './code-index-store.js';
+import { isTrackedKnowledgePath } from './git-probe.js';
 import { resolveSharedSqlStore } from './schema.js';
 import { WorkbenchGraphService } from './service.js';
 import {
@@ -21,6 +22,9 @@ export interface WorkbenchGraphConfig {
   defaultWorkspaceRoot?: string;
   registerTools?: boolean;
   injectStaleContext?: boolean;
+  freshnessMode?: FreshnessMode;
+  reconcileOnIdle?: boolean;
+  reconcileIntervalMs?: number;
 }
 
 export const name = 'dsh-workbench-graph';
@@ -30,13 +34,38 @@ export const Config = Schema.object({
   defaultWorkspaceRoot: Schema.string().description('Fallback workspace root when agent session cwd is unavailable.'),
   registerTools: Schema.boolean().default(true).description('Register graph_look, graph_find, and note_record on created agents.'),
   injectStaleContext: Schema.boolean().default(true).description('Inject non-prefix-breaking stale .workbench/ summary via systemPrompt.context().'),
+  freshnessMode: Schema.union(['cache_first', 'hybrid', 'strict']).default('hybrid').description('Knowledge freshness strategy (defaults to hybrid).'),
+  reconcileOnIdle: Schema.boolean().default(true).description('Trigger coalesced knowledge probe on worker idle status.'),
+  reconcileIntervalMs: Schema.number().min(0).default(0).description('Optional background probe interval in ms (0 disables periodic polling).'),
 });
 
-function resolveAgentWorkspaceRoot(
+const KNOWLEDGE_WRITE_TOOLS = new Set([
+  'write',
+  'write_file',
+  'edit',
+  'edit_file',
+  'multi_edit',
+  'patch',
+  'apply_patch',
+  'delete',
+  'delete_file',
+  'move',
+  'rename',
+]);
+
+function isMasterAgent(agent?: DshAgentLike): boolean {
+  return agent?.id === 'master' || (typeof agent?.id === 'string' && agent.id.startsWith('master-'));
+}
+
+function isReviewerAgent(agent?: DshAgentLike): boolean {
+  return agent?.preset === 'dsh-workbench-reviewer' || (typeof agent?.id === 'string' && agent.id.startsWith('reviewer-'));
+}
+
+function resolveAgentWorkspaceRootStrict(
   ctx: Context,
   agent: DshAgentLike | undefined,
   fallbackRoot?: string,
-): string {
+): string | null {
   const wd = (ctx as unknown as { get?: (key: string) => unknown }).get?.('workingDirectory') as
     | { get?: (session: unknown) => string | undefined }
     | undefined;
@@ -45,37 +74,62 @@ function resolveAgentWorkspaceRoot(
   const fromHeader = agent?.session?.header?.cwd;
   if (typeof fromHeader === 'string' && fromHeader.length > 0) return fromHeader;
   if (fallbackRoot && fallbackRoot.length > 0) return fallbackRoot;
-  return process.cwd();
+  return null;
+}
+
+function resolveAgentWorkspaceRoot(
+  ctx: Context,
+  agent: DshAgentLike | undefined,
+  fallbackRoot?: string,
+): string {
+  return resolveAgentWorkspaceRootStrict(ctx, agent, fallbackRoot) ?? process.cwd();
+}
+
+function extractCandidatePaths(args: unknown): string[] {
+  if (!args || typeof args !== 'object') return [];
+  const rec = args as Record<string, unknown>;
+  const out: string[] = [];
+  for (const key of ['path', 'file_path', 'filePath', 'target', 'old_path', 'new_path', 'source', 'destination']) {
+    if (typeof rec[key] === 'string' && rec[key].length > 0) out.push(rec[key]);
+  }
+  if (Array.isArray(rec['paths'])) {
+    for (const item of rec['paths']) {
+      if (typeof item === 'string' && item.length > 0) out.push(item);
+    }
+  }
+  return out;
 }
 
 export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
-  const sql = resolveSharedSqlStore(
-    ctx as unknown as { get?: (key: string) => unknown },
-    config.dbPath ?? ':memory:',
-  );
-
+  const ctxLike = ctx as unknown as {
+    get?: (key: string) => unknown;
+    on(event: string, listener: (...args: unknown[]) => unknown): () => void;
+  };
+  const sql = resolveSharedSqlStore(ctxLike, config.dbPath ?? ':memory:');
   const codeIndexStore = new SqlCodeIndexStore(sql.store);
 
   const service = new WorkbenchGraphService({
     store: sql.store,
+    ...(config.freshnessMode ? { defaultFreshnessMode: config.freshnessMode } : {}),
     resolveCodeAnalysis: () =>
-      (ctx as unknown as { get?: (key: string) => unknown }).get?.('codeAnalysis') as
-        | CodeAnalysisService
-        | undefined,
+      ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
   });
 
   const reflect = (ctx as unknown as { reflect: { provide(key: string, val: unknown): void } }).reflect;
   reflect.provide('workbenchGraph', service);
   reflect.provide('workbenchCodeIndexStore', codeIndexStore);
 
-  ctx.effect(() => async () => {
-    codeIndexStore.markClosed();
-    await service.close();
-    sql.close();
-  });
+  const disposers: Array<() => void> = [];
+  const attachedAgents = new WeakSet<object>();
 
   const attachToAgent = (agent: DshAgentLike | undefined): void => {
-    if (!agent) return;
+    if (!agent || typeof agent !== 'object' || attachedAgents.has(agent)) return;
+    attachedAgents.add(agent);
+
+    // 独立审阅者（dsh-workbench-reviewer / reviewer-*）必须与 .workbench/ 知识目录完全隔离，既不挂知识工具，也不注入陈旧摘要。
+    if (isReviewerAgent(agent)) {
+      return;
+    }
 
     if (config.registerTools !== false && typeof agent.ctx?.tools?.register === 'function') {
       const tools = createWorkbenchGraphTools(
@@ -87,10 +141,9 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
       }
     }
 
-    const isMaster = agent.id === 'master' || (typeof agent.id === 'string' && agent.id.startsWith('master-'));
     if (
       config.injectStaleContext !== false
-      && !isMaster
+      && !isMasterAgent(agent)
       && typeof agent.ctx?.systemPrompt?.context === 'function'
     ) {
       agent.ctx.systemPrompt.context({
@@ -105,25 +158,83 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
   };
 
   if (config.registerTools !== false || config.injectStaleContext !== false) {
-    const existingAgents = (ctx as unknown as { get?: (key: string) => unknown }).get?.('agents') as
+    const existingAgents = ctxLike.get?.('agents') as
       | { list?: () => DshAgentLike[] }
       | undefined;
     for (const agent of existingAgents?.list?.() ?? []) {
       attachToAgent(agent);
     }
 
-    (ctx as unknown as { on(event: string, listener: (payload: { agent?: DshAgentLike }) => void): () => void }).on(
-      'agent/created',
-      payload => {
-        attachToAgent(payload?.agent);
-      },
-    );
+    const offCreated = ctxLike.on('agent/created', payload => {
+      attachToAgent((payload as { agent?: DshAgentLike } | undefined)?.agent);
+    });
+    if (typeof offCreated === 'function') disposers.push(offCreated);
   }
+
+  // 事件监听独立于 registerTools，保证写入 .workbench/ 或运行 shell 后能异步合并触发对账。
+  const offToolResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
+    const exec = rawExec as { name?: unknown; arguments?: unknown; args?: unknown; agent?: DshAgentLike } | undefined;
+    const result = rawResult as { isError?: unknown } | undefined;
+    const toolName = typeof exec?.name === 'string' ? exec.name : '';
+    const root = resolveAgentWorkspaceRootStrict(ctx, exec?.agent, config.defaultWorkspaceRoot);
+    if (!root) return;
+
+    if (toolName === 'bash' || toolName === 'pwsh') {
+      void service.scheduleReconcile(root, { trigger: 'run_end', probeFirst: true }).catch(() => undefined);
+      return;
+    }
+
+    if (KNOWLEDGE_WRITE_TOOLS.has(toolName) && result?.isError !== true) {
+      const paths = extractCandidatePaths(exec?.arguments ?? exec?.args);
+      if (paths.length === 0) {
+        void service.scheduleReconcile(root, { trigger: 'run_end', probeFirst: true }).catch(() => undefined);
+      } else if (paths.some(p => isTrackedKnowledgePath(p))) {
+        void service
+          .markDirty(root)
+          .then(() => service.scheduleReconcile(root, { trigger: 'run_end' }))
+          .catch(() => undefined);
+      }
+    }
+  });
+  if (typeof offToolResult === 'function') disposers.push(offToolResult);
+
+  if (config.reconcileOnIdle !== false) {
+    const offAgentStatus = ctxLike.on('agent/status', rawPayload => {
+      const payload = rawPayload as { agent?: DshAgentLike; status?: unknown } | undefined;
+      if (payload?.status !== 'idle') return;
+      if (isMasterAgent(payload.agent) || isReviewerAgent(payload.agent)) return;
+      const root = resolveAgentWorkspaceRootStrict(ctx, payload.agent, config.defaultWorkspaceRoot);
+      if (!root) return;
+      void service.scheduleReconcile(root, { trigger: 'run_end', probeFirst: true }).catch(() => undefined);
+    });
+    if (typeof offAgentStatus === 'function') disposers.push(offAgentStatus);
+  }
+
+  if (typeof config.reconcileIntervalMs === 'number' && config.reconcileIntervalMs > 0) {
+    service.startReconcileInterval(config.reconcileIntervalMs);
+  }
+
+  // 严格停机顺序：摘除监听与定时器 -> 等待服务/调度器在途任务收敛 -> 关闭持久化端口与自有数据库连接。
+  ctx.effect(() => async () => {
+    for (const dispose of disposers) {
+      try {
+        dispose();
+      } catch {
+        // 卸载期间忽略清理异常。
+      }
+    }
+    service.getScheduler().stopTimers();
+    await service.close();
+    codeIndexStore.markClosed();
+    sql.close();
+  });
 }
 
 export * from './schema.js';
 export * from './code-index-store.js';
 export * from './codec.js';
 export * from './formal-diff.js';
+export * from './git-probe.js';
+export * from './reconcile-scheduler.js';
 export * from './service.js';
 export * from './tools.js';

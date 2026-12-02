@@ -1,6 +1,7 @@
 import type {
   CodeAnalysisService,
   CodeLanguage,
+  FreshnessMode,
   SymbolOperation,
 } from './service.js';
 
@@ -31,6 +32,7 @@ export interface DshToolRegistryLike {
 
 export interface DshAgentLike {
   readonly id?: string;
+  readonly preset?: string;
   readonly session?: {
     readonly header?: {
       readonly cwd?: string;
@@ -41,14 +43,21 @@ export interface DshAgentLike {
   };
 }
 
+function isReviewerAgent(agent?: DshAgentLike): boolean {
+  return agent?.preset === 'dsh-workbench-reviewer' || (typeof agent?.id === 'string' && agent.id.startsWith('reviewer-'));
+}
+
 /**
- * Create the 2 flat DSH tools (`code_symbols` and `workspace_diff`) for an agent scope.
- * `workspaceRoot` is captured via closure and NEVER exposed in tool parameters.
+ * 为指定 Agent 作用域创建 2 个扁平 DSH 工具（`code_symbols` 与 `workspace_diff`）。
+ * `workspaceRoot` 与审阅者强制 `strict` 策略均通过可信闭包注入，绝不暴露给模型参数。
  */
 export function createCodeAnalysisTools(
   service: CodeAnalysisService,
   resolveWorkspaceRoot: (exec: DshToolRunContext) => string,
+  registeredAgent?: DshAgentLike,
 ): DshToolDefinition[] {
+  const resolveEffectiveFreshness = (exec: DshToolRunContext): FreshnessMode | undefined =>
+    isReviewerAgent(exec.agent ?? registeredAgent) ? 'strict' : undefined;
   const codeSymbols: DshToolDefinition = {
     name: 'code_symbols',
     description:
@@ -115,6 +124,7 @@ export function createCodeAnalysisTools(
         || args['operation'] === 'calls'
           ? (args['operation'] as SymbolOperation)
           : undefined;
+      const freshnessMode = resolveEffectiveFreshness(exec);
       const result = await service.querySymbols(
         root,
         {
@@ -125,6 +135,7 @@ export function createCodeAnalysisTools(
           ...(operation ? { operation } : {}),
           ...(typeof args['line'] === 'number' ? { line: args['line'] } : {}),
           ...(typeof args['column'] === 'number' ? { column: args['column'] } : {}),
+          ...(freshnessMode ? { freshnessMode } : {}),
           limit: typeof args['limit'] === 'number' ? Math.min(Math.max(1, args['limit']), 200) : 50,
         },
         exec.signal,
@@ -161,10 +172,12 @@ export function createCodeAnalysisTools(
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
+      const freshnessMode = resolveEffectiveFreshness(exec);
       const result = await service.analyzeWorkspaceDiff(
         root,
         {
           ...(typeof args['base_commit'] === 'string' ? { baseCommit: args['base_commit'] } : {}),
+          ...(freshnessMode ? { freshnessMode } : {}),
           includeDuplicates: args['include_duplicates'] !== false,
         },
         exec.signal,

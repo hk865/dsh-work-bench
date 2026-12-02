@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { extname, resolve } from 'node:path';
+import { extname, posix, resolve } from 'node:path';
 import { version as tsVersion } from 'typescript';
 import type { ArchitectureSourceSnapshotV1 } from './contracts/architecture-source.js';
 import type { CoreCallContext } from './contracts/core/call-context.js';
@@ -49,6 +49,8 @@ export type { CompactSymbolHit } from './workspace/code-index-store.js';
 
 export type CodeLanguage = 'typescript' | 'python' | 'cpp';
 export type SymbolOperation = 'symbols' | 'definitions' | 'references' | 'imports' | 'calls';
+/** 缓存新鲜度策略：cache_first / hybrid（默认）/ strict（强制实读与绕过缓存）。 */
+export type FreshnessMode = 'cache_first' | 'hybrid' | 'strict';
 
 export type CodeAnalysisServiceOptions = {
   pythonPath?: string;
@@ -61,6 +63,10 @@ export type CodeAnalysisServiceOptions = {
   cacheMaxBytes?: number;
   cacheMaxRecordBytes?: number;
   disableCache?: boolean;
+  /** 默认新鲜度策略（默认 hybrid）。 */
+  freshnessMode?: FreshnessMode;
+  /** 普通读取后是否写回 LRU 与 SQLite（默认 true）。 */
+  writeThrough?: boolean;
 };
 
 export type SymbolQueryOptions = {
@@ -73,6 +79,8 @@ export type SymbolQueryOptions = {
   column?: number;
   limit?: number;
   offset?: number;
+  /** 单次查询可覆写新鲜度策略（例如独立审阅者强制 strict）。 */
+  freshnessMode?: FreshnessMode;
 };
 
 export type SymbolQueryResult = {
@@ -92,6 +100,7 @@ export type SymbolQueryResult = {
 
 export type FileGraphOptions = {
   prefix?: string;
+  freshnessMode?: FreshnessMode;
 };
 
 export type FileGraphResult = WorkspaceResult<ProjectFileGraphV1>;
@@ -101,6 +110,7 @@ export type WorkspaceDiffOptions = {
   prefix?: string;
   includeDuplicates?: boolean;
   maxBytes?: number;
+  freshnessMode?: FreshnessMode;
 };
 
 export type WorkspaceDiffChange = GitWorkingTreeChange & {
@@ -353,11 +363,16 @@ function formatDiffSummary(
  * Clean read-only facade over M1 static analysis, Git diff capture, and duplicate detection.
  * Manages per-workspace `WorkspaceToolsHandle` + resident native analyzers with explicit disposal.
  */
+const MAX_PATH_INVALIDATION_KEYS = 4096;
+
 export class CodeAnalysisService {
   private readonly entries = new Map<string, WorkspaceEntry>();
   private readonly deniedPrefixes: readonly string[];
   private readonly workingSet: WorkingSetCodeIndex;
   private readonly maxRecordBytes: number;
+  // 按工作区和按路径记录失效代次，防止失效前启动的慢解析在事后回填旧缓存。
+  private readonly workspaceInvalidationGen = new Map<string, number>();
+  private readonly pathInvalidationGen = new Map<string, number>();
 
   constructor(private readonly options: CodeAnalysisServiceOptions = {}) {
     this.deniedPrefixes = options.deniedPrefixes ?? WORKSPACE_DENIED_PREFIXES;
@@ -370,6 +385,46 @@ export class CodeAnalysisService {
 
   getWorkingSetStats(): { entries: number; accountedBytes: number; maxBytes: number; evictions: number } {
     return this.workingSet.stats();
+  }
+
+  /** 对单个工作区路径立即标脏并清理内存 LRU（异步写库延迟到后续校验或显式清理）。 */
+  invalidatePath(workspaceRoot: string, relPath: string): void {
+    const resolvedRoot = resolve(workspaceRoot);
+    const normalized = posix.normalize(relPath.replace(/\\/g, '/').replace(/^\/+/, ''));
+    if (!normalized || normalized === '.' || normalized.startsWith('..')) {
+      this.invalidateWorkspace(resolvedRoot);
+      return;
+    }
+
+    const pathKey = `${resolvedRoot}\0${normalized}`;
+    if (!this.pathInvalidationGen.has(pathKey) && this.pathInvalidationGen.size >= MAX_PATH_INVALIDATION_KEYS) {
+      // 防止单路径失效映射无限增长，超出上限后退化为清理映射并推进工作区代次。
+      this.pathInvalidationGen.clear();
+      this.workspaceInvalidationGen.set(resolvedRoot, (this.workspaceInvalidationGen.get(resolvedRoot) ?? 0) + 1);
+    } else {
+      this.pathInvalidationGen.set(pathKey, (this.pathInvalidationGen.get(pathKey) ?? 0) + 1);
+    }
+
+    const entry = this.entries.get(resolvedRoot);
+    if (entry) {
+      this.workingSet.invalidatePath(entry.workspace.workspaceId, entry.scopeId, normalized);
+    } else {
+      this.workingSet.invalidateRepo(workspaceIdFor(resolvedRoot));
+    }
+  }
+
+  /** 对整个工作区推进失效代次并清空其内存缓存（用于 bash/pwsh 等不可精确追踪路径的命令后）。 */
+  invalidateWorkspace(workspaceRoot: string): void {
+    const resolvedRoot = resolve(workspaceRoot);
+    this.workspaceInvalidationGen.set(resolvedRoot, (this.workspaceInvalidationGen.get(resolvedRoot) ?? 0) + 1);
+    const entry = this.entries.get(resolvedRoot);
+    this.workingSet.invalidateRepo(entry ? entry.workspace.workspaceId : workspaceIdFor(resolvedRoot));
+  }
+
+  private currentInvalidationToken(resolvedRoot: string, relPath: string): string {
+    const wsGen = this.workspaceInvalidationGen.get(resolvedRoot) ?? 0;
+    const pGen = this.pathInvalidationGen.get(`${resolvedRoot}\0${relPath}`) ?? 0;
+    return `${wsGen}:${pGen}`;
   }
 
   private getActiveCodeIndexStore(): CodeIndexStore | undefined {
@@ -394,18 +449,22 @@ export class CodeAnalysisService {
     language: 'typescript' | 'python',
     relPath: string,
     file: WorkspaceFile,
+    freshnessMode: FreshnessMode,
   ): Promise<
     | { status: 'ready'; hits: CompactSymbolHit[] }
     | { status: 'error'; code: 'unsupported' | 'rejected'; reason: string }
   > {
-    const cacheEligible = !this.options.disableCache && file.digestBasis === 'raw_bytes';
+    // strict 模式下跳过全部读写缓存；hybrid/cache_first 均保留安全读盘摘要校验，确保文件缺失/越权不被缓存掩盖。
+    const canUseCache = !this.options.disableCache && freshnessMode !== 'strict' && file.digestBasis === 'raw_bytes';
+    const writeThrough = this.options.writeThrough !== false;
     const repoKey = entry.workspace.workspaceId;
     const scopeId = entry.scopeId;
     const parserKey = this.parserKeyFor(language, relPath);
-    const storeAtStart = cacheEligible ? this.getActiveCodeIndexStore() : undefined;
+    const storeAtStart = canUseCache ? this.getActiveCodeIndexStore() : undefined;
+    const tokenAtStart = canUseCache ? this.currentInvalidationToken(entry.root, relPath) : '';
     let observedWriteRev: number | null = null;
 
-    if (cacheEligible) {
+    if (canUseCache) {
       const lruHit = this.workingSet.getMatching(repoKey, scopeId, relPath, {
         language,
         blobAlgo: 'raw-sha256',
@@ -470,7 +529,8 @@ export class CodeAnalysisService {
       hits = nativeSymbolsToHits(relPath, lookup.symbols);
     }
 
-    if (cacheEligible) {
+    // 仅在非 strict、允许 writeThrough、且解析期间未收到路径/工作区失效事件时允许写回缓存。
+    if (canUseCache && writeThrough && this.currentInvalidationToken(entry.root, relPath) === tokenAtStart) {
       const record: CodeFileIndexRecord = {
         repoKey,
         scopeId,
@@ -588,6 +648,7 @@ export class CodeAnalysisService {
     opts: SymbolQueryOptions,
     limit: number,
     offset: number,
+    freshnessMode: FreshnessMode,
   ): Promise<SymbolQueryResult> {
     const PYTHON_MAX_LIST = 2000;
     const PYTHON_MAX_FILES = 50;
@@ -648,7 +709,14 @@ export class CodeAnalysisService {
         failedFiles += 1;
         continue;
       }
-      const resolved = await this.resolveCachedSingleFileSymbols(entry, ctx, 'python', relPath, fileRes.value);
+      const resolved = await this.resolveCachedSingleFileSymbols(
+        entry,
+        ctx,
+        'python',
+        relPath,
+        fileRes.value,
+        freshnessMode,
+      );
       if (resolved.status === 'ready') {
         hits.push(...resolved.hits);
       } else if (opts.path) {
@@ -700,6 +768,7 @@ export class CodeAnalysisService {
     opts: SymbolQueryOptions,
     limit: number,
     offset: number,
+    freshnessMode: FreshnessMode,
   ): Promise<SymbolQueryResult> {
     if (opts.prefix && relPath !== opts.prefix && !relPath.startsWith(opts.prefix + '/')) {
       return {
@@ -739,7 +808,14 @@ export class CodeAnalysisService {
     const engine = language === 'typescript' ? 'typescript-syntactic' : 'libclang-single-file';
     let exact: boolean | undefined;
     if (language === 'typescript') {
-      const resolved = await this.resolveCachedSingleFileSymbols(entry, ctx, 'typescript', relPath, fileRes.value);
+      const resolved = await this.resolveCachedSingleFileSymbols(
+        entry,
+        ctx,
+        'typescript',
+        relPath,
+        fileRes.value,
+        freshnessMode,
+      );
       if (resolved.status !== 'ready') {
         return {
           status: resolved.code,
@@ -811,18 +887,19 @@ export class CodeAnalysisService {
     const operation = opts.operation ?? 'symbols';
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
     const offset = Math.max(0, opts.offset ?? 0);
+    const freshnessMode: FreshnessMode = opts.freshnessMode ?? this.options.freshnessMode ?? 'hybrid';
 
     if (language === 'python' && operation === 'symbols') {
-      return this.queryPythonSymbolsFallback(entry, ctx, opts, limit, offset);
+      return this.queryPythonSymbolsFallback(entry, ctx, opts, limit, offset, freshnessMode);
     }
 
-    // Single-file syntactic/resident fast path BEFORE any project-level capture or cppIndex invocation.
+    // 单文件语法/常驻快路径：优先于项目级 capture 与 cppIndex 启动。
     if (operation === 'symbols' && opts.path) {
       if (language === 'typescript') {
-        return this.querySingleFileFallback(entry, ctx, 'typescript', opts.path, opts, limit, offset);
+        return this.querySingleFileFallback(entry, ctx, 'typescript', opts.path, opts, limit, offset, freshnessMode);
       }
       if (language === 'cpp') {
-        const singleRes = await this.querySingleFileFallback(entry, ctx, 'cpp', opts.path, opts, limit, offset);
+        const singleRes = await this.querySingleFileFallback(entry, ctx, 'cpp', opts.path, opts, limit, offset, freshnessMode);
         if (singleRes.status === 'ready' || singleRes.engine !== 'libclang-single-file') {
           return singleRes;
         }
@@ -922,7 +999,7 @@ export class CodeAnalysisService {
 
     if (captureRes.status !== 'ready') {
       if (language === 'typescript' && opts.path && operation === 'symbols') {
-        return this.querySingleFileFallback(entry, ctx, language, opts.path, opts, limit, offset);
+        return this.querySingleFileFallback(entry, ctx, language, opts.path, opts, limit, offset, freshnessMode);
       }
       return {
         status: captureRes.code === 'unsupported' ? 'unsupported' : 'rejected',
@@ -968,7 +1045,7 @@ export class CodeAnalysisService {
         });
         if (pageRes.status !== 'ready') {
           if (language === 'typescript' && opts.path && operation === 'symbols') {
-            return this.querySingleFileFallback(entry, ctx, language, opts.path, opts, limit, offset);
+            return this.querySingleFileFallback(entry, ctx, language, opts.path, opts, limit, offset, freshnessMode);
           }
           return {
             status: pageRes.code === 'unsupported' ? 'unsupported' : 'rejected',
