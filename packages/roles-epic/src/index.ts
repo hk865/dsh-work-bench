@@ -1,8 +1,13 @@
+import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import s from '@deepseek-ai/schemastery';
 import {
   ensureWorkbenchSchema,
   resolveSharedSqlStore,
+  type RoleContextProvider,
+  type WorkbenchGraphService,
   type WorkbenchSqlStore,
 } from '@dsh-workbench/workbench-graph';
 import {
@@ -28,6 +33,12 @@ import {
   type RegisterPresetsResult,
   type WorkbenchRolePreset,
 } from './presets.js';
+import {
+  findRoleSkillByPreset,
+  registerScopedRoleSkill,
+  WORKBENCH_ROLE_SKILLS,
+  type DshSkillsRegistryLike,
+} from './role-skills.js';
 
 export const name = 'dsh-workbench-roles-epic';
 
@@ -50,6 +61,7 @@ export interface RolesEpicService {
   createEpic(input: CreateEpicInput): EpicRecord;
   confirmEpic(epicId: string): EpicRecord;
   updateNodeStatus(epicId: string, nodeId: string, status: EpicNodeStatus, ticketId?: string | null): EpicRecord;
+  getRunnableNodes(epicId: string): EpicDagNode[];
   getReadyNodes(epicId: string): EpicDagNode[];
   getEpic(epicId: string): EpicRecord | null;
   listEpics(repoKey?: string): EpicRecord[];
@@ -65,19 +77,86 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-interface AgentCreatedPayload {
-  agent?: {
+interface AgentLikeForRoles {
+  id?: string;
+  preset?: string;
+  session?: {
     id?: string;
-    preset?: string;
-    ctx?: {
-      tools?: {
-        restrict?: (restriction: { allow?: readonly string[]; deny?: readonly string[] }) => unknown;
-      };
-      systemPrompt?: {
-        section?: (spec: { name: string; order: number; text: string }) => unknown;
-      };
+    header?: { cwd?: string };
+  };
+  ctx?: {
+    tools?: {
+      restrict?: (restriction: { allow?: readonly string[]; deny?: readonly string[] }) => unknown;
+    };
+    skills?: DshSkillsRegistryLike;
+    systemPrompt?: {
+      section?: (spec: { name: string; order: number; text: string }) => unknown;
+      context?: (spec: { name: string; order: number; text: string | (() => string | Promise<string>) }) => unknown;
     };
   };
+}
+
+interface AgentCreatedPayload {
+  agent?: AgentLikeForRoles;
+}
+
+const MAX_ROLE_CONTEXT_TOTAL_BYTES = 4096;
+
+function resolveStrictAgentWorkspaceRoot(
+  ctxLike: StructuralContextLike,
+  agent: AgentLikeForRoles,
+): string | null {
+  const wd = ctxLike.get?.('workingDirectory') as { get?: (session: unknown) => string | undefined } | undefined;
+  const fromWd = agent.session ? wd?.get?.(agent.session) : undefined;
+  if (typeof fromWd === 'string' && fromWd.length > 0) return fromWd;
+  const fromHeader = agent.session?.header?.cwd;
+  if (typeof fromHeader === 'string' && fromHeader.length > 0) return fromHeader;
+  return null;
+}
+
+function repoKeyFor(realRoot: string): string {
+  return createHash('sha256').update(realRoot, 'utf8').digest('hex').slice(0, 16);
+}
+
+/** 从 workbench-graph 的只读上下文投影器按严格字节预算拼装尾部动态上下文。 */
+async function buildRoleContextText(
+  provider: RoleContextProvider,
+  preset: WorkbenchRolePreset,
+): Promise<string> {
+  if (preset.hideKnowledgeDir || preset.defaultContextSlices.length === 0) {
+    return '';
+  }
+
+  const perSliceBudget = Math.max(
+    256,
+    Math.floor(MAX_ROLE_CONTEXT_TOTAL_BYTES / preset.defaultContextSlices.length),
+  );
+  const blocks: string[] = [];
+
+  for (const slice of preset.defaultContextSlices) {
+    const res = await provider.project({ slice, maxBytes: perSliceBudget });
+    if (res.availability === 'ready' && res.text.length > 0) {
+      const anomalyLine = res.hiddenAnomalySummary ? `\n[摘要提示] ${res.hiddenAnomalySummary}` : '';
+      blocks.push(`[${slice} @ ${res.sourceVersion}]\n${res.text}${anomalyLine}`);
+    } else if (res.availability === 'stale') {
+      blocks.push(`[${slice}] 数据已过期：${res.reason ?? 'needs_refresh'}`);
+    }
+  }
+
+  if (blocks.length === 0) return '';
+  let combined = blocks.join('\n\n');
+  if (Buffer.byteLength(combined, 'utf8') > MAX_ROLE_CONTEXT_TOTAL_BYTES) {
+    let acc = '';
+    let bytes = 0;
+    for (const ch of combined) {
+      const chBytes = Buffer.byteLength(ch, 'utf8');
+      if (bytes + chBytes > MAX_ROLE_CONTEXT_TOTAL_BYTES) break;
+      acc += ch;
+      bytes += chBytes;
+    }
+    combined = acc;
+  }
+  return combined;
 }
 
 export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
@@ -112,6 +191,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     confirmEpic: epicId => epicService.confirmEpic(epicId),
     updateNodeStatus: (epicId, nodeId, status, ticketId) =>
       epicService.updateNodeStatus(epicId, nodeId, status, ticketId),
+    getRunnableNodes: epicId => epicService.getRunnableNodes(epicId),
     getReadyNodes: epicId => epicService.getReadyNodes(epicId),
     getEpic: epicId => epicService.getEpic(epicId),
     listEpics: repoKey => epicService.listEpics(repoKey),
@@ -127,17 +207,22 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   const registeredRegistries = new WeakSet<object>();
   const presetDisposers: Array<() => Promise<void>> = [];
 
+  const syncDisposers: Array<() => void> = [];
+  const asyncDisposers: Array<() => Promise<void>> = [];
+  const attachedAgents = new WeakSet<object>();
+  let disposed = false;
+
   const ensurePresetsRegistered = async (targetCtx: StructuralContextLike): Promise<void> => {
     const registry = targetCtx.get?.('agentPresets');
     if (!registry || typeof registry !== 'object' || registeredRegistries.has(registry)) return;
     registeredRegistries.add(registry);
     const res = await registerWorkbenchPresets(targetCtx);
-    presetDisposers.push(res.dispose);
+    asyncDisposers.push(res.dispose);
   };
 
   void ensurePresetsRegistered(ctxLike);
 
-  // Non-blocking dynamic watch in case agentPresets mounts after roles-epic (e.g., full DSH boot).
+  // 非阻塞动态监听：避免因 agentPresets 挂载时机晚于 roles-epic 而阻塞启动。
   (ctx as unknown as { inject?: (deps: string[], callback: (child: Context) => void) => void }).inject?.(
     ['agentPresets'],
     childCtx => {
@@ -145,24 +230,100 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     },
   );
 
-  // Enforce minimal tool budget & role prompt when a dsh-workbench-* preset spawns an agent.
-  (ctx as unknown as { on(event: string, listener: (payload: AgentCreatedPayload) => void): () => void }).on(
-    'agent/created',
-    payload => {
-      const agent = payload?.agent;
-      const preset = findWorkbenchRolePreset(agent?.preset);
-      if (!preset || !agent?.ctx) return;
+  const attachRoleToAgent = (agent: AgentLikeForRoles | undefined): void => {
+    if (disposed || !agent || !agent.ctx || attachedAgents.has(agent)) return;
+
+    const preset = findWorkbenchRolePreset(agent.preset);
+    if (preset) {
+      attachedAgents.add(agent);
       agent.ctx.tools?.restrict?.({ allow: [...preset.allowTools] });
       agent.ctx.systemPrompt?.section?.({
         name: 'dsh-workbench-role',
         order: preset.order,
         text: preset.systemPromptRole,
       });
-    },
-  );
+
+      const skill = findRoleSkillByPreset(preset.id);
+      if (skill) {
+        void registerScopedRoleSkill(ctxLike, agent, skill).then(disposeSkill => {
+          if (disposed) {
+            return disposeSkill();
+          }
+          asyncDisposers.push(disposeSkill);
+        });
+      }
+
+      // 仅对非 Reviewer（`defaultContextSlices.length > 0` 且 `!hideKnowledgeDir`）挂接尾部动态只读上下文投影。
+      if (!preset.hideKnowledgeDir && preset.defaultContextSlices.length > 0) {
+        const ctxHandle = agent.ctx.systemPrompt?.context?.({
+          name: 'dsh-workbench-role-context',
+          order: preset.order,
+          text: async () => {
+            const rawRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent);
+            if (!rawRoot) return '';
+            const graph = ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined;
+            if (!graph || typeof graph.createRoleContextProvider !== 'function') return '';
+            try {
+              const realRoot = await realpath(resolve(rawRoot));
+              const provider = graph.createRoleContextProvider({
+                role: preset.roleKind,
+                repoKey: repoKeyFor(realRoot),
+                workspaceRoot: realRoot,
+                ...(agent.session?.id ? { sessionId: agent.session.id } : {}),
+                allowedSlices: preset.defaultContextSlices,
+              });
+              return await buildRoleContextText(provider, preset);
+            } catch {
+              return '';
+            }
+          },
+        });
+        if (typeof ctxHandle === 'function') {
+          syncDisposers.push(ctxHandle as () => void);
+        }
+      }
+      return;
+    }
+
+    // Worker 会话：不改变工具限制或 section，仅挂载 Worker 中文行为规程 SKILL.md。
+    if (typeof agent.id === 'string' && agent.id.startsWith('worker-')) {
+      attachedAgents.add(agent);
+      const workerSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker');
+      if (workerSkill) {
+        void registerScopedRoleSkill(ctxLike, agent, workerSkill).then(disposeSkill => {
+          if (disposed) {
+            return disposeSkill();
+          }
+          asyncDisposers.push(disposeSkill);
+        });
+      }
+    }
+  };
+
+  const existingAgents = ctxLike.get?.('agents') as { list?: () => AgentLikeForRoles[] } | undefined;
+  for (const existing of existingAgents?.list?.() ?? []) {
+    attachRoleToAgent(existing);
+  }
+
+  const offCreated = (
+    ctx as unknown as { on(event: string, listener: (payload: AgentCreatedPayload) => void): () => void }
+  ).on('agent/created', payload => {
+    attachRoleToAgent(payload?.agent);
+  });
+  if (typeof offCreated === 'function') {
+    syncDisposers.push(offCreated);
+  }
 
   ctx.effect(() => async () => {
-    for (const dispose of presetDisposers) {
+    disposed = true;
+    for (const dispose of syncDisposers) {
+      try {
+        dispose();
+      } catch {
+        // 卸载期间忽略监听清理异常。
+      }
+    }
+    for (const dispose of [...presetDisposers, ...asyncDisposers]) {
       await dispose().catch(() => undefined);
     }
     epicService.close();
@@ -171,5 +332,6 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
 }
 
 export * from './presets.js';
+export * from './role-skills.js';
 export * from './epic-service.js';
 export * from './interaction.js';

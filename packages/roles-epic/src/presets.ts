@@ -1,10 +1,23 @@
+import type { ContextSliceKind, RoleKind } from '@dsh-workbench/workbench-graph';
+
+export interface RoleCommunicationPolicy {
+  /** 是否允许向主交互面发送需要人工拍板的「请你决定」卡（只有秘书/参谋/书记可开启）。 */
+  readonly canRequestHumanDecision: boolean;
+  /** 默认通知通道：decide 为向人发起裁决，folded_notify 为按目标折叠成一行请知悉。 */
+  readonly notifyChannel: 'decide' | 'folded_notify';
+}
+
 export interface WorkbenchRolePreset {
   readonly id: string;
   readonly name: string;
   readonly description: string;
   readonly order: number;
+  readonly roleKind: RoleKind;
   readonly allowTools: readonly string[];
   readonly hideKnowledgeDir: boolean;
+  readonly communicationPolicy: RoleCommunicationPolicy;
+  /** 默认按需注入尾部 systemPrompt.context() 的可见切片列表；Reviewer 必须为空数组。 */
+  readonly defaultContextSlices: readonly ContextSliceKind[];
   readonly systemPromptRole: string;
 }
 
@@ -20,14 +33,21 @@ export interface RegisterPresetsResult {
 
 const MAX_ROLE_TOOLS = 15;
 
+/**
+ * M3 四个结构化角色预设定义。
+ * 严格约束 Reviewer 既声明 hideKnowledgeDir=true、工具白名单排除一切图工具，且不订阅任何 .workbench/ 上下文切片。
+ */
 export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.freeze([
   {
     id: 'dsh-workbench-secretary',
     name: 'Workbench Secretary',
     description: 'Aligns requirements and proposes 2-3 structured engineering options before execution.',
     order: 92,
+    roleKind: 'secretary',
     allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find'],
     hideKnowledgeDir: false,
+    communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
+    defaultContextSlices: ['architecture_summary', 'project_memory'],
     systemPromptRole: [
       'You are the Workbench Secretary.',
       'Explore the repository read-only, clarify ambiguities, and present 2-3 concrete architectural approaches with tradeoffs.',
@@ -39,8 +59,11 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     name: 'Workbench Advisor',
     description: 'Decomposes large engineering goals into an Epic DAG with explicit module interface contracts.',
     order: 93,
+    roleKind: 'advisor',
     allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record'],
     hideKnowledgeDir: false,
+    communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
+    defaultContextSlices: ['architecture_summary', 'stale_knowledge', 'domain_knowledge', 'project_memory'],
     systemPromptRole: [
       'You are the Workbench Advisor.',
       'Decompose goals into acyclic Epic DAG tasks with explicit module interface contracts in plan_only mode.',
@@ -52,8 +75,11 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     name: 'Workbench Scribe',
     description: 'Maintains .workbench/ architecture, modules, and notes, and reconciles staleness.',
     order: 94,
+    roleKind: 'scribe',
     allowTools: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find', 'note_record'],
     hideKnowledgeDir: false,
+    communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
+    defaultContextSlices: ['stale_knowledge', 'notes_digest', 'architecture_summary'],
     systemPromptRole: [
       'You are the Workbench Scribe.',
       'Keep .workbench/ architecture, module descriptors, and anchored notes synchronized with verified code changes.',
@@ -65,8 +91,11 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     name: 'Workbench Reviewer',
     description: 'Independent read-only code reviewer isolated from .workbench/ assumptions.',
     order: 95,
-    allowTools: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find'],
+    roleKind: 'reviewer',
+    allowTools: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff'],
     hideKnowledgeDir: true,
+    communicationPolicy: { canRequestHumanDecision: false, notifyChannel: 'folded_notify' },
+    defaultContextSlices: [],
     systemPromptRole: [
       'You are an independent Workbench Code Reviewer.',
       'Note: .workbench/ is hidden during code review to prevent confirmation bias against stored architectural assumptions.',

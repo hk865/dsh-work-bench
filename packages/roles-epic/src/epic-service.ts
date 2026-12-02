@@ -311,7 +311,8 @@ export class EpicDagService {
     });
   }
 
-  getReadyNodes(epicId: string): EpicDagNode[] {
+  /** 返回上游依赖已全部 `done`、可以启动的 `pending` 节点（区别于 Worker 自报交付态 `ready`）。 */
+  getRunnableNodes(epicId: string): EpicDagNode[] {
     const epic = this.getEpic(epicId);
     if (!epic) throw new Error(`Epic not found: ${epicId}`);
     if (epic.status === 'cancelled') return [];
@@ -321,6 +322,11 @@ export class EpicDagService {
         node.status === 'pending'
         && node.dependsOn.every(depId => byId.get(depId)?.status === 'done'),
     );
+  }
+
+  /** 向后兼容保留方法，内部转发到 {@link getRunnableNodes}。 */
+  getReadyNodes(epicId: string): EpicDagNode[] {
+    return this.getRunnableNodes(epicId);
   }
 
   getEpic(epicId: string): EpicRecord | null {

@@ -32,6 +32,8 @@ export interface SessionsServiceLike {
     boundary?: number,
     childSessionId?: string,
   ) => { id: string; ctx?: AgentScopeLike['ctx'] } | Promise<{ id: string; ctx?: AgentScopeLike['ctx'] }>;
+  close?: (sessionId: string) => unknown;
+  delete?: (sessionId: string) => unknown;
 }
 
 export interface AgentsRegistryLike {
@@ -51,7 +53,7 @@ export interface AskReadOnlyInput {
 }
 
 export interface AskReadOnlyResult {
-  status: 'ready' | 'unavailable' | 'error';
+  status: 'ready' | 'unrestricted' | 'unavailable' | 'error';
   parentSessionId: string;
   childSessionId?: string;
   seq?: number;
@@ -62,19 +64,34 @@ export interface AskReadOnlyResult {
   reason?: string;
 }
 
+export interface SupervisorInterveneNotice {
+  readonly agentId: string;
+  readonly supervisorAgentId?: string;
+  readonly instruction: string;
+  readonly dispatchedAt: string;
+}
+
 export interface InterveneSafepointInput {
   agentId: string;
   instruction: string;
   cancelActive?: boolean;
+  supervisorAgentId?: string;
+  notifySupervisor?: (notice: SupervisorInterveneNotice) => Promise<void> | void;
 }
 
 export interface InterveneSafepointResult {
-  status: 'intervened' | 'unavailable';
+  status: 'dispatched' | 'unavailable';
   agentId: string;
   instruction: string;
   canceled: boolean;
   steered: boolean;
+  /** 安全点必须由真实停靠观察/K3 核对确认；异步派发当拍恒为 false。 */
+  safepointReached: boolean;
+  k3Status: 'pending';
   requiresK3Check: true;
+  supervisorNotified: 'sent' | 'failed' | 'not_configured';
+  supervisorNotifyError?: string;
+  dispatchedAt: string;
 }
 
 function applyReadOnlyScope(scope: AgentScopeLike['ctx'] | undefined, input: AskReadOnlyInput): {
@@ -87,7 +104,7 @@ function applyReadOnlyScope(scope: AgentScopeLike['ctx'] | undefined, input: Ask
     scope.tools.restrict({ allow: [...READONLY_ASK_TOOLS] });
     restricted = true;
   }
-  if (typeof scope?.systemPrompt?.context === 'function') {
+  if (restricted && typeof scope?.systemPrompt?.context === 'function') {
     const rootHint = input.workspaceRoot ? `\nWorkspace: ${input.workspaceRoot}` : '';
     scope.systemPrompt.context({
       name: 'dsh-workbench-ask-readonly',
@@ -183,6 +200,27 @@ export async function askReadOnly(
   }
   unsubscribe?.();
 
+  // 仅在只读分支确实绑定 `tools.restrict` 后才允许对外返回 childSessionId；
+  // 否则 Fail-Closed：尽力回收派生会话并明确返回 unrestricted，绝不泄露可写分叉句柄。
+  if (!restricted) {
+    try {
+      await sessions.close?.(forked.id);
+      await sessions.delete?.(forked.id);
+    } catch {
+      // 派生会话回收失败时仍严禁暴露 childSessionId。
+    }
+    return {
+      status: 'unrestricted',
+      parentSessionId: input.sessionId,
+      ...(input.seq !== undefined ? { seq: input.seq } : {}),
+      question: input.question,
+      allowedTools: [...READONLY_ASK_TOOLS],
+      restricted: false,
+      contextInjected: false,
+      reason: 'failed to enforce read-only tool restriction on forked session',
+    };
+  }
+
   return {
     status: 'ready',
     parentSessionId: input.sessionId,
@@ -190,14 +228,14 @@ export async function askReadOnly(
     ...(input.seq !== undefined ? { seq: input.seq } : {}),
     question: input.question,
     allowedTools: [...READONLY_ASK_TOOLS],
-    restricted,
+    restricted: true,
     contextInjected,
   };
 }
 
 /**
- * Stop an active agent at a DSH safepoint (`agent.cancel('user_intervene', { keepInbox: true })`),
- * steer a new instruction via `sessionController.prompt(..., 'steer')`, and flag `requiresK3Check: true`.
+ * 向运行中的 Agent 派发安全点中止与引导指令（`cancel + steer`）：
+ * 返回诚实派发回执（不虚报已到安全点），并在派发成功后独立通知上级，失败不影响干预状态也不重发干预。
  */
 export async function interveneSafepoint(
   ctx: StructuralContextLike,
@@ -219,12 +257,37 @@ export async function interveneSafepoint(
     steered = true;
   }
 
+  const dispatchedAt = new Date().toISOString();
+  const dispatched = canceled || steered;
+  let supervisorNotified: InterveneSafepointResult['supervisorNotified'] = 'not_configured';
+  let supervisorNotifyError: string | undefined;
+
+  if (dispatched && typeof input.notifySupervisor === 'function') {
+    try {
+      await input.notifySupervisor({
+        agentId: input.agentId,
+        ...(input.supervisorAgentId ? { supervisorAgentId: input.supervisorAgentId } : {}),
+        instruction: input.instruction,
+        dispatchedAt,
+      });
+      supervisorNotified = 'sent';
+    } catch (error) {
+      supervisorNotified = 'failed';
+      supervisorNotifyError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   return {
-    status: canceled || steered ? 'intervened' : 'unavailable',
+    status: dispatched ? 'dispatched' : 'unavailable',
     agentId: input.agentId,
     instruction: input.instruction,
     canceled,
     steered,
+    safepointReached: false,
+    k3Status: 'pending',
     requiresK3Check: true,
+    supervisorNotified,
+    ...(supervisorNotifyError !== undefined ? { supervisorNotifyError } : {}),
+    dispatchedAt,
   };
 }
