@@ -306,4 +306,131 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(scoped.items.some(item => item.name === 'unrelated_giant_fn')).toBe(false);
     expect(scoped.items.every(item => item.path.startsWith('cpp/src/'))).toBe(true);
   }, 20_000);
+
+  it('uses single-file fast paths without project capture/cppIndex and keeps C++/TS/Python pagination truthful', async () => {
+    // 1) TS single-file symbols fast path (0 captureSourceChanges calls) + paginated prefix query
+    await service.querySymbols(repo, { path: 'src/app.ts' }); // ensure entry exists
+    const entriesMap = (
+      service as unknown as {
+        entries: Map<
+          string,
+          {
+            handle: { tools: { captureSourceChanges: (...a: unknown[]) => unknown } };
+            cppIndex: { query: (...a: unknown[]) => unknown };
+          }
+        >;
+      }
+    ).entries;
+    const entry = [...entriesMap.values()][0]!;
+    let tsCaptureCalls = 0;
+    const origCapture = entry.handle.tools.captureSourceChanges.bind(entry.handle.tools);
+    entry.handle.tools.captureSourceChanges = ((...a: unknown[]) => {
+      tsCaptureCalls += 1;
+      return origCapture(...a);
+    }) as typeof entry.handle.tools.captureSourceChanges;
+
+    const tsSingle = await service.querySymbols(repo, { path: 'src/app.ts', query: 'compute' });
+    expect(tsSingle.status).toBe('ready');
+    expect(tsSingle.engine).toBe('typescript-syntactic');
+    expect(tsCaptureCalls).toBe(0);
+
+    const tsPage1 = await service.querySymbols(repo, { language: 'typescript', prefix: 'src', limit: 1, offset: 0 });
+    expect(tsPage1.status).toBe('ready');
+    expect(tsPage1.items).toHaveLength(1);
+    expect(tsPage1.hasMore).toBe(true);
+    expect(tsPage1.nextOffset).toBe(1);
+    expect(tsCaptureCalls).toBe(1);
+
+    // 2) C++ single-file fast path (including empty file) triggers 0 cppIndex.query calls
+    if (existsSync(LIBCLANG_PATH)) {
+      let cppIndexCalls = 0;
+      const origCppQuery = entry.cppIndex.query.bind(entry.cppIndex);
+      entry.cppIndex.query = ((...a: unknown[]) => {
+        cppIndexCalls += 1;
+        return origCppQuery(...a);
+      }) as typeof entry.cppIndex.query;
+
+      const cppSingle = await service.querySymbols(repo, { path: 'cpp/src/calc.cpp' });
+      expect(cppSingle.status).toBe('ready');
+      expect(cppSingle.engine).toBe('libclang-single-file');
+      expect(typeof cppSingle.exact).toBe('boolean');
+      expect(cppSingle.items.some(i => i.name === 'cpp_add')).toBe(true);
+      expect(cppIndexCalls).toBe(0);
+
+      await writeFile(join(repo, 'cpp/src/empty.cpp'), '// empty file\n', 'utf8');
+      const cppEmpty = await service.querySymbols(repo, { path: 'cpp/src/empty.cpp' });
+      expect(cppEmpty.status).toBe('ready');
+      expect(cppEmpty.engine).toBe('libclang-single-file');
+      expect(cppEmpty.items).toEqual([]);
+      expect(cppEmpty.hasMore).toBe(false);
+      expect(cppIndexCalls).toBe(0);
+
+      // 3) C++ >200 symbols upstream pagination + filtered stitching + scope-isolated CppSourceIndex baseline
+      const manyDecls = Array.from({ length: 220 }, (_, i) => `int cpp_fn_${String(i).padStart(3, '0')}() { return ${i}; }`).join('\n');
+      await writeFile(join(repo, 'cpp/src/many.cpp'), `${manyDecls}\n`, 'utf8');
+      await mkdir(join(repo, 'cpp/alt'), { recursive: true });
+      await writeFile(join(repo, 'cpp/alt/other.cpp'), 'int cpp_alt_only() { return 1; }\n', 'utf8');
+      await writeFile(
+        join(repo, 'compile_commands.json'),
+        JSON.stringify(
+          [
+            { directory: repo, file: 'cpp/src/calc.cpp', arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/src/calc.cpp'] },
+            { directory: repo, file: 'cpp/src/main.cpp', arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/src/main.cpp'] },
+            { directory: repo, file: 'cpp/src/many.cpp', arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/src/many.cpp'] },
+            { directory: repo, file: 'cpp/alt/other.cpp', arguments: ['clang++', '-std=c++20', '-Icpp/include', '-c', 'cpp/alt/other.cpp'] },
+          ],
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      const cppManyP1 = await service.querySymbols(repo, {
+        language: 'cpp',
+        prefix: 'cpp/src',
+        query: 'cpp_fn_21',
+        limit: 5,
+        offset: 0,
+      });
+      expect(cppManyP1.status).toBe('ready');
+      expect(cppManyP1.items).toHaveLength(5);
+      expect(cppManyP1.hasMore).toBe(true);
+      expect(cppManyP1.nextOffset).toBe(5);
+
+      const cppManyP2 = await service.querySymbols(repo, {
+        language: 'cpp',
+        prefix: 'cpp/src',
+        query: 'cpp_fn_21',
+        limit: 5,
+        offset: 5,
+      });
+      expect(cppManyP2.status).toBe('ready');
+      expect(cppManyP2.items).toHaveLength(5);
+      expect(cppManyP2.complete).toBe(true);
+      expect(cppManyP2.hasMore).toBe(false);
+      const allTenNames = [...cppManyP1.items, ...cppManyP2.items].map(i => i.name).sort();
+      expect(allTenNames).toEqual(Array.from({ length: 10 }, (_, k) => `cpp_fn_${210 + k}`));
+
+      // Interleaved CppSourceIndex baseline isolation across prefixes
+      const altFirst = await entry.cppIndex.query({ operation: 'symbols', prefix: 'cpp/alt', offset: 0, limit: 50 });
+      expect(altFirst.status).toBe('sourced');
+      const srcRes = await entry.cppIndex.query({ operation: 'symbols', prefix: 'cpp/src', offset: 0, limit: 50 });
+      expect(srcRes.status).toBe('sourced');
+      if (srcRes.status === 'sourced') {
+        // Interleaving cpp/alt must NOT clobber cpp/src's prior baseline.
+        expect(srcRes.changes.added).toEqual([]);
+        expect(srcRes.changes.deleted).toEqual([]);
+      }
+    }
+
+    // 4) Python >50 files must report complete=false and coverageReason
+    await mkdir(join(repo, 'py_many'), { recursive: true });
+    for (let i = 0; i < 51; i += 1) {
+      await writeFile(join(repo, `py_many/mod_${String(i).padStart(2, '0')}.py`), `def fn_${i}():\n    return ${i}\n`, 'utf8');
+    }
+    const pyOverLimit = await service.querySymbols(repo, { language: 'python', prefix: 'py_many', limit: 200 });
+    expect(pyOverLimit.status).toBe('ready');
+    expect(pyOverLimit.complete).toBe(false);
+    expect(pyOverLimit.coverageReason).toContain('50 of 51');
+  }, 30_000);
 });

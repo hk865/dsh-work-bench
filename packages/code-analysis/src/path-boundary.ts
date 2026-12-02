@@ -162,7 +162,7 @@ export class PathBoundary {
     return { paths, truncated };
   }
 
-  async read(relPath: string, maxBytes: number): Promise<BoundaryReadFile> {
+  private async readRawWithStat(relPath: string, maxBytes: number): Promise<{ buf: Buffer; mode: number }> {
     const effectiveLimit = Math.min(maxBytes, this.maxFileBytes);
     const target = await this.resolveSafeFile(relPath);
     let handle: FileHandle;
@@ -186,24 +186,37 @@ export class PathBoundary {
       if (buf.byteLength > effectiveLimit) {
         throw codedError('too_large', `file exceeds ${effectiveLimit} bytes: ${relPath}`);
       }
-      if (buf.includes(0)) {
-        throw codedError('binary_file', `binary file rejected: ${relPath}`);
-      }
-      let content: string;
-      try {
-        content = new TextDecoder('utf-8', { fatal: true }).decode(buf);
-      } catch {
-        throw codedError('invalid_encoding', `invalid UTF-8 encoding: ${relPath}`);
-      }
-      return {
-        content,
-        revision: createHash('sha256').update(buf).digest('hex'),
-        byteLength: buf.byteLength,
-        mode: st.mode & 0o777,
-      };
+      return { buf, mode: st.mode & 0o777 };
     } finally {
       await handle.close().catch(() => undefined);
     }
+  }
+
+  /**
+   * Read raw bytes for a validated workspace-relative path using O_NOFOLLOW without UTF-8/NUL rejection.
+   */
+  async readRaw(relPath: string, maxBytes: number): Promise<Buffer> {
+    const { buf } = await this.readRawWithStat(relPath, maxBytes);
+    return buf;
+  }
+
+  async read(relPath: string, maxBytes: number): Promise<BoundaryReadFile> {
+    const { buf, mode } = await this.readRawWithStat(relPath, maxBytes);
+    if (buf.includes(0)) {
+      throw codedError('binary_file', `binary file rejected: ${relPath}`);
+    }
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      throw codedError('invalid_encoding', `invalid UTF-8 encoding: ${relPath}`);
+    }
+    return {
+      content,
+      revision: createHash('sha256').update(buf).digest('hex'),
+      byteLength: buf.byteLength,
+      mode,
+    };
   }
 
   async readMany(

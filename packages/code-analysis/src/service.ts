@@ -78,6 +78,10 @@ export type SymbolQueryResult = {
   operation: SymbolOperation;
   engine?: string;
   complete: boolean;
+  hasMore?: boolean;
+  nextOffset?: number | null;
+  exact?: boolean;
+  coverageReason?: string;
   totalMatched: number;
   items: CompactSymbolHit[];
   reason?: string;
@@ -242,6 +246,46 @@ function nativeSymbolsToHits(path: string, symbols: readonly NativeSymbolV1[]): 
   }));
 }
 
+function mapCppRowToCompactHit(row: Record<string, unknown>, fallbackPath: string): CompactSymbolHit {
+  const path = typeof row['path'] === 'string' ? row['path'] : fallbackPath;
+  const targetsRaw = Array.isArray(row['targets']) ? (row['targets'] as Array<Record<string, unknown>>) : undefined;
+  if (typeof row['module'] === 'string' || targetsRaw !== undefined) {
+    return {
+      kind: typeof row['module'] === 'string' || typeof row['resolution'] === 'string' ? 'relation' : 'symbol',
+      path,
+      ...(typeof row['name'] === 'string' ? { name: row['name'] } : {}),
+      ...(typeof row['kind'] === 'string' ? { symbolKind: row['kind'] } : {}),
+      ...(typeof row['module'] === 'string' ? { expression: row['module'] } : {}),
+      ...(row['resolution'] === 'resolved' || row['resolution'] === 'static_candidate' || row['resolution'] === 'unknown'
+        ? { resolution: row['resolution'] }
+        : {}),
+      ...(typeof row['line'] === 'number' ? { startLine: row['line'] } : {}),
+      ...(typeof row['column'] === 'number' ? { startColumn: row['column'] } : {}),
+      ...(typeof row['endLine'] === 'number' ? { endLine: row['endLine'] } : {}),
+      ...(typeof row['endColumn'] === 'number' ? { endColumn: row['endColumn'] } : {}),
+      ...(targetsRaw
+        ? {
+            targets: targetsRaw.map(t => ({
+              path: typeof t['path'] === 'string' ? t['path'] : path,
+              line: typeof t['line'] === 'number' ? t['line'] : 1,
+              column: typeof t['column'] === 'number' ? t['column'] : 1,
+            })),
+          }
+        : {}),
+    };
+  }
+  return {
+    kind: 'symbol',
+    path,
+    ...(typeof row['name'] === 'string' ? { name: row['name'] } : {}),
+    ...(typeof row['kind'] === 'string' ? { symbolKind: row['kind'] } : {}),
+    ...(typeof row['line'] === 'number' ? { startLine: row['line'] } : {}),
+    ...(typeof row['column'] === 'number' ? { startColumn: row['column'] } : {}),
+    ...(typeof row['endLine'] === 'number' ? { endLine: row['endLine'] } : {}),
+    ...(typeof row['endColumn'] === 'number' ? { endColumn: row['endColumn'] } : {}),
+  };
+}
+
 function formatDuplicateLine(candidate: DuplicateCandidateV1): string {
   if (candidate.kind === 'definition') {
     return `- [definition] \`${candidate.name}\` at \`${candidate.first.path}:${candidate.first.line}\` and \`${candidate.second.path}:${candidate.second.line}\``;
@@ -376,15 +420,37 @@ export class CodeAnalysisService {
     limit: number,
     offset: number,
   ): Promise<SymbolQueryResult> {
+    const PYTHON_MAX_LIST = 2000;
+    const PYTHON_MAX_FILES = 50;
+    let inventoryTruncated = false;
+    let totalCandidateFiles = 0;
+    let failedFiles = 0;
     let targetPaths: string[] = [];
+
     if (opts.path) {
+      if (opts.prefix && opts.path !== opts.prefix && !opts.path.startsWith(opts.prefix + '/')) {
+        return {
+          status: 'ready',
+          language: 'python',
+          operation: 'symbols',
+          engine: 'python-ast',
+          complete: true,
+          hasMore: false,
+          nextOffset: null,
+          totalMatched: 0,
+          items: [],
+        };
+      }
       targetPaths = [opts.path];
+      totalCandidateFiles = 1;
     } else {
-      const listed = await entry.boundary.listFiles(2000, { signal: ctx.signal });
-      targetPaths = listed.paths
-        .filter(p => (p.endsWith('.py') || p.endsWith('.pyi')))
-        .filter(p => !opts.prefix || p === opts.prefix || p.startsWith(opts.prefix + '/'))
-        .slice(0, 50);
+      const listed = await entry.boundary.listFiles(PYTHON_MAX_LIST, { signal: ctx.signal });
+      inventoryTruncated = listed.truncated;
+      const matchingPaths = listed.paths
+        .filter(p => p.endsWith('.py') || p.endsWith('.pyi'))
+        .filter(p => !opts.prefix || p === opts.prefix || p.startsWith(opts.prefix + '/'));
+      totalCandidateFiles = matchingPaths.length;
+      targetPaths = matchingPaths.slice(0, PYTHON_MAX_FILES);
     }
 
     const hits: CompactSymbolHit[] = [];
@@ -403,11 +469,14 @@ export class CodeAnalysisService {
             language: 'python',
             operation: 'symbols',
             complete: false,
+            hasMore: false,
+            nextOffset: null,
             totalMatched: 0,
             items: [],
             reason: fileRes.reason,
           };
         }
+        failedFiles += 1;
         continue;
       }
       const lookup = await entry.native.lookup(ctx, {
@@ -426,6 +495,8 @@ export class CodeAnalysisService {
           operation: 'symbols',
           engine: 'python-ast',
           complete: false,
+          hasMore: false,
+          nextOffset: null,
           totalMatched: 0,
           items: [],
           reason: lookup.status === 'syntax_error'
@@ -434,16 +505,29 @@ export class CodeAnalysisService {
               ? lookup.reason
               : 'Python single-file lookup unsupported',
         };
+      } else {
+        failedFiles += 1;
       }
     }
 
     const matched = hits.filter(h => matchesSubstring(h, opts.query));
+    const coverageIssues: string[] = [];
+    if (inventoryTruncated) coverageIssues.push(`inventory truncated at ${PYTHON_MAX_LIST} paths`);
+    if (totalCandidateFiles > PYTHON_MAX_FILES) {
+      coverageIssues.push(`sampled ${targetPaths.length} of ${totalCandidateFiles} Python files`);
+    }
+    if (failedFiles > 0) coverageIssues.push(`${failedFiles} Python file(s) failed to read or parse`);
+    const complete = coverageIssues.length === 0;
+    const hasMore = offset + limit < matched.length;
     return {
       status: 'ready',
       language: 'python',
       operation: 'symbols',
       engine: 'python-ast',
-      complete: true,
+      complete,
+      hasMore,
+      nextOffset: hasMore ? offset + limit : null,
+      ...(coverageIssues.length > 0 ? { coverageReason: coverageIssues.join('; ') } : {}),
       totalMatched: matched.length,
       items: matched.slice(offset, offset + limit),
     };
@@ -458,6 +542,20 @@ export class CodeAnalysisService {
     limit: number,
     offset: number,
   ): Promise<SymbolQueryResult> {
+    if (opts.prefix && relPath !== opts.prefix && !relPath.startsWith(opts.prefix + '/')) {
+      return {
+        status: 'ready',
+        language,
+        operation: 'symbols',
+        engine: language === 'typescript' ? 'typescript-syntactic' : 'libclang-single-file',
+        complete: true,
+        hasMore: false,
+        nextOffset: null,
+        totalMatched: 0,
+        items: [],
+      };
+    }
+
     const fileRes = await entry.handle.tools.readWorkspace(ctx, {
       workspace: entry.workspace,
       path: relPath,
@@ -470,6 +568,8 @@ export class CodeAnalysisService {
         language,
         operation: 'symbols',
         complete: false,
+        hasMore: false,
+        nextOffset: null,
         totalMatched: 0,
         items: [],
         reason: fileRes.reason,
@@ -477,7 +577,8 @@ export class CodeAnalysisService {
     }
 
     let hits: CompactSymbolHit[] = [];
-    let engine = language === 'typescript' ? 'typescript-syntactic' : 'libclang-single-file';
+    const engine = language === 'typescript' ? 'typescript-syntactic' : 'libclang-single-file';
+    let exact: boolean | undefined;
     if (language === 'typescript') {
       const nav = navigationItemsOf(relPath, fileRes.value.content);
       hits = nav.map(item => ({
@@ -506,21 +607,28 @@ export class CodeAnalysisService {
           operation: 'symbols',
           engine,
           complete: false,
+          hasMore: false,
+          nextOffset: null,
           totalMatched: 0,
           items: [],
           reason: lookup.status === 'unavailable' ? lookup.reason : 'C++ single-file lookup unsupported',
         };
       }
+      exact = lookup.exact;
       hits = nativeSymbolsToHits(relPath, lookup.symbols);
     }
 
     const matched = hits.filter(h => matchesSubstring(h, opts.query));
+    const hasMore = offset + limit < matched.length;
     return {
       status: 'ready',
       language,
       operation: 'symbols',
       engine,
       complete: true,
+      hasMore,
+      nextOffset: hasMore ? offset + limit : null,
+      ...(exact !== undefined ? { exact } : {}),
       totalMatched: matched.length,
       items: matched.slice(offset, offset + limit),
     };
@@ -545,81 +653,99 @@ export class CodeAnalysisService {
       return this.queryPythonSymbolsFallback(entry, ctx, opts, limit, offset);
     }
 
+    // Single-file syntactic/resident fast path BEFORE any project-level capture or cppIndex invocation.
+    if (operation === 'symbols' && opts.path) {
+      if (language === 'typescript') {
+        return this.querySingleFileFallback(entry, ctx, 'typescript', opts.path, opts, limit, offset);
+      }
+      if (language === 'cpp') {
+        const singleRes = await this.querySingleFileFallback(entry, ctx, 'cpp', opts.path, opts, limit, offset);
+        if (singleRes.status === 'ready' || singleRes.engine !== 'libclang-single-file') {
+          return singleRes;
+        }
+      }
+    }
+
     if (language === 'cpp') {
-      const cppRes = await entry.cppIndex.query(
-        {
-          operation,
-          ...(opts.path ? { path: opts.path } : {}),
-          ...(opts.prefix ? { prefix: opts.prefix } : {}),
-          ...(opts.line !== undefined ? { line: opts.line } : {}),
-          ...(opts.column !== undefined ? { column: opts.column } : {}),
-          offset: 0,
-          limit: 200,
-        },
-        ctx.signal,
-      );
-      if (cppRes.status === 'sourced') {
-        const mapped: CompactSymbolHit[] = cppRes.results.map(row => {
-          const path = typeof row['path'] === 'string' ? row['path'] : (opts.path ?? '');
-          const targetsRaw = Array.isArray(row['targets']) ? (row['targets'] as Array<Record<string, unknown>>) : undefined;
-          if (typeof row['module'] === 'string' || targetsRaw !== undefined) {
-            return {
-              kind: typeof row['module'] === 'string' || typeof row['resolution'] === 'string' ? 'relation' : 'symbol',
-              path,
-              ...(typeof row['name'] === 'string' ? { name: row['name'] } : {}),
-              ...(typeof row['kind'] === 'string' ? { symbolKind: row['kind'] } : {}),
-              ...(typeof row['module'] === 'string' ? { expression: row['module'] } : {}),
-              ...(row['resolution'] === 'resolved' || row['resolution'] === 'static_candidate' || row['resolution'] === 'unknown'
-                ? { resolution: row['resolution'] }
-                : {}),
-              ...(typeof row['line'] === 'number' ? { startLine: row['line'] } : {}),
-              ...(typeof row['column'] === 'number' ? { startColumn: row['column'] } : {}),
-              ...(typeof row['endLine'] === 'number' ? { endLine: row['endLine'] } : {}),
-              ...(typeof row['endColumn'] === 'number' ? { endColumn: row['endColumn'] } : {}),
-              ...(targetsRaw
-                ? {
-                    targets: targetsRaw.map(t => ({
-                      path: typeof t['path'] === 'string' ? t['path'] : path,
-                      line: typeof t['line'] === 'number' ? t['line'] : 1,
-                      column: typeof t['column'] === 'number' ? t['column'] : 1,
-                    })),
-                  }
-                : {}),
-            };
-          }
-          return {
-            kind: 'symbol',
-            path,
-            ...(typeof row['name'] === 'string' ? { name: row['name'] } : {}),
-            ...(typeof row['kind'] === 'string' ? { symbolKind: row['kind'] } : {}),
-            ...(typeof row['line'] === 'number' ? { startLine: row['line'] } : {}),
-            ...(typeof row['column'] === 'number' ? { startColumn: row['column'] } : {}),
-            ...(typeof row['endLine'] === 'number' ? { endLine: row['endLine'] } : {}),
-            ...(typeof row['endColumn'] === 'number' ? { endColumn: row['endColumn'] } : {}),
+      const CPP_PAGE_SIZE = 200;
+      const CPP_MAX_PAGES = 25;
+      const mappedMatched: CompactSymbolHit[] = [];
+      let upstreamOffset: number | null = 0;
+      let engine = 'libclang';
+      let pageCount = 0;
+      let partialError: { status: 'unsupported' | 'rejected'; reason: string } | null = null;
+
+      while (upstreamOffset !== null && pageCount < CPP_MAX_PAGES) {
+        pageCount += 1;
+        const cppRes = await entry.cppIndex.query(
+          {
+            operation,
+            ...(opts.path ? { path: opts.path } : {}),
+            ...(opts.prefix ? { prefix: opts.prefix } : {}),
+            ...(opts.line !== undefined ? { line: opts.line } : {}),
+            ...(opts.column !== undefined ? { column: opts.column } : {}),
+            offset: upstreamOffset,
+            limit: CPP_PAGE_SIZE,
+          },
+          ctx.signal,
+        );
+        if (cppRes.status !== 'sourced') {
+          partialError = {
+            status: cppRes.status === 'unsupported' ? 'unsupported' : 'rejected',
+            reason: 'message' in cppRes && typeof cppRes.message === 'string' ? cppRes.message : cppRes.status,
           };
-        });
-        const matched = mapped.filter(hit => matchesSubstring(hit, opts.query));
+          break;
+        }
+        engine = cppRes.engine;
+        for (const row of cppRes.results) {
+          const compact = mapCppRowToCompactHit(row, opts.path ?? '');
+          if (matchesSubstring(compact, opts.query)) {
+            mappedMatched.push(compact);
+          }
+        }
+        upstreamOffset = cppRes.nextOffset;
+        if (mappedMatched.length >= offset + limit + 1) {
+          break;
+        }
+      }
+
+      if (partialError !== null && pageCount === 1 && mappedMatched.length === 0) {
         return {
-          status: 'ready',
+          status: partialError.status,
           language: 'cpp',
           operation,
-          engine: cppRes.engine,
-          complete: true,
-          totalMatched: matched.length,
-          items: matched.slice(offset, offset + limit),
+          complete: false,
+          hasMore: false,
+          nextOffset: null,
+          totalMatched: 0,
+          items: [],
+          reason: partialError.reason,
         };
       }
-      if (opts.path && operation === 'symbols') {
-        return this.querySingleFileFallback(entry, ctx, 'cpp', opts.path, opts, limit, offset);
-      }
+
+      const exhausted = upstreamOffset === null && partialError === null;
+      const hasMore = mappedMatched.length > offset + limit || !exhausted;
+      const nextOffset = hasMore ? offset + limit : null;
+      const coverageReason =
+        partialError !== null
+          ? partialError.reason
+          : upstreamOffset !== null
+            ? pageCount >= CPP_MAX_PAGES
+              ? `reached C++ upstream page limit (${CPP_MAX_PAGES} pages)`
+              : 'stopped after collecting requested window + 1'
+            : undefined;
+
       return {
-        status: cppRes.status === 'unsupported' ? 'unsupported' : 'rejected',
+        status: 'ready',
         language: 'cpp',
         operation,
-        complete: false,
-        totalMatched: 0,
-        items: [],
-        reason: 'message' in cppRes ? cppRes.message : cppRes.status,
+        engine,
+        complete: exhausted,
+        hasMore,
+        nextOffset,
+        ...(coverageReason ? { coverageReason } : {}),
+        totalMatched: mappedMatched.length,
+        items: mappedMatched.slice(offset, offset + limit),
       };
     }
 
@@ -640,6 +766,8 @@ export class CodeAnalysisService {
         language,
         operation,
         complete: false,
+        hasMore: false,
+        nextOffset: null,
         totalMatched: 0,
         items: [],
         reason: captureRes.reason,
@@ -661,10 +789,14 @@ export class CodeAnalysisService {
               ...(opts.prefix ? { prefix: opts.prefix } : {}),
             };
 
+      const TS_MAX_PAGES = 10;
       const collected: CompactSymbolHit[] = [];
       let cursor: string | null = null;
-      let complete = true;
-      for (let pageIndex = 0; pageIndex < 10; pageIndex += 1) {
+      let pagesComplete = true;
+      let pageCount = 0;
+
+      while (pageCount < TS_MAX_PAGES) {
+        pageCount += 1;
         const pageRes: WorkspaceResult<SourcePage> = await entry.handle.tools.querySource(ctx, {
           capture: captureRes.value.ref,
           query: sourceQuery,
@@ -681,12 +813,14 @@ export class CodeAnalysisService {
             operation,
             engine: captureRes.value.coverage.engine,
             complete: false,
+            hasMore: false,
+            nextOffset: null,
             totalMatched: 0,
             items: [],
             reason: pageRes.reason,
           };
         }
-        complete = complete && pageRes.value.complete;
+        pagesComplete = pagesComplete && pageRes.value.complete;
         for (const item of pageRes.value.items) {
           const compact = toCompactHit(item);
           if (matchesSubstring(compact, opts.query)) {
@@ -694,8 +828,20 @@ export class CodeAnalysisService {
           }
         }
         cursor = pageRes.value.nextCursor;
-        if (cursor === null || collected.length >= offset + limit) break;
+        if (cursor === null || collected.length >= offset + limit + 1) break;
       }
+
+      const exhausted = cursor === null;
+      const hasMore = collected.length > offset + limit || !exhausted;
+      const nextOffset = hasMore ? offset + limit : null;
+      const complete = pagesComplete && exhausted;
+      const coverageReason = !exhausted
+        ? pageCount >= TS_MAX_PAGES
+          ? `reached querySource page limit (${TS_MAX_PAGES} pages)`
+          : 'stopped after collecting requested window + 1'
+        : !pagesComplete
+          ? 'provider reported partial page coverage'
+          : undefined;
 
       return {
         status: 'ready',
@@ -703,6 +849,9 @@ export class CodeAnalysisService {
         operation,
         engine: captureRes.value.coverage.engine,
         complete,
+        hasMore,
+        nextOffset,
+        ...(coverageReason ? { coverageReason } : {}),
         totalMatched: collected.length,
         items: collected.slice(offset, offset + limit),
       };

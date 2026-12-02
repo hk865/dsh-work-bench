@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, posix, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import {
   CodeAnalysisService,
+  PathBoundary,
   gitBlobId,
   type ProjectFileGraphV1,
   type SymbolQueryResult,
@@ -129,6 +130,7 @@ export interface GraphFindResult {
   query: string;
   kind: 'module' | 'file' | 'note' | 'all';
   total: number;
+  hasMore: boolean;
   hits: GraphFindHit[];
 }
 
@@ -165,12 +167,43 @@ type ScannedKnowledgeFile = {
   blobSha: string;
 };
 
+type KnowledgeScanCoverage = {
+  root: boolean;
+  modules: boolean;
+  notes: boolean;
+  completeNoteBuckets: Set<string>;
+  incompleteNoteBuckets: Set<string>;
+};
+
+type KnowledgeScanResult = {
+  files: ScannedKnowledgeFile[];
+  readErrors: Set<string>;
+  issues: { path: string; reason: string }[];
+  coverage: KnowledgeScanCoverage;
+};
+
+type ExistingKnowledgeRow = {
+  doc_id: number | bigint;
+  path: string;
+  kind: string;
+  blob_sha: string;
+  verify_state: string | null;
+  verify_reason: string | null;
+  meta_json: string;
+  entity_id: string | null;
+  codec_rev: number;
+  write_rev: number;
+};
+
+const CURRENT_CODEC_REV = 2;
+const KNOWLEDGE_DENIED_PREFIXES = ['.git', '.workbench/local'] as const;
+const MAX_KNOWLEDGE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 16 * 1024;
 
-function truncateMarkdown(text: string, maxBytes = MAX_OUTPUT_BYTES): { text: string; truncated: boolean } {
+function truncateUtf8(text: string, maxBytes: number, notice = '\n\n...(truncated to byte limit)'): { text: string; truncated: boolean } {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false };
-  const notice = '\n\n...(truncated to byte limit)';
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(notice, 'utf8'));
+  const noticeBytes = Buffer.byteLength(notice, 'utf8');
+  const budget = Math.max(0, maxBytes - noticeBytes);
   let out = '';
   let used = 0;
   for (const ch of text) {
@@ -179,7 +212,196 @@ function truncateMarkdown(text: string, maxBytes = MAX_OUTPUT_BYTES): { text: st
     out += ch;
     used += len;
   }
-  return { text: out + notice, truncated: true };
+  return { text: budget === 0 && maxBytes < noticeBytes ? '' : out + notice, truncated: true };
+}
+
+function truncateMarkdown(text: string, maxBytes = MAX_OUTPUT_BYTES): { text: string; truncated: boolean } {
+  return truncateUtf8(text, maxBytes);
+}
+
+function parseMetaJson(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to empty metadata on corrupt JSON.
+  }
+  return {};
+}
+
+function hasDecodeError(meta: Record<string, unknown>): boolean {
+  return typeof meta['decodeError'] === 'string' && meta['decodeError'].length > 0;
+}
+
+function noteBucketFromRelPath(relPath: string): string | null {
+  if (!relPath.startsWith(`${NOTES_DIRECTORY}/`)) return null;
+  const rest = relPath.slice(NOTES_DIRECTORY.length + 1);
+  const slash = rest.indexOf('/');
+  return slash > 0 ? rest.slice(0, slash) : null;
+}
+
+function isPathDeletable(relPath: string, coverage: KnowledgeScanCoverage, readErrors: Set<string>): boolean {
+  if (readErrors.has(relPath)) return false;
+  if (relPath === ARCHITECTURE_FILE_PATH) return coverage.root;
+  if (relPath.startsWith(`${MODULES_DIRECTORY}/`)) return coverage.root && coverage.modules;
+  if (relPath.startsWith(`${NOTES_DIRECTORY}/`)) {
+    if (!coverage.root || !coverage.notes) return false;
+    const bucket = noteBucketFromRelPath(relPath);
+    if (!bucket) return true;
+    if (coverage.incompleteNoteBuckets.has(bucket)) return false;
+    return true;
+  }
+  return coverage.root;
+}
+
+function extractTextSnippet(text: string, terms: readonly string[], maxChars = 180): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  const lower = normalized.toLowerCase();
+  let bestPos = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term.toLowerCase());
+    if (idx !== -1 && (bestPos === -1 || idx < bestPos)) {
+      bestPos = idx;
+    }
+  }
+  if (bestPos <= 40) {
+    return `${normalized.slice(0, maxChars).trimEnd()}…`;
+  }
+  const start = Math.max(0, bestPos - 48);
+  const end = Math.min(normalized.length, start + maxChars);
+  return `${start > 0 ? '…' : ''}${normalized.slice(start, end).trim()}${end < normalized.length ? '…' : ''}`;
+}
+
+function matchPositionMetrics(
+  fieldsByTier: ReadonlyArray<{ tier: number; values: readonly string[] }>,
+  fullPhraseLower: string,
+  termsLower: readonly string[],
+): { matched: boolean; matchTier: number; fieldTier: number; firstCodePointPos: number } {
+  if (termsLower.length === 0) {
+    return { matched: true, matchTier: 0, fieldTier: 0, firstCodePointPos: 0 };
+  }
+
+  let bestMatchTier = 0;
+  let bestFieldTier = 0;
+  let bestPos = Number.MAX_SAFE_INTEGER;
+  const allLowerJoined = fieldsByTier.flatMap(g => g.values.map(v => v.toLowerCase()));
+
+  for (const term of termsLower) {
+    if (!allLowerJoined.some(v => v.includes(term))) {
+      return { matched: false, matchTier: 0, fieldTier: 0, firstCodePointPos: Number.MAX_SAFE_INTEGER };
+    }
+  }
+
+  for (const group of fieldsByTier) {
+    for (const raw of group.values) {
+      const lower = raw.toLowerCase();
+      let candidateMatchTier = 0;
+      let matchIdx = -1;
+      if (lower === fullPhraseLower) {
+        candidateMatchTier = 4;
+        matchIdx = 0;
+      } else if (lower.startsWith(fullPhraseLower)) {
+        candidateMatchTier = 3;
+        matchIdx = 0;
+      } else {
+        const phraseIdx = lower.indexOf(fullPhraseLower);
+        if (phraseIdx !== -1) {
+          candidateMatchTier = 2;
+          matchIdx = phraseIdx;
+        } else {
+          for (const term of termsLower) {
+            const termIdx = lower.indexOf(term);
+            if (termIdx !== -1) {
+              candidateMatchTier = 1;
+              if (matchIdx === -1 || termIdx < matchIdx) matchIdx = termIdx;
+            }
+          }
+        }
+      }
+
+      if (candidateMatchTier > 0) {
+        const cpPos = Array.from(lower.slice(0, Math.max(0, matchIdx))).length;
+        if (
+          candidateMatchTier > bestMatchTier
+          || (candidateMatchTier === bestMatchTier && group.tier > bestFieldTier)
+          || (candidateMatchTier === bestMatchTier && group.tier === bestFieldTier && cpPos < bestPos)
+        ) {
+          bestMatchTier = candidateMatchTier;
+          bestFieldTier = group.tier;
+          bestPos = cpPos;
+        }
+      }
+    }
+  }
+
+  return {
+    matched: bestMatchTier > 0,
+    matchTier: bestMatchTier,
+    fieldTier: bestFieldTier,
+    firstCodePointPos: bestPos === Number.MAX_SAFE_INTEGER ? 0 : bestPos,
+  };
+}
+
+function finalizeLookResult(result: GraphLookResult, maxBytes = MAX_OUTPUT_BYTES): GraphLookResult {
+  const cloneData = (val: unknown): Record<string, unknown> => {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+    return structuredClone(val) as Record<string, unknown>;
+  };
+
+  let out: GraphLookResult = {
+    ...result,
+    data: cloneData(result.data),
+  };
+
+  const fits = (): boolean => Buffer.byteLength(JSON.stringify(out), 'utf8') <= maxBytes;
+  if (fits()) return out;
+
+  out.truncated = true;
+  const noteObj = out.data['note'];
+  if (noteObj && typeof noteObj === 'object' && !Array.isArray(noteObj)) {
+    const rec = noteObj as Record<string, unknown>;
+    if (typeof rec['body'] === 'string' && rec['body'].length > 240) {
+      rec['body'] = truncateUtf8(rec['body'], Math.floor(maxBytes / 3), '…(truncated)').text;
+    }
+    if (!fits() && typeof rec['body'] === 'string') {
+      rec['body'] = truncateUtf8(rec['body'], 256, '…(truncated)').text;
+    }
+  }
+
+  for (const key of ['findings', 'notes', 'symbols', 'modules', 'staleFiles', 'dependencies', 'conflicts', 'issues']) {
+    if (fits()) break;
+    const arr = out.data[key];
+    if (Array.isArray(arr) && arr.length > 0) {
+      while (!fits() && arr.length > 0) {
+        arr.splice(Math.max(1, Math.floor(arr.length / 2)));
+        if (arr.length === 1 && !fits()) {
+          arr.pop();
+        }
+      }
+    }
+  }
+
+  if (!fits() && out.data['observed'] && typeof out.data['observed'] === 'object') {
+    delete out.data['observed'];
+  }
+
+  if (!fits()) {
+    const reserved = Buffer.byteLength(JSON.stringify({ ...out, summary: '', data: {} }), 'utf8');
+    const halfBudget = Math.max(256, Math.floor((maxBytes - reserved) / 2));
+    out.summary = truncateUtf8(out.summary, halfBudget, '\n...(truncated)').text;
+    if (!fits()) {
+      out.data = { summaryTruncated: true };
+    }
+    if (!fits()) {
+      const bare = Buffer.byteLength(JSON.stringify({ ...out, summary: '' }), 'utf8');
+      out.summary = truncateUtf8(out.summary, Math.max(64, maxBytes - bare), '…').text;
+    }
+  }
+
+  return out;
 }
 
 function repoKeyFor(realRoot: string): string {
@@ -339,61 +561,211 @@ export class WorkbenchGraphService {
     return this.ownedCodeAnalysis;
   }
 
-  private async scanKnowledgeFiles(realRoot: string, signal?: AbortSignal): Promise<ScannedKnowledgeFile[]> {
+  private upsertKnowledgeAndSyncFts(
+    repoKey: string,
+    lineRef: string,
+    relPath: string,
+    kind: 'architecture' | 'module' | 'note',
+    blobSha: string,
+    verifyState: VerifyState,
+    verifyReason: VerifyReason,
+    meta: Record<string, unknown>,
+    entityId: string | null,
+    decodedNote: NoteFileV1 | null,
+    now: string,
+  ): number {
+    const row = this.store.db
+      .prepare(
+        `INSERT INTO workbench_knowledge_files
+          (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at, entity_id, codec_rev, write_rev)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(repo_key, line_ref, path) DO UPDATE SET
+           kind = excluded.kind,
+           blob_sha = excluded.blob_sha,
+           verify_state = excluded.verify_state,
+           verify_reason = excluded.verify_reason,
+           meta_json = excluded.meta_json,
+           updated_at = excluded.updated_at,
+           entity_id = excluded.entity_id,
+           codec_rev = excluded.codec_rev,
+           write_rev = workbench_knowledge_files.write_rev + 1
+         RETURNING doc_id`,
+      )
+      .get(
+        repoKey,
+        lineRef,
+        relPath,
+        kind,
+        blobSha,
+        verifyState,
+        verifyReason,
+        JSON.stringify(meta),
+        now,
+        entityId,
+        CURRENT_CODEC_REV,
+      ) as { doc_id: number | bigint };
+
+    const docId = Number(row.doc_id);
+    this.store.db.prepare('DELETE FROM workbench_notes_fts WHERE rowid = ?').run(docId);
+    if (kind === 'note' && decodedNote) {
+      this.store.db
+        .prepare(
+          'INSERT INTO workbench_notes_fts (rowid, repo_key, note_id, anchor, topic, conclusion, body) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          docId,
+          repoKey,
+          decodedNote.id,
+          formatAnchorString(decodedNote.anchor),
+          decodedNote.topic,
+          decodedNote.conclusion,
+          decodedNote.body,
+        );
+    }
+    return docId;
+  }
+
+  private async scanKnowledgeFiles(
+    realRoot: string,
+    opts: { includeNotes?: boolean } = {},
+    signal?: AbortSignal,
+  ): Promise<KnowledgeScanResult> {
+    const includeNotes = opts.includeNotes ?? true;
+    const files: ScannedKnowledgeFile[] = [];
+    const readErrors = new Set<string>();
+    const issues: { path: string; reason: string }[] = [];
+    const coverage: KnowledgeScanCoverage = {
+      root: false,
+      modules: false,
+      notes: !includeNotes,
+      completeNoteBuckets: new Set<string>(),
+      incompleteNoteBuckets: new Set<string>(),
+    };
+
     const knowledgeDir = join(realRoot, KNOWLEDGE_DIRECTORY);
     let rootStat;
     try {
       rootStat = await lstat(knowledgeDir);
-    } catch {
-      return [];
+    } catch (error) {
+      const code = error && typeof error === 'object' ? (error as { code?: string }).code : undefined;
+      if (code === 'ENOENT') {
+        coverage.root = true;
+        coverage.modules = true;
+        coverage.notes = true;
+        return { files, readErrors, issues, coverage };
+      }
+      issues.push({
+        path: KNOWLEDGE_DIRECTORY,
+        reason: error instanceof Error ? error.message : 'failed to inspect .workbench directory',
+      });
+      return { files, readErrors, issues, coverage };
     }
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      issues.push({ path: KNOWLEDGE_DIRECTORY, reason: '.workbench must be a non-symlink directory' });
+      return { files, readErrors, issues, coverage };
+    }
+    coverage.root = true;
 
-    const results: ScannedKnowledgeFile[] = [];
+    const boundary = await PathBoundary.create(realRoot, {
+      deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
+      maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
+    });
 
     const readSafe = async (relPath: string, kind: 'architecture' | 'module' | 'note'): Promise<void> => {
       signal?.throwIfAborted();
       if (withinLocalKnowledgeDirectory(relPath)) return;
-      const fullPath = join(realRoot, relPath);
-      const st = await lstat(fullPath).catch(() => null);
-      if (!st || st.isSymbolicLink() || !st.isFile()) return;
-      const realFile = await realpath(fullPath).catch(() => null);
-      if (!realFile || (!realFile.startsWith(realRoot + sep) && realFile !== realRoot)) return;
-      const bytes = await readFile(realFile);
-      const blobSha = gitBlobId(bytes, 'sha1');
-      results.push({ relPath, kind, bytes, blobSha });
+      try {
+        const buf = await boundary.readRaw(relPath, MAX_KNOWLEDGE_FILE_BYTES);
+        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        const blobSha = gitBlobId(bytes, 'sha1');
+        files.push({ relPath, kind, bytes, blobSha });
+      } catch (error) {
+        const code = error && typeof error === 'object' ? (error as { code?: string }).code : undefined;
+        if (code === 'not_found') return;
+        readErrors.add(relPath);
+        issues.push({
+          path: relPath,
+          reason: error instanceof Error ? error.message : 'failed to read knowledge file',
+        });
+      }
     };
 
     await readSafe(ARCHITECTURE_FILE_PATH, 'architecture');
 
     const modulesDir = join(realRoot, MODULES_DIRECTORY);
-    const modStat = await lstat(modulesDir).catch(() => null);
-    if (modStat && !modStat.isSymbolicLink() && modStat.isDirectory()) {
-      const entries = (await readdir(modulesDir)).sort();
-      for (const name of entries) {
-        if (!name.endsWith('.json') || name.startsWith('.tmp-')) continue;
-        await readSafe(`${MODULES_DIRECTORY}/${name}`, 'module');
+    try {
+      const modStat = await lstat(modulesDir);
+      if (modStat.isSymbolicLink() || !modStat.isDirectory()) {
+        issues.push({ path: MODULES_DIRECTORY, reason: '.workbench/modules must be a non-symlink directory' });
+      } else {
+        const entries = (await readdir(modulesDir)).sort();
+        for (const name of entries) {
+          if (!name.endsWith('.json') || name.startsWith('.tmp-')) continue;
+          await readSafe(`${MODULES_DIRECTORY}/${name}`, 'module');
+        }
+        coverage.modules = true;
+      }
+    } catch (error) {
+      const code = error && typeof error === 'object' ? (error as { code?: string }).code : undefined;
+      if (code === 'ENOENT') {
+        coverage.modules = true;
+      } else {
+        issues.push({
+          path: MODULES_DIRECTORY,
+          reason: error instanceof Error ? error.message : 'failed to enumerate .workbench/modules',
+        });
       }
     }
 
-    const notesDir = join(realRoot, NOTES_DIRECTORY);
-    const notesStat = await lstat(notesDir).catch(() => null);
-    if (notesStat && !notesStat.isSymbolicLink() && notesStat.isDirectory()) {
-      const buckets = (await readdir(notesDir)).sort();
-      for (const bucket of buckets) {
-        if (!validateSafeRelativeSegment(bucket) || bucket === 'local') continue;
-        const bucketPath = join(notesDir, bucket);
-        const bStat = await lstat(bucketPath).catch(() => null);
-        if (!bStat || bStat.isSymbolicLink() || !bStat.isDirectory()) continue;
-        const files = (await readdir(bucketPath)).sort();
-        for (const file of files) {
-          if (!file.endsWith('.md') || file.startsWith('.tmp-')) continue;
-          await readSafe(`${NOTES_DIRECTORY}/${bucket}/${file}`, 'note');
+    if (includeNotes) {
+      const notesDir = join(realRoot, NOTES_DIRECTORY);
+      try {
+        const notesStat = await lstat(notesDir);
+        if (notesStat.isSymbolicLink() || !notesStat.isDirectory()) {
+          issues.push({ path: NOTES_DIRECTORY, reason: '.workbench/notes must be a non-symlink directory' });
+        } else {
+          const buckets = (await readdir(notesDir)).sort();
+          for (const bucket of buckets) {
+            if (!validateSafeRelativeSegment(bucket) || bucket === 'local') continue;
+            const bucketRel = `${NOTES_DIRECTORY}/${bucket}`;
+            const bucketPath = join(notesDir, bucket);
+            try {
+              const bStat = await lstat(bucketPath);
+              if (bStat.isSymbolicLink() || !bStat.isDirectory()) {
+                coverage.incompleteNoteBuckets.add(bucket);
+                issues.push({ path: bucketRel, reason: `${bucketRel} must be a non-symlink directory` });
+                continue;
+              }
+              const noteFiles = (await readdir(bucketPath)).sort();
+              for (const file of noteFiles) {
+                if (!file.endsWith('.md') || file.startsWith('.tmp-')) continue;
+                await readSafe(`${bucketRel}/${file}`, 'note');
+              }
+              coverage.completeNoteBuckets.add(bucket);
+            } catch (error) {
+              coverage.incompleteNoteBuckets.add(bucket);
+              issues.push({
+                path: bucketRel,
+                reason: error instanceof Error ? error.message : `failed to enumerate ${bucketRel}`,
+              });
+            }
+          }
+          coverage.notes = true;
+        }
+      } catch (error) {
+        const code = error && typeof error === 'object' ? (error as { code?: string }).code : undefined;
+        if (code === 'ENOENT') {
+          coverage.notes = true;
+        } else {
+          issues.push({
+            path: NOTES_DIRECTORY,
+            reason: error instanceof Error ? error.message : 'failed to enumerate .workbench/notes',
+          });
         }
       }
     }
 
-    return results;
+    return { files, readErrors, issues, coverage };
   }
 
   /**
@@ -409,172 +781,216 @@ export class WorkbenchGraphService {
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? this.defaultLineRef;
     const trigger: ReconcileTrigger = opts.trigger ?? 'manual';
-    const scanned = await this.scanKnowledgeFiles(realRoot, signal);
+
+    const existingRows = this.store.db
+      .prepare(
+        `SELECT doc_id, path, kind, blob_sha, verify_state, verify_reason, meta_json, entity_id, codec_rev, write_rev
+         FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ?`,
+      )
+      .all(repoKey, lineRef) as ExistingKnowledgeRow[];
+    const existingByPath = new Map(existingRows.map(r => [r.path, r]));
+
+    const ftsJoinRows = this.store.db
+      .prepare(
+        `SELECT kf.doc_id
+         FROM workbench_knowledge_files kf
+         JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+         WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'`,
+      )
+      .all(repoKey, lineRef) as Array<{ doc_id: number | bigint }>;
+    const existingFtsDocIds = new Set(ftsJoinRows.map(r => Number(r.doc_id)));
+
+    const scanResult = await this.scanKnowledgeFiles(realRoot, { includeNotes: true }, signal);
+    const scanned = scanResult.files;
+    const issues: { path: string; reason: string }[] = [...scanResult.issues];
+    const scannedMap = new Map(scanned.map(item => [item.relPath, item]));
+
+    type PreparedUpsert = {
+      file: ScannedKnowledgeFile;
+      prev: ExistingKnowledgeRow | undefined;
+      verifyState: VerifyState;
+      verifyReason: VerifyReason;
+      meta: Record<string, unknown>;
+      entityId: string | null;
+      decodedNote: NoteFileV1 | null;
+      countsAsChanged: boolean;
+    };
+
+    const upserts: PreparedUpsert[] = [];
+    const stalePathsSet = new Set<string>();
     const now = new Date().toISOString();
 
-    const issues: { path: string; reason: string }[] = [];
-    const scannedMap = new Map(scanned.map(item => [item.relPath, item]));
+    // Decode changed/unindexed files outside the SQLite write transaction.
+    for (const file of scanned) {
+      const prev = existingByPath.get(file.relPath);
+      const prevDocId = prev ? Number(prev.doc_id) : -1;
+      const prevMeta = prev ? parseMetaJson(prev.meta_json) : {};
+      const canSkip =
+        prev !== undefined
+        && prev.blob_sha === file.blobSha
+        && prev.kind === file.kind
+        && Number(prev.codec_rev) === CURRENT_CODEC_REV
+        && !hasDecodeError(prevMeta)
+        && (file.kind !== 'note' || existingFtsDocIds.has(prevDocId));
+
+      if (canSkip) {
+        if (prev.verify_state === 'needs_verification') {
+          stalePathsSet.add(file.relPath);
+        }
+        continue;
+      }
+
+      const meta: Record<string, unknown> = {};
+      let entityId: string | null = null;
+      let decodedNote: NoteFileV1 | null = null;
+
+      if (file.kind === 'architecture') {
+        const decoded = decodeArchitectureFile(file.bytes);
+        if (typeof decoded === 'string') {
+          issues.push({ path: file.relPath, reason: decoded });
+          meta['decodeError'] = decoded;
+        } else {
+          meta['moduleCount'] = decoded.modules.length;
+          meta['architecture'] = decoded;
+        }
+      } else if (file.kind === 'module') {
+        const decoded = decodeModuleFile(file.relPath, file.bytes);
+        if (typeof decoded === 'string') {
+          issues.push({ path: file.relPath, reason: decoded });
+          meta['decodeError'] = decoded;
+        } else {
+          entityId = decoded.id;
+          meta['moduleId'] = decoded.id;
+          meta['name'] = decoded.name;
+          meta['module'] = decoded;
+        }
+      } else {
+        const decoded = decodeNoteFile(file.relPath, file.bytes);
+        if (typeof decoded === 'string') {
+          issues.push({ path: file.relPath, reason: decoded });
+          meta['decodeError'] = decoded;
+        } else {
+          decodedNote = decoded;
+          entityId = decoded.id;
+          meta['noteId'] = decoded.id;
+          meta['noteKind'] = decoded.kind;
+          meta['anchor'] = formatAnchorString(decoded.anchor);
+          meta['topic'] = decoded.topic;
+        }
+      }
+
+      let verifyState: VerifyState = null;
+      let verifyReason: VerifyReason = null;
+      let countsAsChanged = false;
+
+      if (!prev) {
+        verifyState = 'needs_verification';
+        verifyReason =
+          trigger === 'joined'
+            ? 'joined_existing_checkout'
+            : trigger === 'line_merged'
+              ? 'merged'
+              : 'external_edit';
+        countsAsChanged = true;
+      } else if (prev.blob_sha !== file.blobSha) {
+        verifyState = 'needs_verification';
+        verifyReason = trigger === 'line_merged' ? 'merged' : 'external_edit';
+        countsAsChanged = true;
+      } else {
+        verifyState = (prev.verify_state as VerifyState) ?? null;
+        verifyReason = (prev.verify_reason as VerifyReason) ?? null;
+      }
+
+      if (meta['decodeError']) {
+        verifyState = 'needs_verification';
+        verifyReason = verifyReason ?? 'external_edit';
+      }
+
+      upserts.push({
+        file,
+        prev,
+        verifyState,
+        verifyReason,
+        meta,
+        entityId,
+        decodedNote,
+        countsAsChanged,
+      });
+    }
+
+    const deletableRows = existingRows.filter(
+      row => !scannedMap.has(row.path) && isPathDeletable(row.path, scanResult.coverage, scanResult.readErrors),
+    );
+    // Keep verify_state awareness for retained rows that encountered transient I/O errors.
+    for (const row of existingRows) {
+      if (!scannedMap.has(row.path) && !isPathDeletable(row.path, scanResult.coverage, scanResult.readErrors)) {
+        if (row.verify_state === 'needs_verification') {
+          stalePathsSet.add(row.path);
+        }
+      }
+    }
 
     let changed = 0;
     let removed = 0;
-    const stalePaths: string[] = [];
 
-    this.store.atomic(() => {
-      const existingRows = this.store.db
-        .prepare(
-          'SELECT path, kind, blob_sha, verify_state, verify_reason FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ?',
-        )
-        .all(repoKey, lineRef) as Array<{
-          path: string;
-          kind: string;
-          blob_sha: string;
-          verify_state: string | null;
-          verify_reason: string | null;
-        }>;
-      const existingByPath = new Map(existingRows.map(r => [r.path, r]));
-
-      for (const row of existingRows) {
-        if (!scannedMap.has(row.path)) {
-          this.store.db
-            .prepare('DELETE FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ? AND path = ?')
-            .run(repoKey, lineRef, row.path);
-          if (row.kind === 'note') {
-            const noteRef = noteRefFromFilePath(row.path);
-            if (noteRef) {
-              this.store.db
-                .prepare('DELETE FROM workbench_notes_fts WHERE repo_key = ? AND note_id = ?')
-                .run(repoKey, noteRef.noteId);
-            }
-          }
-          removed += 1;
-        }
-      }
-
-      const upsertFile = this.store.db.prepare(
-        `INSERT INTO workbench_knowledge_files (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(repo_key, line_ref, path) DO UPDATE SET
-           kind = excluded.kind,
-           blob_sha = excluded.blob_sha,
-           verify_state = excluded.verify_state,
-           verify_reason = excluded.verify_reason,
-           meta_json = excluded.meta_json,
-           updated_at = excluded.updated_at`,
-      );
-      const deleteFts = this.store.db.prepare('DELETE FROM workbench_notes_fts WHERE repo_key = ? AND note_id = ?');
-      const insertFts = this.store.db.prepare(
-        'INSERT INTO workbench_notes_fts (repo_key, note_id, anchor, topic, conclusion, body) VALUES (?, ?, ?, ?, ?, ?)',
-      );
-
-      for (const file of scanned) {
-        const prev = existingByPath.get(file.relPath);
-        const meta: Record<string, unknown> = {};
-        let decodedNote: NoteFileV1 | null = null;
-
-        if (file.kind === 'architecture') {
-          const decoded = decodeArchitectureFile(file.bytes);
-          if (typeof decoded === 'string') {
-            issues.push({ path: file.relPath, reason: decoded });
-            meta['decodeError'] = decoded;
-          } else {
-            meta['moduleCount'] = decoded.modules.length;
-          }
-        } else if (file.kind === 'module') {
-          const decoded = decodeModuleFile(file.relPath, file.bytes);
-          if (typeof decoded === 'string') {
-            issues.push({ path: file.relPath, reason: decoded });
-            meta['decodeError'] = decoded;
-          } else {
-            meta['moduleId'] = decoded.id;
-            meta['name'] = decoded.name;
-          }
-        } else {
-          const decoded = decodeNoteFile(file.relPath, file.bytes);
-          if (typeof decoded === 'string') {
-            issues.push({ path: file.relPath, reason: decoded });
-            meta['decodeError'] = decoded;
-          } else {
-            decodedNote = decoded;
-            meta['noteId'] = decoded.id;
-            meta['noteKind'] = decoded.kind;
-            meta['anchor'] = formatAnchorString(decoded.anchor);
-            meta['topic'] = decoded.topic;
-          }
-        }
-
-        let verifyState: VerifyState = null;
-        let verifyReason: VerifyReason = null;
-        const hashChanged = !prev || prev.blob_sha !== file.blobSha;
-
-        if (!prev) {
-          verifyState = 'needs_verification';
-          verifyReason =
-            trigger === 'joined'
-              ? 'joined_existing_checkout'
-              : trigger === 'line_merged'
-                ? 'merged'
-                : 'external_edit';
-          changed += 1;
-        } else if (prev.blob_sha !== file.blobSha) {
-          verifyState = 'needs_verification';
-          verifyReason = trigger === 'line_merged' ? 'merged' : 'external_edit';
-          changed += 1;
-        } else {
-          verifyState = (prev.verify_state as VerifyState) ?? null;
-          verifyReason = (prev.verify_reason as VerifyReason) ?? null;
-        }
-
-        if (meta['decodeError']) {
-          verifyState = 'needs_verification';
-          verifyReason = verifyReason ?? 'external_edit';
-        }
-
-        if (verifyState === 'needs_verification') {
-          stalePaths.push(file.relPath);
-        }
-
-        upsertFile.run(
-          repoKey,
-          lineRef,
-          file.relPath,
-          file.kind,
-          file.blobSha,
-          verifyState,
-          verifyReason,
-          JSON.stringify(meta),
-          now,
+    if (deletableRows.length > 0 || upserts.length > 0) {
+      this.store.atomic(() => {
+        const selectCurrent = this.store.db.prepare(
+          'SELECT doc_id, write_rev FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ? AND path = ?',
         );
 
-        if (file.kind === 'note' && decodedNote && hashChanged) {
-          deleteFts.run(repoKey, decodedNote.id);
-          insertFts.run(
+        for (const row of deletableRows) {
+          const cur = selectCurrent.get(repoKey, lineRef, row.path) as
+            | { doc_id: number | bigint; write_rev: number }
+            | undefined;
+          if (!cur || Number(cur.doc_id) !== Number(row.doc_id) || Number(cur.write_rev) !== Number(row.write_rev)) {
+            continue;
+          }
+          const curDocId = Number(cur.doc_id);
+          this.store.db.prepare('DELETE FROM workbench_notes_fts WHERE rowid = ?').run(curDocId);
+          this.store.db.prepare('DELETE FROM workbench_knowledge_files WHERE doc_id = ?').run(curDocId);
+          removed += 1;
+        }
+
+        for (const item of upserts) {
+          const cur = selectCurrent.get(repoKey, lineRef, item.file.relPath) as
+            | { doc_id: number | bigint; write_rev: number }
+            | undefined;
+          if (item.prev) {
+            if (
+              !cur
+              || Number(cur.doc_id) !== Number(item.prev.doc_id)
+              || Number(cur.write_rev) !== Number(item.prev.write_rev)
+            ) {
+              continue;
+            }
+          } else if (cur) {
+            continue;
+          }
+
+          this.upsertKnowledgeAndSyncFts(
             repoKey,
-            decodedNote.id,
-            formatAnchorString(decodedNote.anchor),
-            decodedNote.topic,
-            decodedNote.conclusion,
-            decodedNote.body,
+            lineRef,
+            item.file.relPath,
+            item.file.kind,
+            item.file.blobSha,
+            item.verifyState,
+            item.verifyReason,
+            item.meta,
+            item.entityId,
+            item.decodedNote,
+            now,
           );
-        } else if (file.kind === 'note' && decodedNote) {
-          // Ensure FTS row exists even if pre-existing file hash stayed constant.
-          const existsFts = this.store.db
-            .prepare('SELECT 1 FROM workbench_notes_fts WHERE repo_key = ? AND note_id = ? LIMIT 1')
-            .get(repoKey, decodedNote.id);
-          if (!existsFts) {
-            insertFts.run(
-              repoKey,
-              decodedNote.id,
-              formatAnchorString(decodedNote.anchor),
-              decodedNote.topic,
-              decodedNote.conclusion,
-              decodedNote.body,
-            );
+          if (item.countsAsChanged) changed += 1;
+          if (item.verifyState === 'needs_verification') {
+            stalePathsSet.add(item.file.relPath);
           }
         }
-      }
-    });
+      });
+    }
 
-    stalePaths.sort();
+    const stalePaths = [...stalePathsSet].sort();
     return {
       repoKey,
       lineRef,
@@ -588,16 +1004,87 @@ export class WorkbenchGraphService {
     };
   }
 
+  private loadCatalogFromSqlCache(repoKey: string, lineRef: string): LoadedArchitectureCatalog | null {
+    const rows = this.store.db
+      .prepare(
+        `SELECT path, kind, meta_json, codec_rev
+         FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind IN ('architecture', 'module')
+         ORDER BY path ASC`,
+      )
+      .all(repoKey, lineRef) as Array<{
+        path: string;
+        kind: string;
+        meta_json: string;
+        codec_rev: number;
+      }>;
+
+    if (rows.length === 0) return null;
+
+    const issues: { path: string; reason: string }[] = [];
+    let architecture: ArchitectureFileV1 = { modules: [], crossWorkspace: { dependsOn: [], contains: [] } };
+    let sawArchitecture = false;
+    const moduleEntries: { path: string; module: ModuleFileV1 }[] = [];
+
+    for (const row of rows) {
+      if (Number(row.codec_rev) !== CURRENT_CODEC_REV) return null;
+      const meta = parseMetaJson(row.meta_json);
+      if (hasDecodeError(meta)) {
+        issues.push({ path: row.path, reason: String(meta['decodeError']) });
+        continue;
+      }
+      if (row.kind === 'architecture') {
+        const cachedArch = meta['architecture'];
+        if (!cachedArch || typeof cachedArch !== 'object' || Array.isArray(cachedArch)) return null;
+        architecture = cachedArch as ArchitectureFileV1;
+        sawArchitecture = true;
+      } else if (row.kind === 'module') {
+        const cachedMod = meta['module'];
+        if (!cachedMod || typeof cachedMod !== 'object' || Array.isArray(cachedMod)) return null;
+        const mod = cachedMod as ModuleFileV1;
+        const expectedId = moduleIdFromFilePath(row.path);
+        if (expectedId && expectedId !== mod.id) {
+          issues.push({
+            path: row.path,
+            reason: `module id "${mod.id}" does not match filename "${expectedId}.json"`,
+          });
+        }
+        moduleEntries.push({ path: row.path, module: mod });
+      }
+    }
+
+    if (!sawArchitecture) {
+      issues.push({ path: ARCHITECTURE_FILE_PATH, reason: 'missing .workbench/architecture.json' });
+    }
+
+    const built = buildAdoptedArchitecture(architecture, moduleEntries);
+    const hasFatalConflict = built.conflicts.some(
+      c => c.kind === 'duplicate_module_id' || c.kind === 'dangling_reference' || c.kind === 'cycle',
+    );
+    const status: LoadedArchitectureCatalog['status'] =
+      issues.length > 0 || hasFatalConflict ? 'invalid' : 'ready';
+
+    return {
+      status,
+      architecture,
+      modules: built.catalog.modules,
+      adopted: built.catalog,
+      conflicts: built.conflicts,
+      issues,
+    };
+  }
+
   /**
    * Read and validate the formal catalog from `.workbench/architecture.json` and `.workbench/modules/*.json`.
    */
   async loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog> {
     const realRoot = await realpath(resolve(workspaceRoot));
-    const scanned = await this.scanKnowledgeFiles(realRoot, signal);
+    const scanResult = await this.scanKnowledgeFiles(realRoot, { includeNotes: false }, signal);
+    const scanned = scanResult.files;
     const archScanned = scanned.find(f => f.relPath === ARCHITECTURE_FILE_PATH);
     const modScanned = scanned.filter(f => f.kind === 'module');
 
-    if (!archScanned && modScanned.length === 0) {
+    if (!archScanned && modScanned.length === 0 && scanResult.issues.length === 0) {
       return {
         status: 'missing',
         architecture: null,
@@ -608,7 +1095,7 @@ export class WorkbenchGraphService {
       };
     }
 
-    const issues: { path: string; reason: string }[] = [];
+    const issues: { path: string; reason: string }[] = [...scanResult.issues];
     let architecture: ArchitectureFileV1 = { modules: [], crossWorkspace: { dependsOn: [], contains: [] } };
     if (archScanned) {
       const decodedArch = decodeArchitectureFile(archScanned.bytes);
@@ -668,7 +1155,8 @@ export class WorkbenchGraphService {
     const blobSha = gitBlobId(bytes, 'sha1');
     this.upsertCleanKnowledgeRow(realRoot, opts.lineRef ?? this.defaultLineRef, ARCHITECTURE_FILE_PATH, 'architecture', blobSha, {
       moduleCount: arch.modules.length,
-    });
+      architecture: arch,
+    }, null);
     return { path: ARCHITECTURE_FILE_PATH, blobSha };
   }
 
@@ -690,7 +1178,8 @@ export class WorkbenchGraphService {
     this.upsertCleanKnowledgeRow(realRoot, opts.lineRef ?? this.defaultLineRef, relPath, 'module', blobSha, {
       moduleId: mod.id,
       name: mod.name,
-    });
+      module: mod,
+    }, mod.id);
     return { path: relPath, blobSha };
   }
 
@@ -701,23 +1190,25 @@ export class WorkbenchGraphService {
     kind: 'architecture' | 'module' | 'note',
     blobSha: string,
     meta: Record<string, unknown>,
+    entityId: string | null,
+    decodedNote: NoteFileV1 | null = null,
   ): void {
     const repoKey = repoKeyFor(realRoot);
     const now = new Date().toISOString();
     this.store.atomic(() => {
-      this.store.db
-        .prepare(
-          `INSERT INTO workbench_knowledge_files (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at)
-           VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
-           ON CONFLICT(repo_key, line_ref, path) DO UPDATE SET
-             kind = excluded.kind,
-             blob_sha = excluded.blob_sha,
-             verify_state = NULL,
-             verify_reason = NULL,
-             meta_json = excluded.meta_json,
-             updated_at = excluded.updated_at`,
-        )
-        .run(repoKey, lineRef, relPath, kind, blobSha, JSON.stringify(meta), now);
+      this.upsertKnowledgeAndSyncFts(
+        repoKey,
+        lineRef,
+        relPath,
+        kind,
+        blobSha,
+        null,
+        null,
+        meta,
+        entityId,
+        decodedNote,
+        now,
+      );
     });
   }
 
@@ -766,7 +1257,9 @@ export class WorkbenchGraphService {
         : `${slugify(input.topic)}-${createHash('sha1').update(`${formatAnchorString(anchor)}\0${input.topic}\0${Date.now()}`).digest('hex').slice(0, 8)}`;
 
     const relPath = `${NOTES_DIRECTORY}/${bucket}/${noteId}.md`;
-    const bytes = encodeNoteFile({
+    const decodedNote: NoteFileV1 = {
+      id: noteId,
+      bucket,
       anchor,
       extraAnchors,
       kind,
@@ -774,7 +1267,8 @@ export class WorkbenchGraphService {
       conclusion: input.conclusion.trim(),
       basisFiles,
       body: input.body,
-    });
+    };
+    const bytes = encodeNoteFile(decodedNote);
 
     const { realRoot } = await writeFileAtomicUnderRoot(workspaceRoot, relPath, bytes);
     const repoKey = repoKeyFor(realRoot);
@@ -784,31 +1278,19 @@ export class WorkbenchGraphService {
     const anchorStr = formatAnchorString(anchor);
 
     this.store.atomic(() => {
-      this.store.db
-        .prepare(
-          `INSERT INTO workbench_knowledge_files (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at)
-           VALUES (?, ?, ?, 'note', ?, NULL, NULL, ?, ?)
-           ON CONFLICT(repo_key, line_ref, path) DO UPDATE SET
-             blob_sha = excluded.blob_sha,
-             verify_state = NULL,
-             verify_reason = NULL,
-             meta_json = excluded.meta_json,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
-          repoKey,
-          lineRef,
-          relPath,
-          blobSha,
-          JSON.stringify({ noteId, noteKind: kind, anchor: anchorStr, topic: input.topic.trim() }),
-          now,
-        );
-      this.store.db
-        .prepare('DELETE FROM workbench_notes_fts WHERE repo_key = ? AND note_id = ?')
-        .run(repoKey, noteId);
-      this.store.db
-        .prepare('INSERT INTO workbench_notes_fts (repo_key, note_id, anchor, topic, conclusion, body) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(repoKey, noteId, anchorStr, input.topic.trim(), input.conclusion.trim(), input.body);
+      this.upsertKnowledgeAndSyncFts(
+        repoKey,
+        lineRef,
+        relPath,
+        'note',
+        blobSha,
+        null,
+        null,
+        { noteId, noteKind: kind, anchor: anchorStr, topic: decodedNote.topic },
+        noteId,
+        decodedNote,
+        now,
+      );
     });
 
     return { status: 'recorded', path: relPath, noteId, blobSha };
@@ -892,7 +1374,8 @@ export class WorkbenchGraphService {
   }
 
   /**
-   * Search tracked `.workbench/` notes (via FTS5 trigram / short-query fallback), modules, and files.
+   * Search tracked `.workbench/` notes (hybrid FTS5 trigram + short-term filter + BM25/snippet),
+   * SQLite-cached modules, and knowledge files with unified ranking and exact `total` / `hasMore`.
    */
   async find(
     workspaceRoot: string,
@@ -905,117 +1388,208 @@ export class WorkbenchGraphService {
     const kind = opts.kind ?? 'all';
     const limit = Math.max(1, Math.min(opts.limit ?? 20, 50));
     const trimmed = query.trim();
-    const hits: GraphFindHit[] = [];
+    const fullPhraseLower = trimmed.toLowerCase();
+    const rawTerms = trimmed.length > 0 ? trimmed.split(/\s+/).filter(Boolean) : [];
+    const termsLower = [...new Set(rawTerms.map(t => t.toLowerCase()))];
+    const longTerms = rawTerms.filter(t => Array.from(t).length >= 3);
+    const shortTermsLower = termsLower.filter(t => Array.from(t).length < 3);
+
+    type RankedHit = {
+      hit: GraphFindHit;
+      matchTier: number;
+      fieldTier: number;
+      intraScore: number;
+      kindOrder: number;
+      pathKey: string;
+      idKey: string;
+    };
+
+    const ranked: RankedHit[] = [];
 
     if (trimmed.length > 0 && (kind === 'note' || kind === 'all')) {
-      const charCount = Array.from(trimmed).length;
-      const rows = (
-        charCount >= 3
-          ? this.store.db
-              .prepare(
-                `SELECT note_id, anchor, topic, conclusion, substr(body, 1, 240) AS snippet
-                 FROM workbench_notes_fts
-                 WHERE repo_key = ? AND workbench_notes_fts MATCH ?
-                 LIMIT ?`,
-              )
-              .all(repoKey, ftsTrigramPhrase(trimmed), limit)
-          : this.store.db
-              .prepare(
-                `SELECT note_id, anchor, topic, conclusion, substr(body, 1, 240) AS snippet
-                 FROM workbench_notes_fts
-                 WHERE repo_key = ?
-                   AND (
-                     LOWER(anchor) LIKE ? ESCAPE '\\'
-                     OR LOWER(topic) LIKE ? ESCAPE '\\'
-                     OR LOWER(conclusion) LIKE ? ESCAPE '\\'
-                     OR LOWER(body) LIKE ? ESCAPE '\\'
-                   )
-                 LIMIT ?`,
-              )
-              .all(
-                repoKey,
-                `%${escapeSqlLike(trimmed.toLowerCase())}%`,
-                `%${escapeSqlLike(trimmed.toLowerCase())}%`,
-                `%${escapeSqlLike(trimmed.toLowerCase())}%`,
-                `%${escapeSqlLike(trimmed.toLowerCase())}%`,
-                limit,
-              )
-      ) as Array<{
+      type NoteCandidateRow = {
+        path: string;
+        verify_state: VerifyState;
         note_id: string;
         anchor: string;
         topic: string;
         conclusion: string;
-        snippet: string;
-      }>;
+        body: string;
+        raw_bm25: number;
+        body_snippet: string;
+        auto_snippet: string;
+      };
+
+      let rows: NoteCandidateRow[];
+      if (longTerms.length > 0) {
+        const matchExpr = longTerms.map(t => ftsTrigramPhrase(t)).join(' AND ');
+        rows = this.store.db
+          .prepare(
+            `SELECT kf.path, kf.verify_state, f.note_id, f.anchor, f.topic, f.conclusion, f.body,
+                    bm25(workbench_notes_fts, 0.0, 0.0, 4.0, 6.0, 2.0, 1.0) AS raw_bm25,
+                    snippet(workbench_notes_fts, 5, '', '', '…', 24) AS body_snippet,
+                    snippet(workbench_notes_fts, -1, '', '', '…', 24) AS auto_snippet
+             FROM workbench_knowledge_files kf
+             JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+             WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'
+               AND workbench_notes_fts MATCH ?`,
+          )
+          .all(repoKey, lineRef, matchExpr) as NoteCandidateRow[];
+      } else {
+        rows = this.store.db
+          .prepare(
+            `SELECT kf.path, kf.verify_state, f.note_id, f.anchor, f.topic, f.conclusion, f.body,
+                    0.0 AS raw_bm25, '' AS body_snippet, '' AS auto_snippet
+             FROM workbench_knowledge_files kf
+             JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+             WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'`,
+          )
+          .all(repoKey, lineRef) as NoteCandidateRow[];
+      }
 
       for (const row of rows) {
-        hits.push({
-          kind: 'note',
-          id: row.note_id,
-          title: row.topic,
-          subtitle: `${row.anchor} — ${row.conclusion}`,
-          snippet: row.snippet,
+        const fieldsByTier = [
+          { tier: 3, values: [row.topic] },
+          { tier: 2, values: [row.anchor, row.conclusion] },
+          { tier: 1, values: [row.body] },
+        ] as const;
+
+        if (shortTermsLower.length > 0) {
+          const allValuesLower = fieldsByTier.flatMap(g => g.values.map(v => v.toLowerCase()));
+          if (!shortTermsLower.every(st => allValuesLower.some(v => v.includes(st)))) {
+            continue;
+          }
+        }
+
+        const metrics = matchPositionMetrics(fieldsByTier, fullPhraseLower, termsLower);
+        if (!metrics.matched) continue;
+
+        let intraScore = 1 / (1 + metrics.firstCodePointPos);
+        if (longTerms.length > 0 && row.raw_bm25 < 0) {
+          const posBm25 = -row.raw_bm25;
+          intraScore = posBm25 / (1 + posBm25);
+        }
+
+        const chosenSnippet =
+          longTerms.length > 0 && shortTermsLower.length === 0
+            ? (row.body_snippet || row.auto_snippet || extractTextSnippet(row.body, rawTerms))
+            : extractTextSnippet(row.body, rawTerms);
+
+        ranked.push({
+          hit: {
+            kind: 'note',
+            id: row.note_id,
+            title: row.topic,
+            subtitle: `${row.anchor} — ${row.conclusion}`,
+            snippet: chosenSnippet,
+            path: row.path,
+            verifyState: row.verify_state,
+          },
+          matchTier: metrics.matchTier,
+          fieldTier: metrics.fieldTier,
+          intraScore,
+          kindOrder: 0,
+          pathKey: row.path,
+          idKey: row.note_id,
         });
       }
     }
 
     if (kind === 'module' || kind === 'all') {
-      const catalog = await this.loadArchitecture(realRoot);
-      const needle = trimmed.toLowerCase();
+      const catalog = this.loadCatalogFromSqlCache(repoKey, lineRef) ?? (await this.loadArchitecture(realRoot));
       for (const mod of catalog.modules) {
-        if (
-          needle.length === 0
-          || mod.id.toLowerCase().includes(needle)
-          || mod.name.toLowerCase().includes(needle)
-          || mod.responsibility.toLowerCase().includes(needle)
-          || mod.paths.some(p => p.toLowerCase().includes(needle))
-        ) {
-          hits.push({
+        const fieldsByTier = [
+          { tier: 3, values: [mod.id, mod.name] },
+          { tier: 2, values: [mod.responsibility, ...mod.paths] },
+        ] as const;
+        const metrics = matchPositionMetrics(fieldsByTier, fullPhraseLower, termsLower);
+        if (!metrics.matched) continue;
+        const modPath = `${MODULES_DIRECTORY}/${mod.id}.json`;
+        ranked.push({
+          hit: {
             kind: 'module',
             id: mod.id,
             title: mod.name,
             subtitle: mod.paths.join(', '),
             snippet: mod.responsibility,
-            path: `${MODULES_DIRECTORY}/${mod.id}.json`,
-          });
-        }
-      }
-    }
-
-    if (kind === 'file' || kind === 'all') {
-      const pattern = `%${escapeSqlLike(trimmed.toLowerCase())}%`;
-      const rows = this.store.db
-        .prepare(
-          `SELECT path, kind, verify_state, meta_json
-           FROM workbench_knowledge_files
-           WHERE repo_key = ? AND line_ref = ? AND LOWER(path) LIKE ? ESCAPE '\\'
-           ORDER BY path ASC
-           LIMIT ?`,
-        )
-        .all(repoKey, lineRef, pattern, limit) as Array<{
-          path: string;
-          kind: string;
-          verify_state: VerifyState;
-          meta_json: string;
-        }>;
-      for (const row of rows) {
-        hits.push({
-          kind: 'file',
-          id: row.path,
-          title: row.path,
-          subtitle: row.kind,
-          snippet: row.verify_state ? `verify_state=${row.verify_state}` : 'clean',
-          path: row.path,
-          verifyState: row.verify_state,
+            path: modPath,
+          },
+          matchTier: metrics.matchTier,
+          fieldTier: metrics.fieldTier,
+          intraScore: termsLower.length === 0 ? 1 : 1 / (1 + metrics.firstCodePointPos),
+          kindOrder: 1,
+          pathKey: modPath,
+          idKey: mod.id,
         });
       }
     }
 
-    const bounded = hits.slice(0, limit);
+    if (kind === 'file' || kind === 'all') {
+      type FileCandidateRow = {
+        path: string;
+        kind: string;
+        verify_state: VerifyState;
+      };
+      const rows = (
+        termsLower.length === 1
+          ? this.store.db
+              .prepare(
+                `SELECT path, kind, verify_state
+                 FROM workbench_knowledge_files
+                 WHERE repo_key = ? AND line_ref = ? AND LOWER(path) LIKE ? ESCAPE '\\'
+                 ORDER BY path ASC`,
+              )
+              .all(repoKey, lineRef, `%${escapeSqlLike(termsLower[0]!)}%`)
+          : this.store.db
+              .prepare(
+                `SELECT path, kind, verify_state
+                 FROM workbench_knowledge_files
+                 WHERE repo_key = ? AND line_ref = ?
+                 ORDER BY path ASC`,
+              )
+              .all(repoKey, lineRef)
+      ) as FileCandidateRow[];
+
+      for (const row of rows) {
+        const metrics = matchPositionMetrics([{ tier: 3, values: [row.path] }], fullPhraseLower, termsLower);
+        if (!metrics.matched) continue;
+        ranked.push({
+          hit: {
+            kind: 'file',
+            id: row.path,
+            title: row.path,
+            subtitle: row.kind,
+            snippet: row.verify_state ? `verify_state=${row.verify_state}` : 'clean',
+            path: row.path,
+            verifyState: row.verify_state,
+          },
+          matchTier: metrics.matchTier,
+          fieldTier: metrics.fieldTier,
+          intraScore: termsLower.length === 0 ? 1 : 1 / (1 + metrics.firstCodePointPos),
+          kindOrder: 2,
+          pathKey: row.path,
+          idKey: row.path,
+        });
+      }
+    }
+
+    ranked.sort((a, b) => {
+      if (b.matchTier !== a.matchTier) return b.matchTier - a.matchTier;
+      if (b.fieldTier !== a.fieldTier) return b.fieldTier - a.fieldTier;
+      if (b.intraScore !== a.intraScore) return b.intraScore - a.intraScore;
+      if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
+      if (a.pathKey !== b.pathKey) return a.pathKey < b.pathKey ? -1 : 1;
+      return a.idKey < b.idKey ? -1 : a.idKey > b.idKey ? 1 : 0;
+    });
+
+    const total = ranked.length;
+    const hasMore = total > limit;
+    const bounded = ranked.slice(0, limit).map(entry => entry.hit);
     return {
       query,
       kind,
-      total: bounded.length,
+      total,
+      hasMore,
       hits: bounded,
     };
   }
@@ -1034,6 +1608,87 @@ export class WorkbenchGraphService {
     const lineRef = opts.lineRef ?? this.defaultLineRef;
     const trimmed = target.trim();
     const depth = Math.max(1, Math.min(opts.depth ?? 1, 3));
+
+    if (trimmed.startsWith('note:')) {
+      const noteId = trimmed.slice('note:'.length).trim();
+      const indexedRows = this.store.db
+        .prepare(
+          `SELECT path
+           FROM workbench_knowledge_files
+           WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id = ?
+           ORDER BY path ASC`,
+        )
+        .all(repoKey, lineRef, noteId) as Array<{ path: string }>;
+
+      if (indexedRows.length > 0) {
+        const boundary = await PathBoundary.create(realRoot, {
+          deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
+          maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
+        });
+        for (const row of indexedRows) {
+          try {
+            const buf = await boundary.readRaw(row.path, MAX_KNOWLEDGE_FILE_BYTES);
+            const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+            const decoded = decodeNoteFile(row.path, bytes);
+            if (typeof decoded !== 'string') {
+              const text = `# Note: ${decoded.topic}\n- ID: ${decoded.id}\n- Anchor: ${formatAnchorString(decoded.anchor)}\n- Kind: ${decoded.kind}\n- Conclusion: ${decoded.conclusion}\n\n${decoded.body}`;
+              const bounded = truncateMarkdown(text);
+              return finalizeLookResult({
+                status: 'ready',
+                target,
+                resolvedKind: 'note',
+                data: { path: row.path, note: decoded },
+                summary: bounded.text,
+                truncated: bounded.truncated,
+              });
+            }
+          } catch {
+            // Try next matching candidate or return not_found below.
+          }
+        }
+        return finalizeLookResult({
+          status: 'not_found',
+          target,
+          resolvedKind: 'note',
+          data: {},
+          summary: `Note not found: ${noteId}`,
+          truncated: false,
+        });
+      }
+
+      const hasAnyIndexedNote = this.store.db
+        .prepare("SELECT 1 FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ? AND kind = 'note' LIMIT 1")
+        .get(repoKey, lineRef);
+
+      if (!hasAnyIndexedNote) {
+        const scanResult = await this.scanKnowledgeFiles(realRoot, { includeNotes: true }, signal);
+        for (const file of scanResult.files) {
+          if (file.kind !== 'note') continue;
+          const decoded = decodeNoteFile(file.relPath, file.bytes);
+          if (typeof decoded !== 'string' && decoded.id === noteId) {
+            const text = `# Note: ${decoded.topic}\n- ID: ${decoded.id}\n- Anchor: ${formatAnchorString(decoded.anchor)}\n- Kind: ${decoded.kind}\n- Conclusion: ${decoded.conclusion}\n\n${decoded.body}`;
+            const bounded = truncateMarkdown(text);
+            return finalizeLookResult({
+              status: 'ready',
+              target,
+              resolvedKind: 'note',
+              data: { path: file.relPath, note: decoded },
+              summary: bounded.text,
+              truncated: bounded.truncated,
+            });
+          }
+        }
+      }
+
+      return finalizeLookResult({
+        status: 'not_found',
+        target,
+        resolvedKind: 'note',
+        data: {},
+        summary: `Note not found: ${noteId}`,
+        truncated: false,
+      });
+    }
 
     const catalog = await this.loadArchitecture(realRoot, signal);
     const staleRows = this.listStaleRows(repoKey, lineRef);
@@ -1057,7 +1712,7 @@ export class WorkbenchGraphService {
         }
       }
       const bounded = truncateMarkdown(lines.join('\n'));
-      return {
+      return finalizeLookResult({
         status: 'ready',
         target: trimmed || 'architecture',
         resolvedKind: 'architecture',
@@ -1071,36 +1726,7 @@ export class WorkbenchGraphService {
         },
         summary: bounded.text,
         truncated: bounded.truncated,
-      };
-    }
-
-    if (trimmed.startsWith('note:')) {
-      const noteId = trimmed.slice('note:'.length).trim();
-      const scanned = await this.scanKnowledgeFiles(realRoot, signal);
-      for (const file of scanned) {
-        if (file.kind !== 'note') continue;
-        const decoded = decodeNoteFile(file.relPath, file.bytes);
-        if (typeof decoded !== 'string' && decoded.id === noteId) {
-          const text = `# Note: ${decoded.topic}\n- ID: ${decoded.id}\n- Anchor: ${formatAnchorString(decoded.anchor)}\n- Kind: ${decoded.kind}\n- Conclusion: ${decoded.conclusion}\n\n${decoded.body}`;
-          const bounded = truncateMarkdown(text);
-          return {
-            status: 'ready',
-            target,
-            resolvedKind: 'note',
-            data: { path: file.relPath, note: decoded },
-            summary: bounded.text,
-            truncated: bounded.truncated,
-          };
-        }
-      }
-      return {
-        status: 'not_found',
-        target,
-        resolvedKind: 'note',
-        data: {},
-        summary: `Note not found: ${noteId}`,
-        truncated: false,
-      };
+      });
     }
 
     const explicitModuleId = trimmed.startsWith('module:') ? trimmed.slice('module:'.length).trim() : null;
@@ -1109,14 +1735,14 @@ export class WorkbenchGraphService {
     );
     if (matchedModule || explicitModuleId !== null) {
       if (!matchedModule) {
-        return {
+        return finalizeLookResult({
           status: 'not_found',
           target,
           resolvedKind: 'module',
           data: {},
           summary: `Module not found: ${explicitModuleId}`,
           truncated: false,
-        };
+        });
       }
       const relatedNotes = await this.find(realRoot, `module:${matchedModule.id}`, { kind: 'note', limit: 20, lineRef });
       const lines = [
@@ -1138,26 +1764,26 @@ export class WorkbenchGraphService {
         };
       }
       const bounded = truncateMarkdown(lines.join('\n'));
-      return {
+      return finalizeLookResult({
         status: 'ready',
         target,
         resolvedKind: 'module',
         data: { module: matchedModule, notes: relatedNotes.hits, ...(observed ? { observed } : {}) },
         summary: bounded.text,
         truncated: bounded.truncated,
-      };
+      });
     }
 
     const filePath = trimmed.startsWith('file:') ? trimmed.slice('file:'.length).trim() : trimmed;
     if (!isSafeCatalogPath(filePath)) {
-      return {
+      return finalizeLookResult({
         status: 'invalid',
         target,
         resolvedKind: 'file',
         data: {},
         summary: `Invalid file path target: ${filePath}`,
         truncated: false,
-      };
+      });
     }
 
     const ownership = pathOwnershipOf(
@@ -1181,7 +1807,7 @@ export class WorkbenchGraphService {
       `- Matching notes: ${notes.hits.length}`,
     ];
     const bounded = truncateMarkdown(lines.join('\n'));
-    return {
+    return finalizeLookResult({
       status: 'ready',
       target,
       resolvedKind: 'file',
@@ -1198,7 +1824,7 @@ export class WorkbenchGraphService {
       },
       summary: bounded.text,
       truncated: bounded.truncated,
-    };
+    });
   }
 
   private listStaleRows(

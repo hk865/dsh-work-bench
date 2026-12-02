@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   WORKBENCH_SCHEMA_VERSION,
   WorkbenchGraphService,
+  encodeNoteFile,
   ensureWorkbenchSchema,
   wrapDatabaseSync,
 } from '../src/index.js';
@@ -260,5 +261,373 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     const capped = await graph.bootstrapArchitecture(repo, { maxModules: 2 });
     expect(capped.modules).toBe(2);
     expect(capped.filesWritten).toContain('.workbench/modules/misc.json');
+  }, 20_000);
+
+  it('migrates v1 schema atomically to v2, preserves kv.schema & verify metadata, and is idempotent with 0 re-open writes', () => {
+    const v1Db = new DatabaseSync(':memory:');
+    try {
+      v1Db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);');
+      v1Db.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run('schema', '11');
+      v1Db.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run('workbench-schema', '1');
+      v1Db.exec(`
+        CREATE TABLE workbench_knowledge_files (
+          repo_key TEXT NOT NULL,
+          line_ref TEXT NOT NULL,
+          path TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          blob_sha TEXT NOT NULL,
+          verify_state TEXT,
+          verify_reason TEXT,
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (repo_key, line_ref, path)
+        );
+        CREATE VIRTUAL TABLE workbench_notes_fts USING fts5(
+          repo_key UNINDEXED,
+          note_id UNINDEXED,
+          anchor,
+          topic,
+          conclusion,
+          body,
+          tokenize = 'trigram'
+        );
+      `);
+
+      const insertLegacyFile = v1Db.prepare(
+        `INSERT INTO workbench_knowledge_files
+          (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertLegacyFile.run(
+        'repoA',
+        'main',
+        '.workbench/notes/core/unique-id.md',
+        'note',
+        'sha-u',
+        'needs_verification',
+        'external_edit',
+        JSON.stringify({ noteId: 'unique-id', noteKind: 'pitfall', anchor: 'module:core', topic: 'Unique Topic' }),
+        '2026-01-01T00:00:00.000Z',
+      );
+      insertLegacyFile.run(
+        'repoA',
+        'main',
+        '.workbench/notes/core/shared-id.md',
+        'note',
+        'sha-s1',
+        null,
+        null,
+        JSON.stringify({ noteId: 'shared-id' }),
+        '2026-01-01T00:00:00.000Z',
+      );
+      insertLegacyFile.run(
+        'repoA',
+        'feat-x',
+        '.workbench/notes/core/shared-id.md',
+        'note',
+        'sha-s2',
+        null,
+        null,
+        JSON.stringify({ noteId: 'shared-id' }),
+        '2026-01-01T00:00:00.000Z',
+      );
+
+      const insertLegacyFts = v1Db.prepare(
+        'INSERT INTO workbench_notes_fts (repo_key, note_id, anchor, topic, conclusion, body) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      insertLegacyFts.run('repoA', 'unique-id', 'module:core', 'Unique Topic', 'Keep safe', 'Unique legacy body');
+      insertLegacyFts.run('repoA', 'shared-id', 'module:core', 'Shared Topic', 'Ambiguous', 'Shared body');
+      insertLegacyFts.run('repoA', 'orphan-id', 'module:core', 'Orphan Topic', 'Orphan', 'Orphan body');
+
+      const v1Store = wrapDatabaseSync(v1Db);
+      ensureWorkbenchSchema(v1Store);
+
+      expect((v1Db.prepare('SELECT v FROM kv WHERE k = ?').get('schema') as { v: string }).v).toBe('11');
+      expect((v1Db.prepare('SELECT v FROM kv WHERE k = ?').get('workbench-schema') as { v: string }).v).toBe('2');
+
+      const uniqueRow = v1Db
+        .prepare('SELECT doc_id, entity_id, verify_state, verify_reason FROM workbench_knowledge_files WHERE path = ?')
+        .get('.workbench/notes/core/unique-id.md') as {
+          doc_id: number;
+          entity_id: string;
+          verify_state: string | null;
+          verify_reason: string | null;
+        };
+      expect(uniqueRow.entity_id).toBe('unique-id');
+      expect(uniqueRow.verify_state).toBe('needs_verification');
+      expect(uniqueRow.verify_reason).toBe('external_edit');
+
+      const uniqueFts = v1Db
+        .prepare('SELECT rowid, note_id FROM workbench_notes_fts WHERE note_id = ?')
+        .get('unique-id') as { rowid: number; note_id: string } | undefined;
+      expect(uniqueFts?.rowid).toBe(uniqueRow.doc_id);
+      expect(v1Db.prepare('SELECT COUNT(*) AS cnt FROM workbench_notes_fts WHERE note_id = ?').get('orphan-id')).toEqual({
+        cnt: 0,
+      });
+      expect(v1Db.prepare('SELECT COUNT(*) AS cnt FROM workbench_notes_fts WHERE note_id = ?').get('shared-id')).toEqual({
+        cnt: 0,
+      });
+
+      const changesBeforeReopen = (v1Db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+      ensureWorkbenchSchema(v1Store);
+      const changesAfterReopen = (v1Db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+      expect(changesAfterReopen).toBe(changesBeforeReopen);
+
+      // Verify schema init also succeeds without an upstream kv table.
+      const noKvDb = new DatabaseSync(':memory:');
+      try {
+        ensureWorkbenchSchema(wrapDatabaseSync(noKvDb));
+        const tables = noKvDb
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'workbench_%'")
+          .all() as Array<{ name: string }>;
+        expect(tables.length).toBeGreaterThanOrEqual(5);
+      } finally {
+        noKvDb.close();
+      }
+    } finally {
+      v1Db.close();
+    }
+  });
+
+  it('maintains doc_id=FTS.rowid lifecycle, eliminates ghost text on corruption, and skips clean reconcile writes', async () => {
+    await graph.writeArchitecture(repo, { modules: ['core'], crossWorkspace: { dependsOn: [], contains: [] } });
+    await graph.writeModule(repo, {
+      id: 'core',
+      name: 'Core',
+      responsibility: 'Core calculation engine',
+      paths: ['src/core'],
+      interfaces: [],
+      dependsOn: [],
+    });
+
+    const n1 = await graph.recordNote(
+      repo,
+      {
+        noteId: 'shared-note',
+        bucket: 'core',
+        anchor: 'module:core',
+        kind: 'convention',
+        topic: 'AlphaUniqueOne',
+        conclusion: 'Main line convention.',
+        body: 'Detailed main line body content.',
+      },
+      { lineRef: 'main' },
+    );
+    const n2 = await graph.recordNote(
+      repo,
+      {
+        noteId: 'shared-note',
+        bucket: 'core',
+        anchor: 'module:core',
+        kind: 'convention',
+        topic: 'BetaUniqueTwo',
+        conclusion: 'Alt line convention.',
+        body: 'Detailed alt line body content.',
+      },
+      { lineRef: 'alt' },
+    );
+    expect(n1.status).toBe('recorded');
+    expect(n2.status).toBe('recorded');
+
+    const docBefore = (
+      db
+        .prepare('SELECT doc_id FROM workbench_knowledge_files WHERE line_ref = ? AND path = ?')
+        .get('main', '.workbench/notes/core/shared-note.md') as { doc_id: number }
+    ).doc_id;
+
+    // Re-recording the same note preserves doc_id while replacing FTS content cleanly.
+    await graph.recordNote(
+      repo,
+      {
+        noteId: 'shared-note',
+        bucket: 'core',
+        anchor: 'module:core',
+        kind: 'convention',
+        topic: 'AlphaUpdatedPhrase',
+        conclusion: 'Updated conclusion.',
+        body: 'Updated body text with auth-boundary and 幂等 check.',
+      },
+      { lineRef: 'main' },
+    );
+    const docAfter = (
+      db
+        .prepare('SELECT doc_id FROM workbench_knowledge_files WHERE line_ref = ? AND path = ?')
+        .get('main', '.workbench/notes/core/shared-note.md') as { doc_id: number }
+    ).doc_id;
+    expect(docAfter).toBe(docBefore);
+    expect((await graph.find(repo, 'AlphaUniqueOne', { kind: 'note', lineRef: 'main' })).hits).toHaveLength(0);
+    expect((await graph.find(repo, 'BetaUniqueTwo', { kind: 'note', lineRef: 'alt' })).hits).toHaveLength(1);
+
+    // Second clean reconcile should perform 0 data writes.
+    const baseline = await graph.reconcile(repo, { trigger: 'manual', lineRef: 'main' });
+    expect(baseline.changed).toBe(0);
+    const changesBeforeCleanReconcile = (db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+    const cleanAgain = await graph.reconcile(repo, { trigger: 'run_end', lineRef: 'main' });
+    const changesAfterCleanReconcile = (db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+    expect(cleanAgain.changed).toBe(0);
+    expect(changesAfterCleanReconcile).toBe(changesBeforeCleanReconcile);
+
+    // Corrupting the note must immediately remove its FTS hit (zero ghost text) and leave alt line intact.
+    await writeFile(join(repo, '.workbench/notes/core/shared-note.md'), 'not valid frontmatter\n', 'utf8');
+    const corruptReport = await graph.reconcile(repo, { trigger: 'run_end', lineRef: 'main' });
+    expect(corruptReport.issues.some(i => i.path === '.workbench/notes/core/shared-note.md')).toBe(true);
+    expect((await graph.find(repo, 'AlphaUpdatedPhrase', { kind: 'note', lineRef: 'main' })).hits).toHaveLength(0);
+    expect((await graph.find(repo, 'BetaUniqueTwo', { kind: 'note', lineRef: 'alt' })).hits).toHaveLength(1);
+
+    // Restoring valid note content re-populates FTS under the same doc_id.
+    await writeFile(
+      join(repo, '.workbench/notes/core/shared-note.md'),
+      encodeNoteFile({
+        anchor: { kind: 'module', moduleId: 'core' },
+        extraAnchors: [],
+        kind: 'convention',
+        topic: 'GammaRestoredThree',
+        conclusion: 'Restored conclusion.',
+        basisFiles: [],
+        body: 'Restored body with 幂等 auth-boundary guard.',
+      }),
+    );
+    await graph.reconcile(repo, { trigger: 'run_end', lineRef: 'main' });
+    const restoredHits = await graph.find(repo, 'GammaRestoredThree', { kind: 'note', lineRef: 'main' });
+    expect(restoredHits.hits).toHaveLength(1);
+    const ftsRow = db
+      .prepare('SELECT rowid FROM workbench_notes_fts WHERE rowid = ?')
+      .get(docBefore) as { rowid: number } | undefined;
+    expect(ftsRow?.rowid).toBe(docBefore);
+
+    // Targeted FTS repair: delete only FTS rowid, verify reconcile restores it without rewriting unrelated rows.
+    const moduleWriteRevBefore = (
+      db
+        .prepare('SELECT write_rev FROM workbench_knowledge_files WHERE line_ref = ? AND path = ?')
+        .get('main', '.workbench/modules/core.json') as { write_rev: number }
+    ).write_rev;
+    db.prepare('DELETE FROM workbench_notes_fts WHERE rowid = ?').run(docBefore);
+    const repaired = await graph.reconcile(repo, { trigger: 'manual', lineRef: 'main' });
+    expect(repaired.changed).toBe(0);
+    const moduleWriteRevAfter = (
+      db
+        .prepare('SELECT write_rev FROM workbench_knowledge_files WHERE line_ref = ? AND path = ?')
+        .get('main', '.workbench/modules/core.json') as { write_rev: number }
+    ).write_rev;
+    expect(moduleWriteRevAfter).toBe(moduleWriteRevBefore);
+    expect((await graph.find(repo, 'GammaRestoredThree', { kind: 'note', lineRef: 'main' })).hits).toHaveLength(1);
+
+    // Symlink replacement is an error, NOT a deletion: retain existing DB row & report issue.
+    await unlink(join(repo, '.workbench/notes/core/shared-note.md'));
+    await symlink('/etc/hosts', join(repo, '.workbench/notes/core/shared-note.md'));
+    const symlinkReport = await graph.reconcile(repo, { trigger: 'manual', lineRef: 'main' });
+    expect(symlinkReport.removed).toBe(0);
+    expect(symlinkReport.issues.some(i => i.path === '.workbench/notes/core/shared-note.md')).toBe(true);
+    const retainedRow = db
+      .prepare('SELECT doc_id FROM workbench_knowledge_files WHERE line_ref = ? AND path = ?')
+      .get('main', '.workbench/notes/core/shared-note.md');
+    expect(retainedRow).toBeDefined();
+  });
+
+  it('supports hybrid short+long find, SQLite module cache (0 disk reads), optimistic concurrency, and bounded look()', async () => {
+    await graph.writeArchitecture(repo, { modules: ['core', 'api'], crossWorkspace: { dependsOn: [], contains: [] } });
+    await graph.writeModule(repo, {
+      id: 'core',
+      name: 'CoreMath',
+      responsibility: 'Core arithmetic engine',
+      paths: ['src/core'],
+      interfaces: [],
+      dependsOn: [],
+    });
+    await graph.writeModule(repo, {
+      id: 'api',
+      name: 'ApiLayer',
+      responsibility: 'HTTP layer with 100% literal match and _underscore check',
+      paths: ['src/api'],
+      interfaces: [],
+      dependsOn: [],
+    });
+
+    const longBody = '详述架构设计 '.repeat(4000);
+    const bigNote = await graph.recordNote(repo, {
+      noteId: 'big-hybrid-note',
+      anchor: 'module:core',
+      kind: 'pitfall',
+      topic: '架构与边界 "quota" 100%_check',
+      conclusion: 'Use auth-boundary for all reads.',
+      body: `前缀文字。\n${longBody}\n尾部记录 幂等 auth-boundary 设计要点。`,
+    });
+    expect(bigNote.status).toBe('recorded');
+
+    // Mixed long+short query ("幂等 auth-boundary"), wildcard-like literal ('%'), and quote ('"')
+    const mixed = await graph.find(repo, '幂等 auth-boundary', { kind: 'note' });
+    expect(mixed.hits).toHaveLength(1);
+    expect(mixed.total).toBe(1);
+    expect(mixed.hasMore).toBe(false);
+
+    const literalPct = await graph.find(repo, '%', { kind: 'all' });
+    expect(literalPct.hits.some(h => h.id === 'big-hybrid-note')).toBe(true);
+    expect(literalPct.hits.some(h => h.kind === 'module' && h.id === 'api')).toBe(true);
+
+    const quoteHit = await graph.find(repo, '"quota"', { kind: 'note' });
+    expect(quoteHit.hits).toHaveLength(1);
+
+    // Limit & exact total/hasMore across kinds
+    const paged = await graph.find(repo, '', { kind: 'all', limit: 1 });
+    expect(paged.hits).toHaveLength(1);
+    expect(paged.total).toBeGreaterThan(1);
+    expect(paged.hasMore).toBe(true);
+
+    // SQLite module cache works even when module JSON file is temporarily missing from disk
+    await unlink(join(repo, '.workbench/modules/core.json'));
+    const cachedMod = await graph.find(repo, 'CoreMath', { kind: 'module' });
+    expect(cachedMod.hits).toHaveLength(1);
+    expect(cachedMod.hits[0]?.id).toBe('core');
+
+    // Oversized look(note:...) remains valid JSON <= 16 KiB with truncated=true
+    const looked = await graph.look(repo, 'note:big-hybrid-note');
+    expect(looked.status).toBe('ready');
+    expect(looked.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(looked), 'utf8')).toBeLessThanOrEqual(16 * 1024);
+
+    // Optimistic concurrency: stale reconcile must not overwrite a concurrent recordNote commit
+    await graph.recordNote(repo, {
+      noteId: 'race-note',
+      anchor: 'module:core',
+      topic: 'RaceOldTopic',
+      conclusion: 'Initial conclusion',
+      body: 'Initial race body',
+    });
+    await graph.reconcile(repo, { trigger: 'manual' });
+    await writeFile(
+      join(repo, '.workbench/notes/core/race-note.md'),
+      encodeNoteFile({
+        anchor: { kind: 'module', moduleId: 'core' },
+        extraAnchors: [],
+        kind: 'understanding',
+        topic: 'RaceExternalDisk',
+        conclusion: 'External disk edit',
+        basisFiles: [],
+        body: 'External edit before concurrent recordNote.',
+      }),
+    );
+    const origScan = (graph as unknown as { scanKnowledgeFiles: (...a: unknown[]) => Promise<unknown> }).scanKnowledgeFiles.bind(graph);
+    let injected = false;
+    (graph as unknown as { scanKnowledgeFiles: (...a: unknown[]) => Promise<unknown> }).scanKnowledgeFiles = async (...a: unknown[]) => {
+      const scanRes = await origScan(...a);
+      if (!injected) {
+        injected = true;
+        await graph.recordNote(repo, {
+          noteId: 'race-note',
+          anchor: 'module:core',
+          topic: 'RaceWinnerNewTopic',
+          conclusion: 'Concurrent commit wins',
+          body: 'Winner body must survive stale reconcile.',
+        });
+      }
+      return scanRes;
+    };
+    try {
+      await graph.reconcile(repo, { trigger: 'manual' });
+    } finally {
+      (graph as unknown as { scanKnowledgeFiles: (...a: unknown[]) => Promise<unknown> }).scanKnowledgeFiles = origScan;
+    }
+    expect((await graph.find(repo, 'RaceWinnerNewTopic', { kind: 'note' })).hits).toHaveLength(1);
+    expect((await graph.find(repo, 'RaceExternalDisk', { kind: 'note' })).hits).toHaveLength(0);
   }, 20_000);
 });

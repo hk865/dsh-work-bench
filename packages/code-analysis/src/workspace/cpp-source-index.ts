@@ -17,7 +17,7 @@ type AnalyzerResult = { status: 'sourced'; engine: 'libclang'; engineVersion: st
  * compiler executable. The fixed helper permits only mapped source paths through
  * a redirect-only VFS, disables plugins/modules, and rejects unknown options. */
 export class CppSourceIndex {
-  private previous = new Map<string, string>();
+  private previousByScope = new Map<string, Map<string, string>>();
   constructor(private readonly access: ProjectSourceAccess, private readonly options: { libraryPath?: string; pythonPath?: string } = {}) {}
 
   private async capture(signal: AbortSignal, prefix?: string) {
@@ -80,9 +80,11 @@ export class CppSourceIndex {
       if (query.expectedSnapshot && query.expectedSnapshot !== snapshot) return { status: 'stale' as const, snapshot, message: 'C/C++ sources, configuration, scope, analyzer or commit changed' };
       // A fresh analysis verifies that the sources did not change while the script ran.
       if ((await this.capture(signal, normalizedPrefix)).snapshot !== captured.snapshot) return { status: 'stale' as const, message: 'C/C++ sources changed during analysis' };
+      const scopeKey = `${configPath}\0${normalizedPrefix ?? ''}`;
+      const previous = this.previousByScope.get(scopeKey) ?? new Map<string, string>();
       const current = new Map(captured.files.map(f => [f.path, f.digest]));
-      const changes = { added: [...current.keys()].filter(p => !this.previous.has(p)), modified: [...current.keys()].filter(p => this.previous.has(p) && this.previous.get(p) !== current.get(p)), deleted: [...this.previous.keys()].filter(p => !current.has(p)) };
-      this.previous = current;
+      const changes = { added: [...current.keys()].filter(p => !previous.has(p)), modified: [...current.keys()].filter(p => previous.has(p) && previous.get(p) !== current.get(p)), deleted: [...previous.keys()].filter(p => !current.has(p)) };
+      this.previousByScope.set(scopeKey, current);
       const { results, diagnostics, ...metadata } = response;
       delete (metadata as { importCoverage?: unknown }).importCoverage;
       return { ...metadata, snapshot, provenance: { ...captured.identity, source: 'working_tree', engine: response.engine, engineVersion: response.engineVersion, engineDigest: response.engineDigest, adapterDigest: response.adapterDigest }, changes,
