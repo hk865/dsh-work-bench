@@ -790,7 +790,7 @@ export function projectWorkLinesList(
           }
         : {
             source: firstMatch ? 'running_task' : 'duty_only',
-            primary: firstMatch ? firstMatch.node.title : dutyTitleCn(duty),
+            primary: firstMatch ? firstMatch.node.title : duty,
             extraCount: Math.max(0, matchedRunningNodes.length - 1),
             ordinal: null,
             tasks: matchedRunningNodes.map((m) => ({
@@ -1187,7 +1187,7 @@ export function projectDecisionQueue(params: {
           kind: 'candidate',
           key: `candidate:${epic.id}`,
           subject,
-          pins: [goalPin],
+          pins: [goalPin, { ref: proposalRef, revision: Math.max(1, epic.revision ?? 1) }],
         },
         subject,
         openedAt: epic.updatedAt,
@@ -1324,6 +1324,8 @@ export function projectDecisionQueue(params: {
         noticeKind: 'knowledge_reverted',
         actions: [{ kind: 'verify' }],
         objects: [],
+        rework: null,
+        memberViews: [],
       });
     }
 
@@ -1336,6 +1338,8 @@ export function projectDecisionQueue(params: {
         noticeKind: 'knowledge_conflict',
         actions: [],
         objects: [],
+        rework: null,
+        memberViews: [],
       });
     }
   }

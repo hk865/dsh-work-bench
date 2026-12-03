@@ -110,9 +110,15 @@ function asStr(v: unknown): string {
  * 宿主 API 适配器实现类。
  */
 export class WorkbenchHostAdapter {
+  private static readonly READ_CACHE_TTL_MS = 5_000;
+
   private readonly workspaces: WorkspaceRegistration[] = [];
   private readonly workspaceByKey = new Map<string, WorkspaceRegistration>();
   private readonly fileGraphCache = new Map<string, CachedFileGraph>();
+  private readonly catalogCache = new Map<string, { value: LoadedArchitectureCatalog | null; at: number }>();
+  private readonly catalogInFlight = new Map<string, Promise<LoadedArchitectureCatalog | null>>();
+  private readonly lintCache = new Map<string, { value: KnowledgeDriftReport | null; at: number }>();
+  private readonly lintInFlight = new Map<string, Promise<KnowledgeDriftReport | null>>();
   private readonly requestThreads: UiRequestThread[] = [];
   private readonly answeredCards = new Map<string, { optionId: string; text: string; respondedAt: string }>();
   private readonly seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>> = {};
@@ -232,8 +238,16 @@ export class WorkbenchHostAdapter {
     return this.workspaceByKey.get(`${scope.projectId}\0${scope.workspaceId}`) ?? null;
   }
 
-  /** 对某个工作区发布 SSE 变更通知。 */
+  /** 对某个工作区发布 SSE 变更通知，并使相关只读缓存失效。 */
   private emitChange(projectId: string, kinds: readonly ChangeKind[]): void {
+    if (kinds.includes('architecture') || kinds.includes('other')) {
+      for (const ws of this.workspaces) {
+        if (ws.projectId === projectId) {
+          this.catalogCache.delete(ws.root);
+          this.lintCache.delete(ws.root);
+        }
+      }
+    }
     this.changeFeed?.publish(projectId, kinds);
   }
 
@@ -310,24 +324,51 @@ export class WorkbenchHostAdapter {
     }
   }
 
-  /** 读取或返回安全的架构目录结果。 */
-  private async loadCatalogSafe(ws: WorkspaceRegistration): Promise<LoadedArchitectureCatalog | null> {
-    if (!this.workbenchGraph) return null;
-    try {
-      return await this.workbenchGraph.loadArchitecture(ws.root);
-    } catch {
-      return null;
+  /** 带 TTL 与并发去重的只读查询缓存辅助器，避免同屏多路由重复扫描工作区。 */
+  private async cachedReadSafe<T>(
+    key: string,
+    cache: Map<string, { value: T | null; at: number }>,
+    inFlight: Map<string, Promise<T | null>>,
+    loader: () => Promise<T>,
+  ): Promise<T | null> {
+    const now = Date.now();
+    const hit = cache.get(key);
+    if (hit && now - hit.at < WorkbenchHostAdapter.READ_CACHE_TTL_MS) {
+      return hit.value;
     }
+    const pending = inFlight.get(key);
+    if (pending) return pending;
+    const job = (async (): Promise<T | null> => {
+      try {
+        const value = await loader();
+        cache.set(key, { value, at: Date.now() });
+        return value;
+      } catch {
+        return null;
+      } finally {
+        inFlight.delete(key);
+      }
+    })();
+    inFlight.set(key, job);
+    return job;
   }
 
-  /** 执行确定性知识库体检。 */
+  /** 读取或返回安全的架构目录结果（含短期缓存与并发去重）。 */
+  private async loadCatalogSafe(ws: WorkspaceRegistration): Promise<LoadedArchitectureCatalog | null> {
+    const graphSvc = this.workbenchGraph;
+    if (!graphSvc) return null;
+    return this.cachedReadSafe(ws.root, this.catalogCache, this.catalogInFlight, () =>
+      graphSvc.loadArchitecture(ws.root),
+    );
+  }
+
+  /** 执行确定性知识库体检（含短期缓存与并发去重）。 */
   private async lintSafe(ws: WorkspaceRegistration): Promise<KnowledgeDriftReport | null> {
-    if (!this.workbenchGraph) return null;
-    try {
-      return await this.workbenchGraph.lintKnowledge(ws.root);
-    } catch {
-      return null;
-    }
+    const graphSvc = this.workbenchGraph;
+    if (!graphSvc) return null;
+    return this.cachedReadSafe(ws.root, this.lintCache, this.lintInFlight, () =>
+      graphSvc.lintKnowledge(ws.root),
+    );
   }
 
   /** 持久化可选本地 UI 临时状态。 */
@@ -672,7 +713,16 @@ export class WorkbenchHostAdapter {
         return { httpStatus: 200, body: { status: 'released', value: { released: true } } };
 
       case 'goals/adviser-queue':
-        return okReady({ items: [], active: null });
+        return okReady({
+          ref: {
+            aggregateType: 'GoalAdviserQueue',
+            projectId: scope.projectId,
+            workspaceId: scope.workspaceId,
+          },
+          revision: 1,
+          schemaVersion: 1,
+          entries: [],
+        });
 
       case 'goals/reorder': {
         const goalOrder = Array.isArray(input.goalOrder) ? input.goalOrder : [];
@@ -1035,18 +1085,33 @@ export class WorkbenchHostAdapter {
             if (p) pathSet.add(p);
           }
         }
+        const modCounts = new Map<string, number>();
+        const files = [...pathSet].map((p) => {
+          const matchedMod = loaded?.modules.find((m) =>
+            m.paths.some((mp) => p === mp.replace(/\/+$/, '') || p.startsWith(`${mp.replace(/\/+$/, '')}/`)),
+          )?.id;
+          if (matchedMod) {
+            modCounts.set(matchedMod, (modCounts.get(matchedMod) ?? 0) + 1);
+          }
+          return {
+            path: p,
+            moduleRef: matchedMod ? { projectId: scope.projectId, moduleId: matchedMod } : null,
+            interfaceId: null,
+            certainty: 'definite' as const,
+          };
+        });
+        const modules = [...modCounts.entries()].map(([moduleId, changed]) => ({
+          moduleRef: { projectId: scope.projectId, moduleId },
+          changed,
+          possible: 0,
+        }));
         return okReady({
           goalRef: makeGoalRef(scope.projectId, gid),
-          files: [...pathSet].map((p) => ({
-            path: p,
-            workspaceId: scope.workspaceId,
-            certainty: 'definite',
-            module: loaded?.modules.find((m) =>
-              m.paths.some((mp) => p === mp.replace(/\/+$/, '') || p.startsWith(`${mp.replace(/\/+$/, '')}/`)),
-            )?.id ?? null,
-          })),
-          modules: [],
-          counts: { files: pathSet.size, modules: 0 },
+          files,
+          modules,
+          counts: { files: files.length, changed: files.length, possible: 0 },
+          complete: true,
+          sourceCursor: null,
         });
       }
 
@@ -1438,7 +1503,28 @@ export class WorkbenchHostAdapter {
         return okReady({ items });
       }
 
-      case 'plans/proposal':
+      case 'plans/proposal': {
+        const refRec = asRec(input.proposalRef ?? input.ref ?? input);
+        const propId = asStr(refRec.proposalId) || `proposal-${asStr(asRec(input.goalRef).goalId)}`;
+        const gid =
+          asStr(asRec(input.goalRef).goalId) ||
+          (propId.startsWith('proposal-') ? propId.slice('proposal-'.length) : '');
+        const { epic, gates } = gid ? this.getEpicAndGates(ws, gid) : { epic: null, gates: [] };
+        const graph = epic ? projectEpicToTaskGraph(scope, epic, gates) : null;
+        return okReady({
+          ref: {
+            aggregateType: 'PlanProposal',
+            projectId: scope.projectId,
+            workspaceId: scope.workspaceId,
+            proposalId: propId || `proposal-${gid || 'draft'}`,
+          },
+          revision: Math.max(1, epic?.revision ?? 1),
+          status: 'candidate',
+          reason: { text: epic?.objective || epic?.title || '草案候选' },
+          draft: graph?.plan ?? { tasks: [] },
+        });
+      }
+
       case 'plans/propose': {
         const gid = asStr(asRec(input.goalRef).goalId);
         return okCommitted({
@@ -1512,14 +1598,14 @@ export class WorkbenchHostAdapter {
       }
 
       case 'decisions/candidate-card': {
-        const gid = asStr(asRec(input.goalRef).goalId);
+        const gid = asStr(asRec(input.goalRef ?? asRec(input.subject).goalRef).goalId);
         const { epic } = this.getEpicAndGates(ws, gid);
         return okReady({
-          diagnosis: epic ? [{ k: '草案节点', v: `${epic.nodes.length} 个阶段任务` }] : [],
-          review: [],
-          taskbook: [],
-          standardChange: [],
-          card: { candidateStatus: epic?.status ?? 'draft', staleReason: null },
+          diagnosis: epic ? [{ message: `草案包含 ${epic.nodes.length} 个阶段任务` }] : [],
+          exactReview: { status: 'ready', value: { status: 'not_sent' } },
+          exportRead: { status: 'unavailable' },
+          standardChange: { status: 'ready', value: null },
+          card: { candidateStatus: 'candidate', staleReason: null },
         });
       }
 
@@ -1887,6 +1973,14 @@ export class WorkbenchHostAdapter {
           run: {
             ref: runRef,
             task: { projectId: scope.projectId, goalId: gid, taskId: node?.id ?? 'task-1' },
+            roleBinding: {
+              schemaVersion: 1,
+              bindingId: 'bind-worker',
+              templateId: 'worker',
+              templateRevision: '1',
+              bindingVersion: 1,
+              policyRevision: '1',
+            },
             startedAt: attempts[0]?.startedAt ?? epic?.createdAt ?? new Date().toISOString(),
             endedAt: attempts.at(-1)?.finishedAt ?? null,
             outcome: node?.status === 'done' ? 'completed' : node?.status === 'failed' ? 'failed' : null,
@@ -1948,7 +2042,7 @@ export class WorkbenchHostAdapter {
         });
 
       case 'verification/round': {
-        const gid = asStr(asRec(input.goalRef).goalId);
+        const gid = asStr(asRec(input.goalRef ?? input.taskRef).goalId);
         const { epic, gates } = this.getEpicAndGates(ws, gid);
         if (!epic) return reject(404, 'not_found', '找不到对应目标的验证轮次');
         const latestGate = gates.at(-1) ?? null;
