@@ -6,6 +6,7 @@ import { isTrackedKnowledgePath } from './git-probe.js';
 import { resolveSharedSqlStore } from './schema.js';
 import { WorkbenchGraphService } from './service.js';
 import {
+  createScribeMaintenanceTools,
   createWorkbenchGraphTools,
   type DshAgentLike,
   type DshToolRunContext,
@@ -59,6 +60,10 @@ function isMasterAgent(agent?: DshAgentLike): boolean {
 
 function isReviewerAgent(agent?: DshAgentLike): boolean {
   return agent?.preset === 'dsh-workbench-reviewer' || (typeof agent?.id === 'string' && agent.id.startsWith('reviewer-'));
+}
+
+function isScribeAgent(agent?: DshAgentLike): boolean {
+  return agent?.preset === 'dsh-workbench-scribe' || (typeof agent?.id === 'string' && agent.id.startsWith('scribe-'));
 }
 
 function resolveAgentWorkspaceRootStrict(
@@ -132,12 +137,17 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
     }
 
     if (config.registerTools !== false && typeof agent.ctx?.tools?.register === 'function') {
-      const tools = createWorkbenchGraphTools(
-        service,
-        (exec: DshToolRunContext) => resolveAgentWorkspaceRoot(ctx, exec.agent ?? agent, config.defaultWorkspaceRoot),
-      );
+      const resolveRoot = (exec: DshToolRunContext): string =>
+        resolveAgentWorkspaceRoot(ctx, exec.agent ?? agent, config.defaultWorkspaceRoot);
+      const tools = createWorkbenchGraphTools(service, resolveRoot);
       for (const tool of tools) {
         agent.ctx.tools.register(tool);
+      }
+      // 仅对 Scribe（书记）定向暴露结构化体检与维护工具，Worker 保持 5 工具精简面不变。
+      if (isScribeAgent(agent)) {
+        for (const scribeTool of createScribeMaintenanceTools(service, resolveRoot)) {
+          agent.ctx.tools.register(scribeTool);
+        }
       }
     }
 
@@ -232,6 +242,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
 
 export * from './anchor.js';
 export * from './context-projection.js';
+export * from './doc-linter.js';
 export * from './schema.js';
 export * from './code-index-store.js';
 export * from './codec.js';

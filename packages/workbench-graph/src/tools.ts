@@ -1,4 +1,11 @@
-import { NOTE_KINDS, type NoteKindV1 } from './codec.js';
+import {
+  NOTE_KINDS,
+  type ArchitectureFileV1,
+  type ModuleFileV1,
+  type NoteKindV1,
+  type NoteTrustState,
+} from './codec.js';
+import type { KnowledgeLintOptions } from './doc-linter.js';
 import type { WorkbenchGraphService } from './service.js';
 
 export type DshContentBlock = {
@@ -134,13 +141,22 @@ export function createWorkbenchGraphTools(
   const noteRecord: DshToolDefinition = {
     name: 'note_record',
     description:
-      'Record a durable structured note under .workbench/notes/ and index it in FTS5 for future lookup.',
+      'Record or update a structured note under .workbench/notes/ (supports in-place note_id edits, multi-hop extra_anchors, and basis_paths pointers).',
     parameters: {
       type: 'object',
       properties: {
+        note_id: {
+          type: 'string',
+          description: 'Optional existing noteId for in-place revision/update without duplicating files.',
+        },
         anchor: {
           type: 'string',
           description: 'Primary anchor: "module:<id>", "interface:<moduleId>/<interfaceId>", or "file:<relPath>".',
+        },
+        extra_anchors: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional extra anchors to chain dynamic flow/link hops across modules/interfaces/files.',
         },
         kind: {
           type: 'string',
@@ -162,7 +178,20 @@ export function createWorkbenchGraphTools(
         basis_paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional relative source paths supporting this note.',
+          description: 'Optional relative source or existing repo doc paths (e.g. docs/PRD.md) supporting this note.',
+        },
+        trust_state: {
+          type: 'string',
+          enum: ['observed', 'verified'],
+          description: 'Optional lightweight trust label ("observed" for frontline notes, "verified" after check).',
+        },
+        updated_by: {
+          type: 'string',
+          description: 'Optional role or agent identifier recording this update.',
+        },
+        supersedes: {
+          type: 'string',
+          description: 'Optional previous ADR noteId superseded by this decision.',
         },
       },
       required: ['anchor', 'topic', 'conclusion', 'body'],
@@ -182,17 +211,184 @@ export function createWorkbenchGraphTools(
       const basisPaths = Array.isArray(args['basis_paths'])
         ? args['basis_paths'].filter((p): p is string => typeof p === 'string')
         : [];
+      const extraAnchors = Array.isArray(args['extra_anchors'])
+        ? args['extra_anchors'].filter((a): a is string => typeof a === 'string')
+        : [];
+      const rawTrust = args['trust_state'];
+      const trustState: NoteTrustState | undefined =
+        rawTrust === 'observed' || rawTrust === 'verified' ? rawTrust : undefined;
+      const defaultAgentTag =
+        exec.agent?.preset === 'dsh-workbench-worker' || exec.agent?.id?.startsWith('worker-')
+          ? 'worker'
+          : exec.agent?.preset ?? exec.agent?.id;
+      const updatedBy =
+        typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
+          ? args['updated_by'].trim()
+          : defaultAgentTag;
+      const noteId = typeof args['note_id'] === 'string' && args['note_id'].trim().length > 0 ? args['note_id'].trim() : undefined;
+      const supersedes =
+        typeof args['supersedes'] === 'string' && args['supersedes'].trim().length > 0 ? args['supersedes'].trim() : undefined;
+
       const result = await service.recordNote(root, {
+        ...(noteId !== undefined ? { noteId } : {}),
         anchor: typeof args['anchor'] === 'string' ? args['anchor'] : '',
+        ...(extraAnchors.length > 0 ? { extraAnchors } : {}),
         kind,
         topic: typeof args['topic'] === 'string' ? args['topic'] : '',
         conclusion: typeof args['conclusion'] === 'string' ? args['conclusion'] : '',
         body: typeof args['body'] === 'string' ? args['body'] : '',
         basisPaths,
+        ...(trustState !== undefined ? { trustState } : {}),
+        ...(updatedBy !== undefined ? { updatedBy } : {}),
+        ...(supersedes !== undefined ? { supersedes } : {}),
       });
       return result as unknown as Record<string, unknown>;
     },
   };
 
   return [graphLook, graphFind, noteRecord];
+}
+
+/**
+ * 仅供 Scribe（书记）使用的 `.workbench/` 园丁体检与结构化维护工具（绝不向 Worker/Reviewer 暴露）。
+ */
+export function createScribeMaintenanceTools(
+  service: WorkbenchGraphService,
+  resolveWorkspaceRoot: (exec: DshToolRunContext) => string,
+): DshToolDefinition[] {
+  const graphLint: DshToolDefinition = {
+    name: 'graph_lint',
+    description:
+      'Run deterministic P0/P1/P2 Doc Linter over .workbench/ (broken anchors, missing/changed basisHashes, unowned files, module split signals).',
+    parameters: {
+      type: 'object',
+      properties: {
+        max_note_body_bytes: { type: 'integer', minimum: 256, maximum: 65536 },
+        max_module_notes: { type: 'integer', minimum: 1, maximum: 100 },
+        max_module_total_bytes: { type: 'integer', minimum: 512, maximum: 131072 },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => {
+        const report = value as {
+          severity?: string;
+          triggeredRules?: string[];
+          p0Broken?: { brokenAnchors?: unknown[]; missingBasisFiles?: unknown[] };
+          p1Drift?: { changedBasisNotes?: unknown[]; unownedSourceFiles?: unknown[] };
+          p2Hygiene?: { fragmentedModules?: unknown[]; oversizedNotes?: unknown[] };
+        };
+        const text = [
+          `Knowledge Drift Severity: ${report.severity ?? 'unknown'}`,
+          `Rules: ${(report.triggeredRules ?? []).join(', ') || '(none)'}`,
+          `P0 brokenAnchors=${report.p0Broken?.brokenAnchors?.length ?? 0}, missingBasis=${report.p0Broken?.missingBasisFiles?.length ?? 0}`,
+          `P1 changedBasis=${report.p1Drift?.changedBasisNotes?.length ?? 0}, unownedFiles=${report.p1Drift?.unownedSourceFiles?.length ?? 0}`,
+          `P2 oversized=${report.p2Hygiene?.oversizedNotes?.length ?? 0}, fragmentedModules=${report.p2Hygiene?.fragmentedModules?.length ?? 0}`,
+        ].join('\n');
+        return [{ type: 'text', text }];
+      },
+    },
+    execute: async (args, exec) => {
+      const root = resolveWorkspaceRoot(exec);
+      const opts: KnowledgeLintOptions = {
+        ...(typeof args['max_note_body_bytes'] === 'number' ? { maxNoteBodyBytes: args['max_note_body_bytes'] } : {}),
+        ...(typeof args['max_module_notes'] === 'number' ? { maxModuleNotes: args['max_module_notes'] } : {}),
+        ...(typeof args['max_module_total_bytes'] === 'number' ? { maxModuleTotalBytes: args['max_module_total_bytes'] } : {}),
+      };
+      const report = await service.lintKnowledge(root, opts, exec.signal);
+      return report as unknown as Record<string, unknown>;
+    },
+  };
+
+  const graphMaintain: DshToolDefinition = {
+    name: 'graph_maintain',
+    description:
+      'Perform schema-validated Scribe maintenance inside .workbench/ only (upsert_architecture, upsert_module, verify_note, archive_note).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['upsert_architecture', 'upsert_module', 'verify_note', 'archive_note'],
+        },
+        architecture: { type: 'object', additionalProperties: true },
+        module: { type: 'object', additionalProperties: true },
+        note_id: { type: 'string' },
+        updated_by: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    execute: async (args, exec) => {
+      const root = resolveWorkspaceRoot(exec);
+      const action = args['action'];
+
+      if (action === 'verify_note') {
+        const noteId = typeof args['note_id'] === 'string' ? args['note_id'].trim() : '';
+        if (!noteId) return { status: 'rejected', reason: 'note_id is required for verify_note' };
+        const updatedBy =
+          typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
+            ? args['updated_by'].trim()
+            : 'scribe';
+        return (await service.verifyNote(root, noteId, { updatedBy })) as unknown as Record<string, unknown>;
+      }
+
+      if (action === 'archive_note') {
+        const noteId = typeof args['note_id'] === 'string' ? args['note_id'].trim() : '';
+        if (!noteId) return { status: 'rejected', reason: 'note_id is required for archive_note' };
+        return (await service.archiveNote(root, noteId)) as unknown as Record<string, unknown>;
+      }
+
+      if (action === 'upsert_architecture') {
+        const arch = args['architecture'] as Partial<ArchitectureFileV1> | undefined;
+        if (!arch || typeof arch !== 'object' || !Array.isArray(arch.modules)) {
+          return { status: 'rejected', reason: 'architecture.modules array is required' };
+        }
+        const normalized: ArchitectureFileV1 = {
+          modules: arch.modules.filter((m): m is string => typeof m === 'string'),
+          crossWorkspace: {
+            dependsOn: Array.isArray(arch.crossWorkspace?.dependsOn) ? arch.crossWorkspace.dependsOn : [],
+            contains: Array.isArray(arch.crossWorkspace?.contains) ? arch.crossWorkspace.contains : [],
+          },
+          ...(arch.baseline ? { baseline: arch.baseline } : {}),
+        };
+        const res = await service.writeArchitecture(root, normalized);
+        return { status: 'updated', ...res };
+      }
+
+      if (action === 'upsert_module') {
+        const mod = args['module'] as Partial<ModuleFileV1> | undefined;
+        if (
+          !mod
+          || typeof mod !== 'object'
+          || typeof mod.id !== 'string'
+          || typeof mod.name !== 'string'
+          || typeof mod.responsibility !== 'string'
+          || !Array.isArray(mod.paths)
+        ) {
+          return { status: 'rejected', reason: 'module.{id,name,responsibility,paths} are required' };
+        }
+        const normalized: ModuleFileV1 = {
+          id: mod.id,
+          name: mod.name,
+          responsibility: mod.responsibility,
+          paths: mod.paths.filter((p): p is string => typeof p === 'string'),
+          interfaces: Array.isArray(mod.interfaces) ? mod.interfaces : [],
+          ...(Array.isArray(mod.contains) ? { contains: mod.contains } : {}),
+          dependsOn: Array.isArray(mod.dependsOn) ? mod.dependsOn : [],
+        };
+        const res = await service.writeModule(root, normalized);
+        return { status: 'updated', ...res };
+      }
+
+      return { status: 'rejected', reason: `unsupported action: ${String(action)}` };
+    },
+  };
+
+  return [graphLint, graphMaintain];
 }

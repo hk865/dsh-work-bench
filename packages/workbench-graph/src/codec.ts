@@ -82,6 +82,9 @@ export const NOTE_KINDS = [
 
 export type NoteKindV1 = (typeof NOTE_KINDS)[number];
 
+/** 语义笔记轻量可信状态：`observed` 表示一线即时记录尚未复核，`verified` 表示已核实对齐。 */
+export type NoteTrustState = 'observed' | 'verified';
+
 export type NoteAnchorV1 =
   | { kind: 'module'; moduleId: string }
   | { kind: 'interface'; moduleId: string; interfaceId: string }
@@ -94,6 +97,14 @@ export interface NoteHeaderV1 {
   topic: string;
   conclusion: string;
   basisFiles: string[];
+  /** 可选轻量可信状态，向后兼容旧版不含该字段的笔记。 */
+  trustState?: NoteTrustState;
+  /** 最近一次编写或核验该笔记的角色/Agent 标识。 */
+  updatedBy?: string;
+  /** 最近一次写入或核验的 ISO 时间戳。 */
+  updatedAt?: string;
+  /** 当新 ADR 决策替代旧决策时指向被替代的 noteId。 */
+  supersedes?: string;
 }
 
 export interface NoteFileV1 extends NoteHeaderV1 {
@@ -434,14 +445,21 @@ function decodeNoteAnchor(value: unknown): NoteAnchorV1 | null {
 }
 
 export function encodeNoteFile(note: NoteHeaderV1 & { body: string }): Uint8Array {
-  const headerJson = canonicalPrettyJson({
+  const payload: { [key: string]: JsonValue } = {
     anchor: note.anchor as unknown as JsonValue,
     extraAnchors: note.extraAnchors as unknown as JsonValue,
     kind: note.kind,
     topic: note.topic,
     conclusion: note.conclusion,
     basisFiles: [...note.basisFiles].sort(compareAscii),
-  });
+  };
+  // 仅当新元数据显式存在时才写入，保证旧格式笔记序列化结果字节级兼容。
+  if (note.trustState !== undefined) payload['trustState'] = note.trustState;
+  if (note.updatedBy !== undefined) payload['updatedBy'] = note.updatedBy;
+  if (note.updatedAt !== undefined) payload['updatedAt'] = note.updatedAt;
+  if (note.supersedes !== undefined) payload['supersedes'] = note.supersedes;
+
+  const headerJson = canonicalPrettyJson(payload);
   const text = `${NOTE_FORMAT_LINE}\n${headerJson}---\n${note.body}`;
   return new TextEncoder().encode(text);
 }
@@ -484,8 +502,15 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
   } catch {
     return `${relPath}: invalid JSON in note header`;
   }
-  if (!isRecord(parsed) || !keysAre(parsed, ['anchor', 'extraAnchors', 'kind', 'topic', 'conclusion', 'basisFiles'])) {
-    return `${relPath}: note header missing required keys`;
+  if (
+    !isRecord(parsed)
+    || !keysAre(
+      parsed,
+      ['anchor', 'extraAnchors', 'kind', 'topic', 'conclusion', 'basisFiles'],
+      ['trustState', 'updatedBy', 'updatedAt', 'supersedes'],
+    )
+  ) {
+    return `${relPath}: note header missing required keys or contains unknown keys`;
   }
   const anchor = decodeNoteAnchor(parsed['anchor']);
   if (!anchor) return `${relPath}: invalid primary anchor`;
@@ -509,6 +534,38 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     return `${relPath}: basisFiles must be valid relative paths`;
   }
 
+  let trustState: NoteTrustState | undefined;
+  if (Object.hasOwn(parsed, 'trustState')) {
+    if (parsed['trustState'] !== 'observed' && parsed['trustState'] !== 'verified') {
+      return `${relPath}: trustState must be "observed" or "verified"`;
+    }
+    trustState = parsed['trustState'];
+  }
+
+  let updatedBy: string | undefined;
+  if (Object.hasOwn(parsed, 'updatedBy')) {
+    if (!isNonEmptyString(parsed['updatedBy'])) {
+      return `${relPath}: updatedBy must be a non-empty string`;
+    }
+    updatedBy = parsed['updatedBy'];
+  }
+
+  let updatedAt: string | undefined;
+  if (Object.hasOwn(parsed, 'updatedAt')) {
+    if (!isNonEmptyString(parsed['updatedAt'])) {
+      return `${relPath}: updatedAt must be a non-empty string`;
+    }
+    updatedAt = parsed['updatedAt'];
+  }
+
+  let supersedes: string | undefined;
+  if (Object.hasOwn(parsed, 'supersedes')) {
+    if (!isNonEmptyString(parsed['supersedes'])) {
+      return `${relPath}: supersedes must be a non-empty string`;
+    }
+    supersedes = parsed['supersedes'];
+  }
+
   return {
     id: parsedPath.noteId,
     bucket: parsedPath.bucket,
@@ -518,6 +575,10 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     topic,
     conclusion,
     basisFiles: [...parsed['basisFiles']],
+    ...(trustState !== undefined ? { trustState } : {}),
+    ...(updatedBy !== undefined ? { updatedBy } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+    ...(supersedes !== undefined ? { supersedes } : {}),
     body,
   };
 }

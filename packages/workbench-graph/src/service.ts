@@ -58,7 +58,20 @@ import {
   type NoteAnchorV1,
   type NoteFileV1,
   type NoteKindV1,
+  type NoteTrustState,
 } from './codec.js';
+import {
+  classifyFragmentedModule,
+  evaluateKnowledgeDrift,
+  type BrokenAnchorIssue,
+  type ChangedBasisIssue,
+  type FlowCoverageSummary,
+  type FragmentedModuleIssue,
+  type KnowledgeDriftReport,
+  type KnowledgeLintOptions,
+  type MissingBasisIssue,
+  type OversizedNoteIssue,
+} from './doc-linter.js';
 import {
   compareFormalObservedGraphs,
   pathOwnershipOf,
@@ -71,7 +84,13 @@ import type { WorkbenchSqlStore } from './schema.js';
 const execFileAsync = promisify(execFile);
 
 export type VerifyState = 'needs_verification' | null;
-export type VerifyReason = 'external_edit' | 'merged' | 'joined_existing_checkout' | null;
+export type VerifyReason =
+  | 'external_edit'
+  | 'merged'
+  | 'joined_existing_checkout'
+  | 'basis_changed'
+  | 'basis_missing'
+  | null;
 export type ReconcileTrigger = 'startup' | 'run_end' | 'joined' | 'line_merged' | 'manual';
 
 export interface KnowledgeFileRow {
@@ -117,6 +136,9 @@ export interface RecordNoteInput {
   conclusion: string;
   body: string;
   basisPaths?: string[];
+  trustState?: NoteTrustState;
+  updatedBy?: string;
+  supersedes?: string;
 }
 
 export interface RecordNoteResult {
@@ -124,6 +146,23 @@ export interface RecordNoteResult {
   path?: string;
   noteId?: string;
   blobSha?: string;
+  verifyState?: VerifyState;
+  verifyReason?: VerifyReason;
+  reason?: string;
+}
+
+export interface VerifyNoteResult {
+  status: 'verified' | 'not_found' | 'rejected';
+  noteId: string;
+  path?: string;
+  blobSha?: string;
+  reason?: string;
+}
+
+export interface ArchiveNoteResult {
+  status: 'archived' | 'not_found' | 'rejected';
+  noteId: string;
+  path?: string;
   reason?: string;
 }
 
@@ -224,7 +263,8 @@ type ExistingKnowledgeRow = {
   write_rev: number;
 };
 
-const CURRENT_CODEC_REV = 2;
+// codec_rev=3 新增 extraAnchors / basisFiles / basisHashes / trustState / bodyBytes 缓存结构。
+const CURRENT_CODEC_REV = 3;
 const KNOWLEDGE_DENIED_PREFIXES = ['.git', '.workbench/local'] as const;
 const MAX_KNOWLEDGE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 16 * 1024;
@@ -400,7 +440,7 @@ function finalizeLookResult(result: GraphLookResult, maxBytes = MAX_OUTPUT_BYTES
     }
   }
 
-  for (const key of ['findings', 'notes', 'symbols', 'modules', 'staleFiles', 'dependencies', 'conflicts', 'issues']) {
+  for (const key of ['findings', 'notes', 'linkedNotes', 'referencedByNotes', 'symbols', 'modules', 'staleFiles', 'dependencies', 'conflicts', 'issues']) {
     if (fits()) break;
     const arr = out.data[key];
     if (Array.isArray(arr) && arr.length > 0) {
@@ -559,6 +599,96 @@ async function writeFileAtomicUnderRoot(root: string, relPath: string, bytes: Ui
     throw error;
   }
   return { realRoot };
+}
+
+interface BasisHashCheckResult {
+  hashes: Record<string, string>;
+  missing: string[];
+}
+
+/** 计算 `basisFiles` 指向的源码或既有文档的 SHA1 内容指纹，用于检测依据漂移与断链。 */
+async function computeBasisHashes(
+  realRoot: string,
+  basisFiles: readonly string[],
+): Promise<BasisHashCheckResult> {
+  const hashes: Record<string, string> = {};
+  const missing: string[] = [];
+  const uniquePaths = [...new Set(basisFiles)].filter(p => isSafeCatalogPath(p));
+  if (uniquePaths.length === 0) {
+    return { hashes, missing };
+  }
+  const boundary = await PathBoundary.create(realRoot, {
+    deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
+    maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
+  });
+  for (const relPath of uniquePaths) {
+    try {
+      const buf = await boundary.readRaw(relPath, MAX_KNOWLEDGE_FILE_BYTES);
+      const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      hashes[relPath] = gitBlobId(bytes, 'sha1');
+    } catch {
+      missing.push(relPath);
+    }
+  }
+  return { hashes, missing };
+}
+
+function buildNoteMeta(
+  decodedNote: NoteFileV1,
+  basisHashes: Record<string, string>,
+): Record<string, unknown> {
+  return {
+    noteId: decodedNote.id,
+    noteKind: decodedNote.kind,
+    anchor: formatAnchorString(decodedNote.anchor),
+    extraAnchors: decodedNote.extraAnchors.map(formatAnchorString),
+    topic: decodedNote.topic,
+    conclusion: decodedNote.conclusion,
+    basisFiles: [...decodedNote.basisFiles],
+    basisHashes,
+    bodyBytes: Buffer.byteLength(decodedNote.body, 'utf8'),
+    ...(decodedNote.trustState !== undefined ? { trustState: decodedNote.trustState } : {}),
+    ...(decodedNote.updatedBy !== undefined ? { updatedBy: decodedNote.updatedBy } : {}),
+    ...(decodedNote.updatedAt !== undefined ? { updatedAt: decodedNote.updatedAt } : {}),
+    ...(decodedNote.supersedes !== undefined ? { supersedes: decodedNote.supersedes } : {}),
+  };
+}
+
+interface IndexedNoteSummary {
+  docId: number;
+  path: string;
+  blobSha: string;
+  noteId: string;
+  kind: NoteKindV1;
+  anchorStr: string;
+  anchor: NoteAnchorV1 | null;
+  extraAnchors: string[];
+  topic: string;
+  conclusion: string;
+  basisFiles: string[];
+  basisHashes: Record<string, string>;
+  trustState?: NoteTrustState;
+  updatedBy?: string;
+  updatedAt?: string;
+  supersedes?: string;
+  bodyBytes: number;
+  verifyState: VerifyState;
+  verifyReason: VerifyReason;
+}
+
+function anchorMatchesModuleId(anchorStr: string, moduleId: string): boolean {
+  return anchorStr === `module:${moduleId}` || anchorStr.startsWith(`interface:${moduleId}/`);
+}
+
+function formatFreshnessBadge(
+  trustState: NoteTrustState | undefined,
+  verifyState: VerifyState,
+  verifyReason: VerifyReason,
+): string {
+  if (verifyState === 'needs_verification') {
+    return `stale:${verifyReason ?? 'needs_verification'}`;
+  }
+  return trustState ?? 'observed';
 }
 
 /**
@@ -1101,10 +1231,21 @@ export class WorkbenchGraphService {
         } else {
           decodedNote = decoded;
           entityId = decoded.id;
-          meta['noteId'] = decoded.id;
-          meta['noteKind'] = decoded.kind;
-          meta['anchor'] = formatAnchorString(decoded.anchor);
-          meta['topic'] = decoded.topic;
+          // 若文件内容未变则沿用已存的 basisHashes 基准；否则按当前磁盘重新采样基准指纹。
+          let basisHashes: Record<string, string> = {};
+          const prevHashes = prevMeta['basisHashes'];
+          if (
+            prev !== undefined
+            && prev.blob_sha === file.blobSha
+            && prevHashes
+            && typeof prevHashes === 'object'
+            && !Array.isArray(prevHashes)
+          ) {
+            basisHashes = { ...(prevHashes as Record<string, string>) };
+          } else if (decoded.basisFiles.length > 0) {
+            basisHashes = (await computeBasisHashes(realRoot, decoded.basisFiles)).hashes;
+          }
+          Object.assign(meta, buildNoteMeta(decoded, basisHashes));
         }
       }
 
@@ -1216,6 +1357,112 @@ export class WorkbenchGraphService {
           }
         }
       });
+    }
+
+    // 针对带 basisFiles 的笔记校验外部源码与老文档指纹，改动或缺失时自动标脏（不改写并发写入的新记录）。
+    const noteRowsForBasisCheck = this.store.db
+      .prepare(
+        `SELECT doc_id, path, verify_state, verify_reason, meta_json, write_rev
+         FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind = 'note'`,
+      )
+      .all(repoKey, lineRef) as Array<{
+        doc_id: number | bigint;
+        path: string;
+        verify_state: VerifyState;
+        verify_reason: VerifyReason;
+        meta_json: string;
+        write_rev: number;
+      }>;
+
+    const allBasisPaths = new Set<string>();
+    const parsedBasisRows: Array<{
+      row: (typeof noteRowsForBasisCheck)[number];
+      basisFiles: string[];
+      basisHashes: Record<string, string>;
+    }> = [];
+    for (const row of noteRowsForBasisCheck) {
+      const meta = parseMetaJson(row.meta_json);
+      if (hasDecodeError(meta)) continue;
+      const basisFiles = Array.isArray(meta['basisFiles'])
+        ? meta['basisFiles'].filter((p): p is string => typeof p === 'string' && isSafeCatalogPath(p))
+        : [];
+      if (basisFiles.length === 0) continue;
+      const rawHashes = meta['basisHashes'];
+      const basisHashes =
+        rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
+          ? (rawHashes as Record<string, string>)
+          : {};
+      for (const bp of basisFiles) allBasisPaths.add(bp);
+      parsedBasisRows.push({ row, basisFiles, basisHashes });
+    }
+
+    if (allBasisPaths.size > 0) {
+      const liveBasis = await computeBasisHashes(realRoot, [...allBasisPaths]);
+      const missingSet = new Set(liveBasis.missing);
+      const pendingBasisUpdates: Array<{
+        docId: number;
+        writeRev: number;
+        path: string;
+        nextState: VerifyState;
+        nextReason: VerifyReason;
+      }> = [];
+
+      for (const item of parsedBasisRows) {
+        const hasMissing = item.basisFiles.some(bp => missingSet.has(bp));
+        const hasChanged =
+          !hasMissing
+          && item.basisFiles.some(bp => {
+            const expected = item.basisHashes[bp];
+            const actual = liveBasis.hashes[bp];
+            return typeof expected === 'string' && actual !== undefined && actual !== expected;
+          });
+
+        let nextState: VerifyState = item.row.verify_state;
+        let nextReason: VerifyReason = item.row.verify_reason;
+        if (hasMissing) {
+          nextState = 'needs_verification';
+          nextReason = 'basis_missing';
+        } else if (hasChanged) {
+          nextState = 'needs_verification';
+          nextReason = 'basis_changed';
+        } else if (
+          item.row.verify_reason === 'basis_changed'
+          || item.row.verify_reason === 'basis_missing'
+        ) {
+          nextState = null;
+          nextReason = null;
+        }
+
+        if (nextState === 'needs_verification') {
+          stalePathsSet.add(item.row.path);
+        } else {
+          stalePathsSet.delete(item.row.path);
+        }
+
+        if (nextState !== item.row.verify_state || nextReason !== item.row.verify_reason) {
+          pendingBasisUpdates.push({
+            docId: Number(item.row.doc_id),
+            writeRev: item.row.write_rev,
+            path: item.row.path,
+            nextState,
+            nextReason,
+          });
+        }
+      }
+
+      if (pendingBasisUpdates.length > 0) {
+        this.store.atomic(() => {
+          const updateStmt = this.store.db.prepare(
+            `UPDATE workbench_knowledge_files
+             SET verify_state = ?, verify_reason = ?, updated_at = ?, write_rev = write_rev + 1
+             WHERE doc_id = ? AND write_rev = ?`,
+          );
+          for (const upd of pendingBasisUpdates) {
+            updateStmt.run(upd.nextState, upd.nextReason, now, upd.docId, upd.writeRev);
+          }
+        });
+      }
     }
 
     const afterKnowledgeAnchor = await captureWorkspaceAnchor(realRoot, 'knowledge', {
@@ -1492,16 +1739,48 @@ export class WorkbenchGraphService {
       }
     }
 
-    const bucket = input.bucket
+    if (input.supersedes !== undefined && (!input.supersedes.trim() || !validateSafeRelativeSegment(input.supersedes.trim()))) {
+      return { status: 'rejected', reason: `invalid supersedes noteId: ${input.supersedes}` };
+    }
+
+    if (input.noteId !== undefined && !validateSafeRelativeSegment(input.noteId)) {
+      return { status: 'rejected', reason: `unsafe noteId: ${input.noteId}` };
+    }
+
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+
+    let bucket = input.bucket
       ? slugify(input.bucket)
       : anchor.kind === 'module' || anchor.kind === 'interface'
         ? slugify(anchor.moduleId)
         : 'files';
 
     const noteId =
-      input.noteId && validateSafeRelativeSegment(input.noteId)
-        ? input.noteId
-        : `${slugify(input.topic)}-${createHash('sha1').update(`${formatAnchorString(anchor)}\0${input.topic}\0${Date.now()}`).digest('hex').slice(0, 8)}`;
+      input.noteId
+      ?? `${slugify(input.topic)}-${createHash('sha1').update(`${formatAnchorString(anchor)}\0${input.topic}\0${Date.now()}`).digest('hex').slice(0, 8)}`;
+
+    // 当传入已有 noteId 原地修订时，默认沿用旧 bucket，防止同一 noteId 分叉写出多份文件。
+    const existingRow = this.store.db
+      .prepare(
+        `SELECT doc_id, path FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id = ?
+         LIMIT 1`,
+      )
+      .get(repoKey, lineRef, noteId) as { doc_id: number | bigint; path: string } | undefined;
+    if (existingRow && !input.bucket) {
+      const parsedExisting = noteRefFromFilePath(existingRow.path);
+      if (parsedExisting) {
+        bucket = parsedExisting.bucket;
+      }
+    }
+
+    const updatedBy = input.updatedBy?.trim() || undefined;
+    const trustState: NoteTrustState | undefined =
+      input.trustState ?? (updatedBy === 'worker' ? 'observed' : undefined);
+    const updatedAt = new Date().toISOString();
+    const supersedes = input.supersedes?.trim() || undefined;
 
     const relPath = `${NOTES_DIRECTORY}/${bucket}/${noteId}.md`;
     const decodedNote: NoteFileV1 = {
@@ -1513,34 +1792,206 @@ export class WorkbenchGraphService {
       topic: input.topic.trim(),
       conclusion: input.conclusion.trim(),
       basisFiles,
+      ...(trustState !== undefined ? { trustState } : {}),
+      ...(updatedBy !== undefined ? { updatedBy } : {}),
+      updatedAt,
+      ...(supersedes !== undefined ? { supersedes } : {}),
       body: input.body,
     };
     const bytes = encodeNoteFile(decodedNote);
+    const basisCheck = await computeBasisHashes(realRoot, basisFiles);
 
-    const { realRoot } = await writeFileAtomicUnderRoot(workspaceRoot, relPath, bytes);
-    const repoKey = repoKeyFor(realRoot);
-    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    await writeFileAtomicUnderRoot(realRoot, relPath, bytes);
     const blobSha = gitBlobId(bytes, 'sha1');
-    const now = new Date().toISOString();
-    const anchorStr = formatAnchorString(anchor);
+    const verifyState: VerifyState = basisCheck.missing.length > 0 ? 'needs_verification' : null;
+    const verifyReason: VerifyReason = basisCheck.missing.length > 0 ? 'basis_missing' : null;
+    const meta = buildNoteMeta(decodedNote, basisCheck.hashes);
 
     this.store.atomic(() => {
+      if (existingRow && existingRow.path !== relPath) {
+        const oldDocId = Number(existingRow.doc_id);
+        this.store.db.prepare('DELETE FROM workbench_notes_fts WHERE rowid = ?').run(oldDocId);
+        this.store.db.prepare('DELETE FROM workbench_knowledge_files WHERE doc_id = ?').run(oldDocId);
+      }
       this.upsertKnowledgeAndSyncFts(
         repoKey,
         lineRef,
         relPath,
         'note',
         blobSha,
-        null,
-        null,
-        { noteId, noteKind: kind, anchor: anchorStr, topic: decodedNote.topic },
+        verifyState,
+        verifyReason,
+        meta,
         noteId,
         decodedNote,
-        now,
+        updatedAt,
       );
     });
 
-    return { status: 'recorded', path: relPath, noteId, blobSha };
+    if (existingRow && existingRow.path !== relPath) {
+      try {
+        const { target } = await resolveContainment(realRoot, existingRow.path);
+        await unlink(target);
+      } catch {
+        // 忽略旧文件清理异常。
+      }
+    }
+
+    this.knowledgeAnchorsByScope.set(
+      `${repoKey}\0${lineRef}`,
+      await captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn }),
+    );
+
+    return {
+      status: 'recorded',
+      path: relPath,
+      noteId,
+      blobSha,
+      verifyState,
+      verifyReason,
+    };
+  }
+
+  /**
+   * 核验笔记与其 `basisFiles` 对齐：若依据文件仍缺失则拒绝清除脏标；否则升级为 `verified` 并刷新指纹。
+   */
+  async verifyNote(
+    workspaceRoot: string,
+    noteId: string,
+    opts: { updatedBy?: string; lineRef?: string } = {},
+  ): Promise<VerifyNoteResult> {
+    const trimmedId = noteId.trim();
+    if (!trimmedId) {
+      return { status: 'rejected', noteId, reason: 'noteId must be non-empty' };
+    }
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+
+    const row = this.store.db
+      .prepare(
+        `SELECT path FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id = ?
+         LIMIT 1`,
+      )
+      .get(repoKey, lineRef, trimmedId) as { path: string } | undefined;
+    if (!row) {
+      return { status: 'not_found', noteId: trimmedId, reason: `note not found: ${trimmedId}` };
+    }
+
+    const boundary = await PathBoundary.create(realRoot, {
+      deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
+      maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
+    });
+    let bytes: Uint8Array;
+    try {
+      const buf = await boundary.readRaw(row.path, MAX_KNOWLEDGE_FILE_BYTES);
+      bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } catch {
+      return { status: 'not_found', noteId: trimmedId, path: row.path, reason: `note file unreadable: ${row.path}` };
+    }
+
+    const decoded = decodeNoteFile(row.path, bytes);
+    if (typeof decoded === 'string') {
+      return { status: 'rejected', noteId: trimmedId, path: row.path, reason: decoded };
+    }
+
+    const basisCheck = await computeBasisHashes(realRoot, decoded.basisFiles);
+    if (basisCheck.missing.length > 0) {
+      return {
+        status: 'rejected',
+        noteId: trimmedId,
+        path: row.path,
+        reason: `missing basis file(s): ${basisCheck.missing.join(', ')}`,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const updatedNote: NoteFileV1 = {
+      ...decoded,
+      trustState: 'verified',
+      updatedBy: opts.updatedBy?.trim() || decoded.updatedBy || 'scribe',
+      updatedAt: now,
+    };
+    const nextBytes = encodeNoteFile(updatedNote);
+    await writeFileAtomicUnderRoot(realRoot, row.path, nextBytes);
+    const blobSha = gitBlobId(nextBytes, 'sha1');
+    const meta = buildNoteMeta(updatedNote, basisCheck.hashes);
+
+    this.store.atomic(() => {
+      this.upsertKnowledgeAndSyncFts(
+        repoKey,
+        lineRef,
+        row.path,
+        'note',
+        blobSha,
+        null,
+        null,
+        meta,
+        trimmedId,
+        updatedNote,
+        now,
+      );
+    });
+    this.knowledgeAnchorsByScope.set(
+      `${repoKey}\0${lineRef}`,
+      await captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn }),
+    );
+
+    return { status: 'verified', noteId: trimmedId, path: row.path, blobSha };
+  }
+
+  /**
+   * 归档删除不再需要的草稿/废弃笔记，同时清理 `.workbench/notes/` 磁盘文件、SQLite 索引与 FTS 记录。
+   */
+  async archiveNote(
+    workspaceRoot: string,
+    noteId: string,
+    opts: { lineRef?: string } = {},
+  ): Promise<ArchiveNoteResult> {
+    const trimmedId = noteId.trim();
+    if (!trimmedId) {
+      return { status: 'rejected', noteId, reason: 'noteId must be non-empty' };
+    }
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+
+    const row = this.store.db
+      .prepare(
+        `SELECT doc_id, path FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id = ?
+         LIMIT 1`,
+      )
+      .get(repoKey, lineRef, trimmedId) as { doc_id: number | bigint; path: string } | undefined;
+    if (!row) {
+      return { status: 'not_found', noteId: trimmedId, reason: `note not found: ${trimmedId}` };
+    }
+    if (!row.path.startsWith(`${NOTES_DIRECTORY}/`)) {
+      return { status: 'rejected', noteId: trimmedId, path: row.path, reason: 'archiveNote only operates inside .workbench/notes/' };
+    }
+
+    const { target } = await resolveContainment(realRoot, row.path);
+    try {
+      await unlink(target);
+    } catch (error) {
+      const code = error && typeof error === 'object' ? (error as { code?: string }).code : undefined;
+      if (code !== 'ENOENT') {
+        throw error;
+      }
+    }
+
+    this.store.atomic(() => {
+      const docId = Number(row.doc_id);
+      this.store.db.prepare('DELETE FROM workbench_notes_fts WHERE rowid = ?').run(docId);
+      this.store.db.prepare('DELETE FROM workbench_knowledge_files WHERE doc_id = ?').run(docId);
+    });
+    this.knowledgeAnchorsByScope.set(
+      `${repoKey}\0${lineRef}`,
+      await captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn }),
+    );
+
+    return { status: 'archived', noteId: trimmedId, path: row.path };
   }
 
   /**
@@ -1934,12 +2385,66 @@ export class WorkbenchGraphService {
       const noteId = trimmed.slice('note:'.length).trim();
       const indexedRows = this.store.db
         .prepare(
-          `SELECT path
+          `SELECT path, verify_state, verify_reason, meta_json
            FROM workbench_knowledge_files
            WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id = ?
            ORDER BY path ASC`,
         )
-        .all(repoKey, lineRef, noteId) as Array<{ path: string }>;
+        .all(repoKey, lineRef, noteId) as Array<{
+          path: string;
+          verify_state: VerifyState;
+          verify_reason: VerifyReason;
+          meta_json: string;
+        }>;
+
+      const formatNoteLookText = async (
+        decoded: NoteFileV1,
+        verifyState: VerifyState,
+        verifyReason: VerifyReason,
+        storedHashes: Record<string, string>,
+      ): Promise<{ text: string; basisStatus: Record<string, 'ok' | 'changed' | 'missing'> }> => {
+        const liveBasis = await computeBasisHashes(realRoot, decoded.basisFiles);
+        const missingSet = new Set(liveBasis.missing);
+        const basisStatus: Record<string, 'ok' | 'changed' | 'missing'> = {};
+        for (const bp of decoded.basisFiles) {
+          if (missingSet.has(bp)) {
+            basisStatus[bp] = 'missing';
+          } else if (
+            typeof storedHashes[bp] === 'string'
+            && liveBasis.hashes[bp] !== undefined
+            && liveBasis.hashes[bp] !== storedHashes[bp]
+          ) {
+            basisStatus[bp] = 'changed';
+          } else {
+            basisStatus[bp] = 'ok';
+          }
+        }
+        const extraStr =
+          decoded.extraAnchors.length > 0
+            ? decoded.extraAnchors.map(formatAnchorString).join(', ')
+            : '(none)';
+        const basisStr =
+          decoded.basisFiles.length > 0
+            ? decoded.basisFiles.map(bp => `${bp} [${basisStatus[bp]}]`).join(', ')
+            : '(none)';
+        const headerLines = [
+          `# Note: ${decoded.topic}`,
+          `- ID: ${decoded.id}`,
+          `- Anchor: ${formatAnchorString(decoded.anchor)}`,
+          `- Extra Anchors: ${extraStr}`,
+          `- Kind: ${decoded.kind}`,
+          `- Freshness: ${formatFreshnessBadge(decoded.trustState, verifyState, verifyReason)}`,
+          ...(decoded.updatedBy || decoded.updatedAt
+            ? [`- Updated: ${decoded.updatedBy ?? 'unknown'} @ ${decoded.updatedAt ?? 'unknown'}`]
+            : []),
+          ...(decoded.supersedes ? [`- Supersedes: note:${decoded.supersedes}`] : []),
+          `- Basis Paths: ${basisStr}`,
+          `- Conclusion: ${decoded.conclusion}`,
+          '',
+          decoded.body,
+        ];
+        return { text: headerLines.join('\n'), basisStatus };
+      };
 
       if (indexedRows.length > 0) {
         const boundary = await PathBoundary.create(realRoot, {
@@ -1952,13 +2457,30 @@ export class WorkbenchGraphService {
             const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
             const decoded = decodeNoteFile(row.path, bytes);
             if (typeof decoded !== 'string') {
-              const text = `# Note: ${decoded.topic}\n- ID: ${decoded.id}\n- Anchor: ${formatAnchorString(decoded.anchor)}\n- Kind: ${decoded.kind}\n- Conclusion: ${decoded.conclusion}\n\n${decoded.body}`;
-              const bounded = truncateMarkdown(text);
+              const rowMeta = parseMetaJson(row.meta_json);
+              const rawHashes = rowMeta['basisHashes'];
+              const storedHashes =
+                rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
+                  ? (rawHashes as Record<string, string>)
+                  : {};
+              const rendered = await formatNoteLookText(
+                decoded,
+                row.verify_state,
+                row.verify_reason,
+                storedHashes,
+              );
+              const bounded = truncateMarkdown(rendered.text);
               return finalizeLookResult({
                 status: 'ready',
                 target,
                 resolvedKind: 'note',
-                data: { path: row.path, note: decoded },
+                data: {
+                  path: row.path,
+                  note: decoded,
+                  verifyState: row.verify_state,
+                  verifyReason: row.verify_reason,
+                  basisStatus: rendered.basisStatus,
+                },
                 summary: bounded.text,
                 truncated: bounded.truncated,
               });
@@ -1987,13 +2509,13 @@ export class WorkbenchGraphService {
           if (file.kind !== 'note') continue;
           const decoded = decodeNoteFile(file.relPath, file.bytes);
           if (typeof decoded !== 'string' && decoded.id === noteId) {
-            const text = `# Note: ${decoded.topic}\n- ID: ${decoded.id}\n- Anchor: ${formatAnchorString(decoded.anchor)}\n- Kind: ${decoded.kind}\n- Conclusion: ${decoded.conclusion}\n\n${decoded.body}`;
-            const bounded = truncateMarkdown(text);
+            const rendered = await formatNoteLookText(decoded, null, null, {});
+            const bounded = truncateMarkdown(rendered.text);
             return finalizeLookResult({
               status: 'ready',
               target,
               resolvedKind: 'note',
-              data: { path: file.relPath, note: decoded },
+              data: { path: file.relPath, note: decoded, basisStatus: rendered.basisStatus },
               summary: bounded.text,
               truncated: bounded.truncated,
             });
@@ -2066,14 +2588,47 @@ export class WorkbenchGraphService {
         });
       }
       const relatedNotes = await this.find(realRoot, `module:${matchedModule.id}`, { kind: 'note', limit: 20, lineRef });
+      const allIndexedNotes = this.listIndexedNotes(repoKey, lineRef);
+      const linkedNotes = allIndexedNotes.filter(
+        note =>
+          anchorMatchesModuleId(note.anchorStr, matchedModule.id)
+          || note.extraAnchors.some(extra => anchorMatchesModuleId(extra, matchedModule.id)),
+      );
+
       const lines = [
         `## Module \`${matchedModule.id}\` (${matchedModule.name})`,
         `- Responsibility: ${matchedModule.responsibility}`,
         `- Paths: ${matchedModule.paths.join(', ') || '(none)'}`,
         `- DependsOn: ${matchedModule.dependsOn.map(d => `${d.to} (${d.reason})`).join('; ') || '(none)'}`,
         `- Interfaces: ${matchedModule.interfaces.map(i => `${i.id}: ${i.paths.join(', ')}`).join('; ') || '(none)'}`,
-        `- Linked notes: ${relatedNotes.hits.length}`,
+        `- Linked notes: ${linkedNotes.length}`,
       ];
+
+      // 按三跳渐进路由卡形式分组渲染决策/老文档指针、动态调用链与一线笔记。
+      const formatModuleNoteCard = (n: IndexedNoteSummary): string => {
+        const viaExtra = !anchorMatchesModuleId(n.anchorStr, matchedModule.id) ? ' via extra_anchor' : '';
+        const nextHops = [n.anchorStr, ...n.extraAnchors].filter(a => !anchorMatchesModuleId(a, matchedModule.id));
+        const basisPart = n.basisFiles.length > 0 ? ` | basis: ${n.basisFiles.join(', ')}` : '';
+        const nextPart = nextHops.length > 0 ? ` | next: ${nextHops.join(', ')}` : '';
+        const badge = formatFreshnessBadge(n.trustState, n.verifyState, n.verifyReason);
+        return `- \`note:${n.noteId}\` [${n.kind}${viaExtra}] ${n.topic}: ${n.conclusion}${basisPart}${nextPart} (${badge})`;
+      };
+
+      const decisions = linkedNotes.filter(n => n.kind === 'decision' || n.kind === 'tradeoff' || n.kind === 'preference');
+      const flows = linkedNotes.filter(n => n.kind === 'flow' || n.kind === 'link');
+      const others = linkedNotes.filter(
+        n => n.kind !== 'decision' && n.kind !== 'tradeoff' && n.kind !== 'preference' && n.kind !== 'flow' && n.kind !== 'link',
+      );
+      if (decisions.length > 0) {
+        lines.push('', '### Decisions & External Docs', ...decisions.slice(0, 12).map(formatModuleNoteCard));
+      }
+      if (flows.length > 0) {
+        lines.push('', '### Dynamic Flows & Links', ...flows.slice(0, 12).map(formatModuleNoteCard));
+      }
+      if (others.length > 0) {
+        lines.push('', '### Notes & Pitfalls', ...others.slice(0, 12).map(formatModuleNoteCard));
+      }
+
       let observed: Partial<Record<'symbols', SymbolQueryResult>> | undefined;
       if (depth >= 2 && matchedModule.paths[0] && matchedModule.paths[0] !== '.') {
         observed = {
@@ -2089,7 +2644,7 @@ export class WorkbenchGraphService {
         status: 'ready',
         target,
         resolvedKind: 'module',
-        data: { module: matchedModule, notes: relatedNotes.hits, ...(observed ? { observed } : {}) },
+        data: { module: matchedModule, notes: relatedNotes.hits, linkedNotes, ...(observed ? { observed } : {}) },
         summary: bounded.text,
         truncated: bounded.truncated,
       });
@@ -2112,6 +2667,13 @@ export class WorkbenchGraphService {
       catalog.modules.map(m => ({ value: m, paths: m.paths })),
     );
     const notes = await this.find(realRoot, filePath, { kind: 'note', limit: 10, lineRef });
+    const fileAnchor = `file:${filePath}`;
+    const referencedByNotes = this.listIndexedNotes(repoKey, lineRef).filter(
+      note =>
+        note.basisFiles.includes(filePath)
+        || note.anchorStr === fileAnchor
+        || note.extraAnchors.includes(fileAnchor),
+    );
     const symbols = await this.getCodeAnalysis().querySymbols(
       realRoot,
       { path: filePath, limit: 30, freshnessMode: mode },
@@ -2130,7 +2692,15 @@ export class WorkbenchGraphService {
       `- Module owner: ${ownerSummary}`,
       `- Symbols (${symbols.items.length}): ${symbols.items.slice(0, 12).map(s => s.name ?? s.expression ?? '').filter(Boolean).join(', ') || '(none)'}`,
       `- Matching notes: ${notes.hits.length}`,
+      `- Referenced by notes (basis/anchor): ${referencedByNotes.length}`,
     ];
+    if (referencedByNotes.length > 0) {
+      lines.push('', '### Reverse-Referenced Notes');
+      for (const n of referencedByNotes.slice(0, 12)) {
+        const badge = formatFreshnessBadge(n.trustState, n.verifyState, n.verifyReason);
+        lines.push(`- \`note:${n.noteId}\` [${n.kind}] @ ${n.anchorStr}: ${n.conclusion} (${badge})`);
+      }
+    }
     const bounded = truncateMarkdown(lines.join('\n'));
     return finalizeLookResult({
       status: 'ready',
@@ -2146,9 +2716,337 @@ export class WorkbenchGraphService {
               : { status: 'none' },
         symbols: symbols.items,
         notes: notes.hits,
+        referencedByNotes,
       },
       summary: bounded.text,
       truncated: bounded.truncated,
+    });
+  }
+
+  private listIndexedNotes(repoKey: string, lineRef: string): IndexedNoteSummary[] {
+    const rows = this.store.db
+      .prepare(
+        `SELECT kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json, kf.entity_id,
+                COALESCE(f.anchor, '') AS fts_anchor,
+                COALESCE(f.topic, '') AS fts_topic,
+                COALESCE(f.conclusion, '') AS fts_conclusion,
+                COALESCE(f.body, '') AS fts_body
+         FROM workbench_knowledge_files kf
+         LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+         WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'
+         ORDER BY kf.path ASC`,
+      )
+      .all(repoKey, lineRef) as Array<{
+        doc_id: number | bigint;
+        path: string;
+        blob_sha: string;
+        verify_state: VerifyState;
+        verify_reason: VerifyReason;
+        meta_json: string;
+        entity_id: string | null;
+        fts_anchor: string;
+        fts_topic: string;
+        fts_conclusion: string;
+        fts_body: string;
+      }>;
+
+    const out: IndexedNoteSummary[] = [];
+    for (const r of rows) {
+      const meta = parseMetaJson(r.meta_json);
+      if (hasDecodeError(meta)) continue;
+      const noteId = r.entity_id ?? noteRefFromFilePath(r.path)?.noteId ?? r.path;
+      const rawKind = meta['noteKind'];
+      const kind: NoteKindV1 = typeof rawKind === 'string' ? (rawKind as NoteKindV1) : 'understanding';
+      const anchorStr = r.fts_anchor || (typeof meta['anchor'] === 'string' ? meta['anchor'] : '');
+      const anchor = parseAnchorString(anchorStr);
+      const extraAnchors = Array.isArray(meta['extraAnchors'])
+        ? meta['extraAnchors'].filter((x): x is string => typeof x === 'string')
+        : [];
+      const topic = r.fts_topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
+      const conclusion = r.fts_conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
+      const basisFiles = Array.isArray(meta['basisFiles'])
+        ? meta['basisFiles'].filter((x): x is string => typeof x === 'string' && isSafeCatalogPath(x))
+        : [];
+      const rawHashes = meta['basisHashes'];
+      const basisHashes =
+        rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
+          ? (rawHashes as Record<string, string>)
+          : {};
+      const rawTrust = meta['trustState'];
+      const trustState: NoteTrustState | undefined =
+        rawTrust === 'observed' || rawTrust === 'verified' ? rawTrust : undefined;
+      const updatedBy = typeof meta['updatedBy'] === 'string' ? meta['updatedBy'] : undefined;
+      const updatedAt = typeof meta['updatedAt'] === 'string' ? meta['updatedAt'] : undefined;
+      const supersedes = typeof meta['supersedes'] === 'string' ? meta['supersedes'] : undefined;
+      const bodyBytes =
+        typeof meta['bodyBytes'] === 'number' && Number.isFinite(meta['bodyBytes'])
+          ? meta['bodyBytes']
+          : Buffer.byteLength(r.fts_body, 'utf8');
+
+      out.push({
+        docId: Number(r.doc_id),
+        path: r.path,
+        blobSha: r.blob_sha,
+        noteId,
+        kind,
+        anchorStr,
+        anchor,
+        extraAnchors,
+        topic,
+        conclusion,
+        basisFiles,
+        basisHashes,
+        ...(trustState !== undefined ? { trustState } : {}),
+        ...(updatedBy !== undefined ? { updatedBy } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+        ...(supersedes !== undefined ? { supersedes } : {}),
+        bodyBytes,
+        verifyState: r.verify_state,
+        verifyReason: r.verify_reason,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 确定性知识库体检（Doc Linter）：输出 P0 硬损坏 / P1 依据漂移 / P2 上下文卫生与切分信号。
+   */
+  async lintKnowledge(
+    workspaceRoot: string,
+    opts: KnowledgeLintOptions = {},
+    signal?: AbortSignal,
+  ): Promise<KnowledgeDriftReport> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    const maxNoteBodyBytes = opts.maxNoteBodyBytes ?? 4096;
+    const maxModuleNotes = opts.maxModuleNotes ?? 8;
+    const maxModuleTotalBytes = opts.maxModuleTotalBytes ?? 8192;
+
+    await this.reconcile(realRoot, { lineRef, trigger: 'manual' }, signal);
+    const catalog = await this.loadArchitecture(realRoot, signal);
+    const anchor = await captureWorkspaceAnchor(realRoot, 'knowledge', { probeFn: this.probeFn, signal });
+    const notes = this.listIndexedNotes(repoKey, lineRef);
+
+    const moduleMap = new Map(catalog.modules.map(m => [m.id, m]));
+    const checkModuleAnchors = catalog.status !== 'missing' || catalog.modules.length > 0;
+    const fileExistsCache = new Map<string, boolean>();
+    const checkWorkspaceFileExists = async (relPath: string): Promise<boolean> => {
+      const cached = fileExistsCache.get(relPath);
+      if (cached !== undefined) return cached;
+      let exists = false;
+      try {
+        const { target } = await resolveContainment(realRoot, relPath);
+        const st = await lstat(target);
+        exists = st.isFile() || st.isDirectory();
+      } catch {
+        exists = false;
+      }
+      fileExistsCache.set(relPath, exists);
+      return exists;
+    };
+
+    const brokenAnchors: BrokenAnchorIssue[] = [];
+    const danglingNoteIds = new Set<string>();
+    const validateOneAnchor = async (note: IndexedNoteSummary, rawAnchor: NoteAnchorV1 | null, rawStr: string): Promise<void> => {
+      if (!rawAnchor) {
+        brokenAnchors.push({ noteId: note.noteId, path: note.path, anchor: rawStr, reason: 'unparseable_anchor' });
+        danglingNoteIds.add(note.noteId);
+        return;
+      }
+      if (rawAnchor.kind === 'module') {
+        if (checkModuleAnchors && !moduleMap.has(rawAnchor.moduleId)) {
+          brokenAnchors.push({
+            noteId: note.noteId,
+            path: note.path,
+            anchor: rawStr,
+            reason: `unknown_module:${rawAnchor.moduleId}`,
+          });
+          danglingNoteIds.add(note.noteId);
+        }
+      } else if (rawAnchor.kind === 'interface') {
+        const mod = moduleMap.get(rawAnchor.moduleId);
+        if (checkModuleAnchors && (!mod || !mod.interfaces.some(i => i.id === rawAnchor.interfaceId))) {
+          brokenAnchors.push({
+            noteId: note.noteId,
+            path: note.path,
+            anchor: rawStr,
+            reason: !mod
+              ? `unknown_module:${rawAnchor.moduleId}`
+              : `unknown_interface:${rawAnchor.moduleId}/${rawAnchor.interfaceId}`,
+          });
+          danglingNoteIds.add(note.noteId);
+        }
+      } else if (rawAnchor.kind === 'file') {
+        const exists = await checkWorkspaceFileExists(rawAnchor.path);
+        if (!exists) {
+          brokenAnchors.push({
+            noteId: note.noteId,
+            path: note.path,
+            anchor: rawStr,
+            reason: `missing_target_file:${rawAnchor.path}`,
+          });
+          danglingNoteIds.add(note.noteId);
+        }
+      }
+    };
+
+    const allBasisPaths = new Set<string>();
+    for (const note of notes) {
+      await validateOneAnchor(note, note.anchor, note.anchorStr);
+      for (const extraStr of note.extraAnchors) {
+        await validateOneAnchor(note, parseAnchorString(extraStr), extraStr);
+      }
+      for (const bp of note.basisFiles) {
+        allBasisPaths.add(bp);
+      }
+    }
+
+    const liveBasis = await computeBasisHashes(realRoot, [...allBasisPaths]);
+    const missingSet = new Set(liveBasis.missing);
+    const missingBasisFiles: MissingBasisIssue[] = [];
+    const changedBasisNotes: ChangedBasisIssue[] = [];
+    const staleBasisNoteIds = new Set<string>();
+
+    for (const note of notes) {
+      let hasMissing = false;
+      for (const bp of note.basisFiles) {
+        if (missingSet.has(bp)) {
+          hasMissing = true;
+          staleBasisNoteIds.add(note.noteId);
+          missingBasisFiles.push({ noteId: note.noteId, path: note.path, missingPath: bp });
+        }
+      }
+      if (!hasMissing && note.basisFiles.length > 0) {
+        const changedPaths = note.basisFiles.filter(bp => {
+          const expected = note.basisHashes[bp];
+          const actual = liveBasis.hashes[bp];
+          return typeof expected === 'string' && actual !== undefined && actual !== expected;
+        });
+        if (changedPaths.length > 0 || note.verifyReason === 'basis_changed') {
+          staleBasisNoteIds.add(note.noteId);
+          changedBasisNotes.push({
+            noteId: note.noteId,
+            path: note.path,
+            kind: note.kind,
+            changedPaths,
+          });
+        }
+      }
+    }
+
+    // 扫描未归属源码文件、新目录以及各模块文件数，支撑 P1 未认领膨胀与 P2 拆分建议。
+    const unownedSourceFiles: string[] = [];
+    const unownedDirSet = new Set<string>();
+    const moduleSourceCounts = new Map<string, number>();
+    if (catalog.modules.length > 0) {
+      try {
+        const graphRes = await this.getCodeAnalysis().captureFileGraph(realRoot, {}, signal);
+        if (graphRes.status === 'ready') {
+          for (const node of graphRes.value.nodes) {
+            if (node.language === 'other' || !isSafeCatalogPath(node.path)) continue;
+            const ownership = pathOwnershipOf(
+              node.path,
+              catalog.modules.map(m => ({ value: m, paths: m.paths })),
+            );
+            if (ownership.status === 'owner') {
+              moduleSourceCounts.set(ownership.owner.id, (moduleSourceCounts.get(ownership.owner.id) ?? 0) + 1);
+            } else if (ownership.status === 'none') {
+              unownedSourceFiles.push(node.path);
+              if (posix.dirname(node.path) !== '.') {
+                unownedDirSet.add(moduleGroupingForPath(node.path).pathPrefix);
+              }
+            }
+          }
+        }
+      } catch {
+        // 代码图扫描不可用时仍保留纯知识目录与 basisHashes 校验。
+      }
+    }
+
+    // P2：超长笔记、模块级碎片堆积与 observed 草稿统计。
+    const oversizedNotes: OversizedNoteIssue[] = [];
+    let unverifiedObservedCount = 0;
+    const notesByModule = new Map<string, IndexedNoteSummary[]>();
+    for (const note of notes) {
+      if (note.bodyBytes > maxNoteBodyBytes) {
+        oversizedNotes.push({
+          noteId: note.noteId,
+          path: note.path,
+          bytes: note.bodyBytes,
+          limitBytes: maxNoteBodyBytes,
+        });
+      }
+      if (note.trustState === 'observed') {
+        unverifiedObservedCount += 1;
+      }
+
+      const linkedModules = new Set<string>();
+      if (note.anchor?.kind === 'module' || note.anchor?.kind === 'interface') {
+        linkedModules.add(note.anchor.moduleId);
+      }
+      for (const extraStr of note.extraAnchors) {
+        const parsed = parseAnchorString(extraStr);
+        if (parsed && (parsed.kind === 'module' || parsed.kind === 'interface')) {
+          linkedModules.add(parsed.moduleId);
+        }
+      }
+      for (const modId of linkedModules) {
+        const list = notesByModule.get(modId) ?? [];
+        list.push(note);
+        notesByModule.set(modId, list);
+      }
+    }
+
+    const fragmentedModules: FragmentedModuleIssue[] = [];
+    for (const [moduleId, modNotes] of notesByModule.entries()) {
+      const totalBytes = modNotes.reduce((sum, n) => sum + n.bodyBytes, 0);
+      if (modNotes.length > maxModuleNotes || totalBytes > maxModuleTotalBytes) {
+        const modFileCount = moduleSourceCounts.get(moduleId) ?? 0;
+        const classification = classifyFragmentedModule(
+          modNotes.map(n => n.basisFiles),
+          modFileCount,
+        );
+        fragmentedModules.push({
+          moduleId,
+          noteCount: modNotes.length,
+          totalBytes,
+          distinctSubdirs: classification.distinctSubdirs,
+          moduleSourceFileCount: modFileCount,
+          suggestion: classification.suggestion,
+        });
+      }
+    }
+
+    const flowAndLinkNotes = notes.filter(n => n.kind === 'flow' || n.kind === 'link');
+    const flowCoverage: FlowCoverageSummary = {
+      totalFlowAndLinkNotes: flowAndLinkNotes.length,
+      verifiedFlowAndLinkNotes: flowAndLinkNotes.filter(
+        n => n.trustState === 'verified' && n.verifyState !== 'needs_verification' && !staleBasisNoteIds.has(n.noteId),
+      ).length,
+      staleFlowAndLinkNotes: flowAndLinkNotes.filter(
+        n => n.verifyState === 'needs_verification' || staleBasisNoteIds.has(n.noteId),
+      ).length,
+      danglingFlowHops: flowAndLinkNotes.filter(n => danglingNoteIds.has(n.noteId)).length,
+    };
+
+    const catalogConflicts =
+      catalog.conflicts.length + (catalog.status === 'invalid' && catalog.conflicts.length === 0 ? 1 : 0);
+
+    return evaluateKnowledgeDrift({
+      anchor,
+      totalNotes: notes.length,
+      catalogConflicts,
+      brokenAnchors,
+      missingBasisFiles,
+      changedBasisNotes,
+      unownedSourceFiles: unownedSourceFiles.sort(),
+      unownedSourceDirs: [...unownedDirSet].sort(),
+      oversizedNotes,
+      fragmentedModules,
+      unverifiedObservedCount,
+      flowCoverage,
+      options: opts,
     });
   }
 
