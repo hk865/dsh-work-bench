@@ -174,9 +174,11 @@ export function compareFormalObservedGraphs(
     }
   }
 
+  // 仅基于运行时非 typeOnly 边检测文件级循环依赖；import type 不构成运行时环。
+  const runtimeEdges = fileGraph.edges.filter(e => !e.typeOnly);
   for (const component of detectModuleCycles(
-    fileGraph.edges.flatMap(e => [e.from, e.to]),
-    fileGraph.edges,
+    runtimeEdges.flatMap(e => [e.from, e.to]),
+    runtimeEdges,
   )) {
     collected.push({
       kind: 'cycle',

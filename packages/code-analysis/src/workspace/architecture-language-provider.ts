@@ -71,8 +71,8 @@ export type ProjectFileGraphNodeV1 = {
  */
 export type ProjectFileGraphV1 = {
   nodes: ProjectFileGraphNodeV1[];
-  /** One row per `(from, to)`; `count` is the number of references between them. */
-  edges: { from: string; to: string; count: number }[];
+  /** One row per `(from, to)`; `count` is the number of references between them; `typeOnly` holds only when every edge is type-only. */
+  edges: { from: string; to: string; count: number; typeOnly?: boolean }[];
   unresolved: { from: string; specifier: string; reason: string | null }[];
   languages: LanguageCoverageV1[];
   complete: boolean;

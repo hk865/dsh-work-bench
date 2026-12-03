@@ -429,16 +429,26 @@ export class CaptureRegistry {
       // The walked TS/JS/JSON paths: module-layer sources and the file-layer `indexed` flag.
       const walked = new Map<string, boolean>();
       for (const file of scan?.files ?? []) if (file.indexed) walked.set(file.path, true);
-      const edges: { from: string; to: string; count: number }[] = [];
-      const edgeByKey = new Map<string, { from: string; to: string; count: number }>();
-      // Self-edges are dropped for every language; one row per (from,to) across providers,
-      // whose `count` adds every reference given for the pair.
-      const addEdge = (from: string, to: string, count = 1): void => {
+      const edges: { from: string; to: string; count: number; typeOnly?: boolean }[] = [];
+      const edgeByKey = new Map<string, { from: string; to: string; count: number; typeOnly?: boolean }>();
+      // 自环丢弃；同一 (from, to) 只要出现任一运行时值引用即升级为非 typeOnly。
+      const addEdge = (from: string, to: string, count = 1, typeOnly = false): void => {
         if (from === to) return;
         const key = from + '\0' + to;
         const edge = edgeByKey.get(key);
-        if (edge !== undefined) { edge.count += count; return; }
-        const created = { from, to, count };
+        if (edge !== undefined) {
+          edge.count += count;
+          if (!typeOnly && edge.typeOnly) {
+            delete edge.typeOnly;
+          }
+          return;
+        }
+        const created: { from: string; to: string; count: number; typeOnly?: boolean } = {
+          from,
+          to,
+          count,
+          ...(typeOnly ? { typeOnly: true } : {}),
+        };
         edgeByKey.set(key, created);
         edges.push(created);
       };
@@ -468,7 +478,7 @@ export class CaptureRegistry {
           if (scan !== undefined) {
             issues.push(...scan.coverage.issues);
             // The scan gives one edge per resolved reference, so each one is one reference.
-            for (const edge of scan.edges) addEdge(edge.from, edge.to);
+            for (const edge of scan.edges) addEdge(edge.from, edge.to, 1, Boolean(edge.typeOnly));
             for (const item of scan.unresolved) addUnresolved(item.from, item.specifier, item.reason);
           }
         } else {

@@ -28,7 +28,8 @@ export type LightScanResult = {
            nonBlankLines: number; indexed: boolean }[];
   references: { path: string; digest: string; line: number; specifier: string;
                 resolution: 'resolved' | 'unknown'; targets: { path: string; digest: string }[] }[];
-  edges: { from: string; to: string }[];
+  /** 仅当同一引用明确为仅类型引入（import type 等）时标注 `typeOnly: true`。 */
+  edges: { from: string; to: string; typeOnly?: boolean }[];
   unresolved: { from: string; specifier: string; reason: string | null; line: number }[];
   coverage: { parsed: number; edges: 'supported' | 'unsupported' | 'failed'; reason: string | null; notes: string[];
               issues: { path: string; kind: 'skipped' | 'failed'; reason: string }[] };
@@ -55,9 +56,239 @@ const JS_WALK_EXTENSIONS = ['js', 'jsx'] as const;
 type MaterialFile = { path: string; content: string; digest: string };
 type WalkedFile = LightScanResult['files'][number];
 type RawReference =
-  | { kind: 'module'; specifier: string; line: number; node: ts.StringLiteralLike }
-  | { kind: 'path'; specifier: string; line: number }
-  | { kind: 'types'; specifier: string; line: number; directive: ts.FileReference };
+  | { kind: 'module'; specifier: string; line: number; node: ts.StringLiteralLike; typeOnly: boolean }
+  | { kind: 'path'; specifier: string; line: number; typeOnly: false }
+  | { kind: 'types'; specifier: string; line: number; directive: ts.FileReference; typeOnly: true };
+
+const WORKSPACE_OUTPUT_DIRS = ['dist', 'build', 'lib', 'out'] as const;
+const TS_TARGET_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.d.mts', '.d.cts'] as const;
+const JS_TARGET_EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs'] as const;
+const EXT_SWAP_SUFFIXES = ['.d.mts', '.d.cts', '.d.ts', '.mjs', '.cjs', '.jsx', '.js', '.mts', '.cts', '.tsx', '.ts'] as const;
+const CONDITION_ORDER = ['import', 'types', 'default', 'require', 'node', 'browser', 'development'] as const;
+
+type WorkspacePkgEntry = { dir: string; pkgJson: Record<string, unknown> };
+
+function collectConditionTargets(value: unknown, out: string[]): void {
+  if (typeof value === 'string') {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectConditionTargets(item, out);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  const rec = value as Record<string, unknown>;
+  for (const key of CONDITION_ORDER) {
+    if (key in rec) collectConditionTargets(rec[key], out);
+  }
+  for (const [key, nested] of Object.entries(rec)) {
+    if (!(CONDITION_ORDER as readonly string[]).includes(key)) {
+      collectConditionTargets(nested, out);
+    }
+  }
+}
+
+function extractExportCandidates(exportsField: unknown, subpath: string): string[] {
+  const candidates: string[] = [];
+  if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+    if (subpath === '.') collectConditionTargets(exportsField, candidates);
+    return candidates;
+  }
+  if (!exportsField || typeof exportsField !== 'object') return candidates;
+  const rec = exportsField as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  const hasSubpathKeys = keys.some(k => k === '.' || k.startsWith('./'));
+  if (!hasSubpathKeys) {
+    if (subpath === '.') collectConditionTargets(rec, candidates);
+    return candidates;
+  }
+  const exactKey = subpath === '.' ? '.' : `./${subpath}`;
+  if (exactKey in rec) {
+    collectConditionTargets(rec[exactKey], candidates);
+  }
+  if (subpath !== '.') {
+    // 支持基础 `./*` 通配导出映射。
+    for (const [pattern, target] of Object.entries(rec)) {
+      const starIdx = pattern.indexOf('*');
+      if (starIdx < 0 || !pattern.startsWith('./')) continue;
+      const prefix = pattern.slice(2, starIdx);
+      const suffix = pattern.slice(starIdx + 1);
+      if (subpath.startsWith(prefix) && subpath.endsWith(suffix) && subpath.length >= prefix.length + suffix.length) {
+        const matched = subpath.slice(prefix.length, subpath.length - suffix.length);
+        const raw: string[] = [];
+        collectConditionTargets(target, raw);
+        for (const item of raw) {
+          candidates.push(item.replace(/\*/g, matched));
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+/**
+ * 基于当前冻结的 `material` 构建 monorepo workspace 子包解析器（零磁盘 I/O）：
+ * 将 `@scope/pkg` 或 `@scope/pkg/sub` 解析为包目录内真实存在的源/声明文件路径。
+ */
+function buildWorkspacePackageResolver(
+  material: ReadonlyMap<string, MaterialFile>,
+  allowJs: boolean,
+): (specifier: string) => string | null {
+  const byName = new Map<string, WorkspacePkgEntry | null>();
+  for (const [relPath, file] of material.entries()) {
+    if (!relPath.endsWith('/package.json')) continue;
+    const segments = relPath.split('/');
+    if (segments.length < 2 || segments.includes('node_modules')) continue;
+    const pkgDir = relPath.slice(0, -'/package.json'.length);
+    if (!pkgDir) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(file.content);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const rawName = (parsed as { name?: unknown }).name;
+    if (typeof rawName !== 'string') continue;
+    const name = rawName.trim();
+    if (!name) continue;
+    // 同名工作区子包存在歧义时显式放弃猜选，保持 null。
+    if (byName.has(name)) {
+      byName.set(name, null);
+    } else {
+      byName.set(name, { dir: pkgDir, pkgJson: parsed as Record<string, unknown> });
+    }
+  }
+
+  if (byName.size === 0) return () => null;
+
+  const pkgNames = [...byName.keys()].sort((a, b) => b.length - a.length);
+  const allowedExts = allowJs ? [...TS_TARGET_EXTENSIONS, ...JS_TARGET_EXTENSIONS] : [...TS_TARGET_EXTENSIONS];
+
+  const isAcceptableTarget = (rel: string): boolean => {
+    if (!material.has(rel)) return false;
+    const ext = extensionOf(rel);
+    if (ext === null) return false;
+    if (JS_EXTENSION.test(rel)) return allowJs;
+    return true;
+  };
+
+  const probeStem = (stemPath: string): string | null => {
+    for (const ext of allowedExts) {
+      const candidate = `${stemPath}${ext}`;
+      if (isAcceptableTarget(candidate)) return candidate;
+    }
+    for (const ext of allowedExts) {
+      const candidate = `${stemPath}/index${ext}`;
+      if (isAcceptableTarget(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const stripSwappableExt = (rel: string): string => {
+    const lower = rel.toLowerCase();
+    for (const suffix of EXT_SWAP_SUFFIXES) {
+      if (lower.endsWith(suffix)) {
+        return rel.slice(0, -suffix.length);
+      }
+    }
+    return rel;
+  };
+
+  const probeCandidate = (pkgDir: string, rawCandidate: string): string | null => {
+    const normalized = posix.normalize(rawCandidate.replace(/\\/g, '/').replace(/^\.\//, ''));
+    if (!normalized || normalized === '.' || normalized.startsWith('/') || normalized.startsWith('..')) {
+      return null;
+    }
+    const cleanRel = normalized.replace(/\/$/, '');
+    // 若 exports 指向产物目录（dist/build/lib/out），优先尝试映射回源码 src/<rest> 再退回产物。
+    const firstSlash = cleanRel.indexOf('/');
+    const headSeg = firstSlash >= 0 ? cleanRel.slice(0, firstSlash) : '';
+    const tailRel = firstSlash >= 0 ? cleanRel.slice(firstSlash + 1) : '';
+    if (tailRel && (WORKSPACE_OUTPUT_DIRS as readonly string[]).includes(headSeg)) {
+      const srcStem = stripSwappableExt(`${pkgDir}/src/${tailRel}`);
+      const fromSrc = probeStem(srcStem);
+      if (fromSrc) return fromSrc;
+
+      const rootStem = stripSwappableExt(`${pkgDir}/${tailRel}`);
+      const fromRoot = probeStem(rootStem);
+      if (fromRoot) return fromRoot;
+    }
+
+    const direct = `${pkgDir}/${cleanRel}`;
+    if (isAcceptableTarget(direct)) return direct;
+    const swapped = probeStem(stripSwappableExt(direct));
+    if (swapped) return swapped;
+    return null;
+  };
+
+  const cache = new Map<string, string | null>();
+
+  return (specifier: string): string | null => {
+    if (!specifier || specifier.startsWith('.') || specifier.startsWith('/') || specifier.startsWith('node:')) {
+      return null;
+    }
+    if (cache.has(specifier)) return cache.get(specifier)!;
+
+    let matchedName: string | null = null;
+    let subpath = '.';
+    for (const name of pkgNames) {
+      if (specifier === name) {
+        matchedName = name;
+        subpath = '.';
+        break;
+      }
+      if (specifier.startsWith(`${name}/`)) {
+        matchedName = name;
+        subpath = specifier.slice(name.length + 1);
+        break;
+      }
+    }
+
+    if (!matchedName) {
+      cache.set(specifier, null);
+      return null;
+    }
+    const entry = byName.get(matchedName) ?? null;
+    if (!entry || (subpath !== '.' && subpath.split('/').some(seg => !seg || seg === '.' || seg === '..'))) {
+      cache.set(specifier, null);
+      return null;
+    }
+
+    const candidates = extractExportCandidates(entry.pkgJson['exports'], subpath);
+    if (subpath === '.') {
+      for (const field of ['module', 'main', 'types', 'typings'] as const) {
+        const val = entry.pkgJson[field];
+        if (typeof val === 'string' && val.trim()) {
+          candidates.push(val.trim());
+        }
+      }
+    }
+
+    let resolved: string | null = null;
+    for (const candidate of candidates) {
+      resolved = probeCandidate(entry.dir, candidate);
+      if (resolved) break;
+    }
+
+    if (!resolved) {
+      if (subpath === '.') {
+        resolved = probeStem(`${entry.dir}/src/index`) ?? probeStem(`${entry.dir}/index`);
+      } else {
+        const cleanSub = stripSwappableExt(subpath);
+        resolved =
+          probeCandidate(entry.dir, `src/${subpath}`) ??
+          probeStem(`${entry.dir}/src/${cleanSub}`) ??
+          probeCandidate(entry.dir, subpath) ??
+          probeStem(`${entry.dir}/${cleanSub}`);
+      }
+    }
+
+    cache.set(specifier, resolved);
+    return resolved;
+  };
+}
 
 const nonBlankLineCount = (content: string) => content.split('\n').filter(line => /\S/.test(line)).length;
 const byteSizeOf = (content: string) => Buffer.byteLength(content);
@@ -103,26 +334,54 @@ function collectReferences(sourceFile: ts.SourceFile, isJs: boolean): RawReferen
   const references: RawReference[] = [];
   const lineOf = (position: number) => sourceFile.getLineAndCharacterOfPosition(position).line + 1;
   const declarationLine = (node: ts.Node) => lineOf(node.getStart(sourceFile));
-  const pushModule = (specifierNode: ts.StringLiteralLike, line: number) =>
-    references.push({ kind: 'module', specifier: specifierNode.text, line, node: specifierNode });
+  const pushModule = (specifierNode: ts.StringLiteralLike, line: number, typeOnly: boolean) =>
+    references.push({ kind: 'module', specifier: specifierNode.text, line, node: specifierNode, typeOnly });
   const stack: ts.Node[] = [sourceFile];
   while (stack.length) {
     const node = stack.pop()!;
-    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-      if (node.moduleSpecifier && stringLike(node.moduleSpecifier)) pushModule(node.moduleSpecifier, declarationLine(node));
+    if (ts.isImportDeclaration(node)) {
+      if (node.moduleSpecifier && stringLike(node.moduleSpecifier)) {
+        // 整条 import type 或具名导入元素全部标为 type 时，判定为仅类型依赖（不形成运行时环）。
+        const clause = node.importClause;
+        const typeOnly = Boolean(
+          clause?.isTypeOnly ||
+          (clause &&
+            !clause.name &&
+            clause.namedBindings &&
+            ts.isNamedImports(clause.namedBindings) &&
+            clause.namedBindings.elements.length > 0 &&
+            clause.namedBindings.elements.every(el => el.isTypeOnly)),
+        );
+        pushModule(node.moduleSpecifier, declarationLine(node), typeOnly);
+      }
+    } else if (ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier && stringLike(node.moduleSpecifier)) {
+        const typeOnly = Boolean(
+          node.isTypeOnly ||
+          (node.exportClause &&
+            ts.isNamedExports(node.exportClause) &&
+            node.exportClause.elements.length > 0 &&
+            node.exportClause.elements.every(el => el.isTypeOnly)),
+        );
+        pushModule(node.moduleSpecifier, declarationLine(node), typeOnly);
+      }
     } else if (ts.isImportEqualsDeclaration(node)) {
       const reference = node.moduleReference;
-      if (ts.isExternalModuleReference(reference) && stringLike(reference.expression)) pushModule(reference.expression, declarationLine(node));
+      if (ts.isExternalModuleReference(reference) && stringLike(reference.expression)) {
+        pushModule(reference.expression, declarationLine(node), Boolean(node.isTypeOnly));
+      }
     } else if (ts.isImportTypeNode(node)) {
       const argument = node.argument;
-      if (ts.isLiteralTypeNode(argument) && stringLike(argument.literal)) pushModule(argument.literal, declarationLine(node));
+      if (ts.isLiteralTypeNode(argument) && stringLike(argument.literal)) {
+        pushModule(argument.literal, declarationLine(node), true);
+      }
     } else if (ts.isCallExpression(node)) {
       const [argument] = node.arguments;
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword && stringLike(argument)) {
-        pushModule(argument, lineOf(node.getStart(sourceFile)));
+        pushModule(argument, lineOf(node.getStart(sourceFile)), false);
       } else if (isJs && ts.isIdentifier(node.expression) && node.expression.text === 'require' &&
           node.arguments.length === 1 && stringLike(argument)) {
-        pushModule(argument, lineOf(node.getStart(sourceFile)));
+        pushModule(argument, lineOf(node.getStart(sourceFile)), false);
       }
     }
     const children: ts.Node[] = [];
@@ -131,10 +390,10 @@ function collectReferences(sourceFile: ts.SourceFile, isJs: boolean): RawReferen
   }
   // Triple-slash directives are not AST nodes; their written string content is the specifier.
   for (const reference of sourceFile.referencedFiles) {
-    references.push({ kind: 'path', specifier: reference.fileName, line: lineOf(reference.pos) });
+    references.push({ kind: 'path', specifier: reference.fileName, line: lineOf(reference.pos), typeOnly: false });
   }
   for (const reference of sourceFile.typeReferenceDirectives) {
-    references.push({ kind: 'types', specifier: reference.fileName, line: lineOf(reference.pos), directive: reference });
+    references.push({ kind: 'types', specifier: reference.fileName, line: lineOf(reference.pos), directive: reference, typeOnly: true });
   }
   return references;
 }
@@ -252,17 +511,27 @@ export async function scanTypeScript(input: LightScanInput): Promise<LightScanRe
     if (target === null || !options.noResolve) return target;
     return rootSet.has(posix.normalize(SOURCE_ROOT + target)) ? target : null;
   };
+  const resolveWorkspacePackage = buildWorkspacePackageResolver(material, allowJs);
 
   const resolveModuleReference = (sourceFile: ts.SourceFile, reference: Extract<RawReference, { kind: 'module' }>): { target: string | null; resolution: 'resolved' | 'unknown' } => {
     const mode = ts.getModeForUsageLocation(sourceFile, reference.node, options);
     const resolved = ts.resolveModuleName(reference.specifier, sourceFile.fileName, options, host, moduleCache, undefined, mode).resolvedModule;
-    if (!resolved) return { target: null, resolution: 'unknown' };
-    const target = relativeOf(resolved.resolvedFileName);
-    if (target === null || !material.has(target)) return { target: null, resolution: 'unknown' };
-    const diagnostic = internal.getResolutionDiagnostic(options, resolved, sourceFile);
-    if (diagnostic) return { target: null, resolution: 'unknown' };
-    const accepted = acceptedTarget(target);
-    return accepted === null ? { target: null, resolution: 'unknown' } : { target: accepted, resolution: 'resolved' };
+    if (resolved) {
+      const target = relativeOf(resolved.resolvedFileName);
+      if (target !== null && material.has(target) && !internal.getResolutionDiagnostic(options, resolved, sourceFile)) {
+        const accepted = acceptedTarget(target);
+        return accepted === null ? { target: null, resolution: 'unknown' } : { target: accepted, resolution: 'resolved' };
+      }
+    }
+    // 常规 TS 模块解析未命中且工作区存在对应内部子包时，按冻结 material 回退解析内部包入口。
+    const wsTarget = resolveWorkspacePackage(reference.specifier);
+    if (wsTarget !== null) {
+      const accepted = acceptedTarget(wsTarget);
+      if (accepted !== null) {
+        return { target: accepted, resolution: 'resolved' };
+      }
+    }
+    return { target: null, resolution: 'unknown' };
   };
 
   const triplePathLoadable = (absolute: string, sourceFile: ts.SourceFile): boolean => {
@@ -376,7 +645,13 @@ export async function scanTypeScript(input: LightScanInput): Promise<LightScanRe
             });
             if (targetFile) {
               targets.push(target!);
-              if (target !== relative) fileEdges.push({ from: relative, to: target! });
+              if (target !== relative) {
+                fileEdges.push({
+                  from: relative,
+                  to: target!,
+                  ...(reference.typeOnly ? { typeOnly: true } : {}),
+                });
+              }
             } else {
               fileUnresolved.push({ from: relative, specifier: reference.specifier, reason: null, line: reference.line });
             }

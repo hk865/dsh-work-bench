@@ -856,3 +856,140 @@ describe('M1 Batch 3 新鲜度策略、写穿控制、失效代次与审阅者�
     }
   });
 });
+
+describe('monorepo 工作区包解析与仅类型引用分类', () => {
+  it('解析 monorepo 子包导入并区分仅类型 import 与运行时边', async () => {
+    const monoRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-mono-'));
+    const svc = new CodeAnalysisService({ pythonPath: '/usr/bin/python3' });
+    try {
+      await runGit(monoRepo, ['init']);
+      await runGit(monoRepo, ['config', 'user.name', 'Test User']);
+      await runGit(monoRepo, ['config', 'user.email', 'test@example.com']);
+
+      await mkdir(join(monoRepo, 'packages/core/src'), { recursive: true });
+      await mkdir(join(monoRepo, 'packages/app/src'), { recursive: true });
+      await mkdir(join(monoRepo, 'packages/types-a/src'), { recursive: true });
+      await mkdir(join(monoRepo, 'packages/types-b/src'), { recursive: true });
+
+      await writeFile(
+        join(monoRepo, 'packages/core/package.json'),
+        JSON.stringify({
+          name: '@acme/core',
+          exports: {
+            '.': { types: './dist/index.d.ts', default: './dist/index.js' },
+            './sub': './dist/sub.js',
+          },
+          main: './dist/index.js',
+        }),
+        'utf8',
+      );
+      await writeFile(join(monoRepo, 'packages/core/src/index.ts'), 'export const CORE_V = 1;\n', 'utf8');
+      await writeFile(join(monoRepo, 'packages/core/src/sub.ts'), 'export const SUB_V = 2;\n', 'utf8');
+
+      await writeFile(
+        join(monoRepo, 'packages/app/package.json'),
+        JSON.stringify({ name: '@acme/app', main: './dist/index.js' }),
+        'utf8',
+      );
+      // 同时包含仅类型 import（指向 sub 与 types-a）及运行时 import（指向 core）。
+      await writeFile(
+        join(monoRepo, 'packages/app/src/index.ts'),
+        [
+          "import { CORE_V } from '@acme/core';",
+          "import type { CoreSub } from '@acme/core/sub';",
+          "export type { CoreSub };",
+          'export const appVal = CORE_V;',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // types-a 与 types-b 互相仅 import type；同时 tests 两端含 mixed（import type + value import）升级为非 typeOnly。
+      await writeFile(
+        join(monoRepo, 'packages/types-a/src/a.ts'),
+        [
+          "import type { BType } from '../../types-b/src/b.js';",
+          'export interface AType { b?: BType; }',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(monoRepo, 'packages/types-b/src/b.ts'),
+        [
+          "import { type AType } from '../../types-a/src/a.js';",
+          'export interface BType { a?: AType; }',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(monoRepo, 'packages/app/src/mixed-source.ts'),
+        [
+          "import type { AType } from '../../types-a/src/a.js';",
+          "import { CORE_V } from '@acme/core';",
+          'export type KeepAType = AType;',
+          'export const mixedCore = CORE_V;',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(monoRepo, 'packages/app/src/mixed-both.ts'),
+        [
+          "import type { CoreSub } from '@acme/core/sub';",
+          "import { SUB_V } from '@acme/core/sub';",
+          'export const bothVal = SUB_V;',
+          'export type BothSub = CoreSub;',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      await runGit(monoRepo, ['add', '.']);
+      await runGit(monoRepo, ['commit', '-m', 'monorepo baseline']);
+
+      const res = await svc.captureFileGraph(monoRepo);
+      expect(res.status).toBe('ready');
+      if (res.status !== 'ready') return;
+
+      const edges = res.value.edges;
+      // 1) @acme/core 运行时入口解析到 packages/core/src/index.ts，且为非 typeOnly。
+      const appToCore = edges.find(
+        e => e.from === 'packages/app/src/index.ts' && e.to === 'packages/core/src/index.ts',
+      );
+      expect(appToCore).toBeDefined();
+      expect(appToCore?.typeOnly).toBeUndefined();
+
+      // 2) @acme/core/sub 仅类型 import 解析到 packages/core/src/sub.ts 且标注 typeOnly: true。
+      const appToSub = edges.find(
+        e => e.from === 'packages/app/src/index.ts' && e.to === 'packages/core/src/sub.ts',
+      );
+      expect(appToSub).toMatchObject({ typeOnly: true });
+
+      // 3) 双向仅 import type 的两文件均标记 typeOnly: true。
+      const aToB = edges.find(
+        e => e.from === 'packages/types-a/src/a.ts' && e.to === 'packages/types-b/src/b.ts',
+      );
+      const bToA = edges.find(
+        e => e.from === 'packages/types-b/src/b.ts' && e.to === 'packages/types-a/src/a.ts',
+      );
+      expect(aToB).toMatchObject({ typeOnly: true });
+      expect(bToA).toMatchObject({ typeOnly: true });
+
+      // 4) 同文件对同一目标既有 import type 又有 value import 时升级为非 typeOnly（count=2）。
+      const mixedBoth = edges.find(
+        e => e.from === 'packages/app/src/mixed-both.ts' && e.to === 'packages/core/src/sub.ts',
+      );
+      expect(mixedBoth).toBeDefined();
+      expect(mixedBoth?.count).toBe(2);
+      expect(mixedBoth?.typeOnly).toBeUndefined();
+
+      // 5) 内部工作区包不应再混入 unresolved 列表。
+      expect(res.value.unresolved.some(u => u.specifier.startsWith('@acme/'))).toBe(false);
+    } finally {
+      await svc.close();
+      await rm(monoRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
+});

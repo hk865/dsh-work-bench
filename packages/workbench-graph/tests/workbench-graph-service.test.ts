@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
-import { CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import { CodeAnalysisService, type ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ReconcileScheduler,
   SqlCodeIndexStore,
   WORKBENCH_SCHEMA_VERSION,
   WorkbenchGraphService,
+  compareFormalObservedGraphs,
   computeKnowledgeDirFingerprint,
   encodeNoteFile,
   ensureWorkbenchSchema,
@@ -966,5 +967,86 @@ describe('M2 Batch 3 Git 探测与 ReconcileScheduler 调度闭环', () => {
     runs[runs.length - 1]!.reject(new Error('boom-reconcile'));
     await expect(failingPromise).rejects.toThrow('boom-reconcile');
     expect(scheduler.getLastError(repoKey, lineRef)).toBe('boom-reconcile');
+  });
+
+  it('仅类型双向引用不误报 cycle，但仍捕获未声明跨模块类型依赖并保留运行时环检测', () => {
+    const modA = {
+      id: 'modA',
+      name: 'Module A',
+      responsibility: 'A',
+      paths: ['packages/a'],
+      interfaces: [],
+      dependsOn: [],
+    };
+    const modB = {
+      id: 'modB',
+      name: 'Module B',
+      responsibility: 'B',
+      paths: ['packages/b'],
+      interfaces: [],
+      dependsOn: [{ to: 'modA', reason: 'declared dep' }],
+    };
+
+    const typeOnlyGraph: ProjectFileGraphV1 = {
+      nodes: [
+        { path: 'packages/a/src/one.ts', digest: '1', byteSize: 10, language: 'typescript', nonBlankLines: 1, indexed: true },
+        { path: 'packages/b/src/two.ts', digest: '2', byteSize: 10, language: 'typescript', nonBlankLines: 1, indexed: true },
+      ],
+      edges: [
+        { from: 'packages/a/src/one.ts', to: 'packages/b/src/two.ts', count: 1, typeOnly: true },
+        { from: 'packages/b/src/two.ts', to: 'packages/a/src/one.ts', count: 1, typeOnly: true },
+      ],
+      unresolved: [],
+      languages: [
+        {
+          language: 'typescript',
+          files: 2,
+          parsed: 2,
+          edges: 'supported',
+          reason: null,
+          notes: [],
+          issues: [],
+          issueCount: 0,
+          complete: true,
+        },
+      ],
+      complete: true,
+      inventory: { source: 'skip_list', reason: null },
+    };
+
+    const typeFindings = compareFormalObservedGraphs(
+      {
+        modules: [modA, modB],
+        dependencies: [{ from: 'modB', to: 'modA', reason: 'declared dep' }],
+        containment: [],
+        requireDag: true,
+      },
+      typeOnlyGraph,
+    );
+    expect(typeFindings.some(f => f.kind === 'cycle')).toBe(false);
+    // modA -> modB 虽是 typeOnly，但跨模块未声明依然必须报 import_undeclared。
+    expect(typeFindings.some(f => f.kind === 'import_undeclared' && f.moduleId === 'modA')).toBe(true);
+
+    // 任意一边转为运行时引用后形成双向运行时边，必须如实报告 proven cycle。
+    const runtimeGraph: ProjectFileGraphV1 = {
+      ...typeOnlyGraph,
+      edges: [
+        { from: 'packages/a/src/one.ts', to: 'packages/b/src/two.ts', count: 1 },
+        { from: 'packages/b/src/two.ts', to: 'packages/a/src/one.ts', count: 1 },
+      ],
+    };
+    const runtimeFindings = compareFormalObservedGraphs(
+      {
+        modules: [modA, modB],
+        dependencies: [
+          { from: 'modA', to: 'modB', reason: 'runtime' },
+          { from: 'modB', to: 'modA', reason: 'runtime' },
+        ],
+        containment: [],
+        requireDag: true,
+      },
+      runtimeGraph,
+    );
+    expect(runtimeFindings.some(f => f.kind === 'cycle' && f.certainty === 'proven')).toBe(true);
   });
 });
