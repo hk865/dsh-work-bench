@@ -60,10 +60,31 @@ interface ToolExecutionLike {
 interface ToolResultLike {
   isError?: boolean;
   error?: unknown;
+  status?: unknown;
+  value?: unknown;
+  result?: unknown;
+  output?: unknown;
 }
 
-/** 独立盲审 Reviewer 禁止调用图谱与笔记写入工具，避免读取假设记忆造成先入为主偏见。 */
-const REVIEWER_FORBIDDEN_TOOLS = new Set(['graph_look', 'graph_find', 'note_record']);
+/** 独立盲审 Reviewer 禁止调用全部 5 个知识图谱与维护工具，避免读取假设记忆或篡改知识库。 */
+const REVIEWER_FORBIDDEN_TOOLS = new Set([
+  'graph_look',
+  'graph_find',
+  'note_record',
+  'graph_lint',
+  'graph_maintain',
+]);
+
+const REVIEWER_SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'shell', 'exec']);
+const WORKBENCH_SHELL_REF_RE = /(?:^|[\s'"`/\\=:])\.workbench(?:$|[\s'"`/\\;:|&)])/;
+
+/** 显式 preset 优先判定 Reviewer 身份，未声明 preset 时再回退 reviewer-* 前缀。 */
+function isReviewerAgent(agent?: ToolExecutionLike['agent']): boolean {
+  if (typeof agent?.preset === 'string' && agent.preset.trim().length > 0) {
+    return agent.preset.trim() === 'dsh-workbench-reviewer';
+  }
+  return typeof agent?.id === 'string' && agent.id.startsWith('reviewer-');
+}
 
 function extractToolCallId(exec: ToolExecutionLike): string | null {
   for (const candidate of [exec.callId, exec.toolCallId, exec.id]) {
@@ -74,10 +95,25 @@ function extractToolCallId(exec: ToolExecutionLike): string | null {
   return null;
 }
 
+function hasRejectedStatus(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const status = (raw as { status?: unknown }).status;
+  return status === 'rejected' || status === 'error' || status === 'failed';
+}
+
 function isErrorToolResult(result: unknown): boolean {
   if (!result || typeof result !== 'object') return false;
   const rec = result as ToolResultLike;
-  return rec.isError === true || (rec.error !== undefined && rec.error !== null);
+  if (rec.isError === true || (rec.error !== undefined && rec.error !== null)) {
+    return true;
+  }
+  // 将 M2/工具适配层返回的结构化业务拒绝映射为失败，纳入 K3 失败观测窗口。
+  return (
+    hasRejectedStatus(rec)
+    || hasRejectedStatus(rec.value)
+    || hasRejectedStatus(rec.result)
+    || hasRejectedStatus(rec.output)
+  );
 }
 
 type PreToolDecisionLike =
@@ -106,10 +142,26 @@ function resolveWorkspaceRoot(
   return process.cwd();
 }
 
-function extractCandidatePath(args: unknown): string | null {
+function extractCandidatePaths(args: unknown): string[] {
+  if (!args || typeof args !== 'object') return [];
+  const rec = args as Record<string, unknown>;
+  const paths: string[] = [];
+  for (const key of ['path', 'file_path', 'filePath', 'target', 'pattern', 'cwd', 'dir', 'directory']) {
+    if (typeof rec[key] === 'string' && rec[key].length > 0) paths.push(rec[key]);
+  }
+  if (Array.isArray(rec['paths'])) {
+    for (const item of rec['paths']) {
+      if (typeof item === 'string' && item.length > 0) paths.push(item);
+    }
+  }
+  return paths;
+}
+
+function extractShellCommandText(args: unknown): string | null {
+  if (typeof args === 'string') return args;
   if (!args || typeof args !== 'object') return null;
   const rec = args as Record<string, unknown>;
-  for (const key of ['path', 'file_path', 'filePath', 'target', 'pattern']) {
+  for (const key of ['command', 'cmd', 'script']) {
     if (typeof rec[key] === 'string' && rec[key].length > 0) return rec[key];
   }
   return null;
@@ -128,6 +180,7 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
 
   let closeSql: () => void = () => undefined;
   let store: WorkbenchSqlStore;
+  let ownsFallbackStore = false;
   if (workbenchGraph && typeof workbenchGraph.getSqlStore === 'function') {
     store = workbenchGraph.getSqlStore();
     ensureWorkbenchSchema(store);
@@ -135,13 +188,35 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     const resolved = resolveSharedSqlStore(ctxLike, config.dbPath ?? ':memory:');
     store = resolved.store;
     closeSql = resolved.close;
+    ownsFallbackStore = resolved.owned;
   }
 
   const service = new QualityGateService({
     store,
+    ownsFallbackStore,
     resolveCodeAnalysis: () => ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
     resolveWorkbenchGraph: () => ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined,
   });
+
+  // 处理插件加载顺序倒挂：quality-gate 先于 workbench-graph 挂载时，待其就绪后将空兜底库重绑为共享库。
+  if (ownsFallbackStore) {
+    ctxLike.inject?.(['workbenchGraph'], childCtx => {
+      const lateGraph = childCtx.get?.('workbenchGraph') as
+        | (WorkbenchGraphService & { getSqlStore?: () => WorkbenchSqlStore })
+        | undefined;
+      if (lateGraph && typeof lateGraph.getSqlStore === 'function') {
+        if (service.rebindSqlStore(lateGraph.getSqlStore())) {
+          const oldClose = closeSql;
+          closeSql = () => undefined;
+          try {
+            oldClose();
+          } catch {
+            // 忽略旧兜底库关闭异常。
+          }
+        }
+      }
+    });
+  }
 
   const reflect = (ctx as unknown as { reflect: { provide(key: string, val: unknown): void } }).reflect;
   reflect.provide('qualityGate', service);
@@ -268,19 +343,29 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     guardedRegistries.add(tools);
     const dispose = tools.guard(exec => {
       const args = exec.arguments ?? exec.args;
-      if (exec.agent?.preset === 'dsh-workbench-reviewer' || exec.agent?.id?.startsWith('reviewer-')) {
+      if (isReviewerAgent(exec.agent)) {
         if (REVIEWER_FORBIDDEN_TOOLS.has(exec.name)) {
           return {
             reason: `Reviewer access denied for memory/graph tool: ${exec.name}`,
             info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
           };
         }
-        const candidatePath = extractCandidatePath(args);
-        if (candidatePath && !service.isReviewerPathAllowed(candidatePath)) {
-          return {
-            reason: `Reviewer access denied for restricted path: ${candidatePath}`,
-            info: { name: 'ReviewerPathDenied', code: 'REVIEWER_PATH_DENIED' },
-          };
+        for (const candidatePath of extractCandidatePaths(args)) {
+          if (!service.isReviewerPathAllowed(candidatePath)) {
+            return {
+              reason: `Reviewer access denied for restricted path: ${candidatePath}`,
+              info: { name: 'ReviewerPathDenied', code: 'REVIEWER_PATH_DENIED' },
+            };
+          }
+        }
+        if (REVIEWER_SHELL_TOOLS.has(exec.name)) {
+          const cmdText = extractShellCommandText(args);
+          if (cmdText && WORKBENCH_SHELL_REF_RE.test(cmdText)) {
+            return {
+              reason: 'Reviewer access denied for restricted knowledge directory command',
+              info: { name: 'ReviewerPathDenied', code: 'REVIEWER_PATH_DENIED' },
+            };
+          }
         }
       }
 

@@ -7,6 +7,7 @@ import type { CoreCallContext } from './contracts/core/call-context.js';
 import { messageOf } from './contracts/error-message.js';
 import type { WorkspaceRef } from './contracts/ledger.js';
 import { PathBoundary } from './path-boundary.js';
+import { withinKnowledgeDirectory } from './contracts/knowledge.js';
 import type { ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
 import {
   DEFAULT_MAX_RECORD_BYTES,
@@ -81,6 +82,8 @@ export type SymbolQueryOptions = {
   offset?: number;
   /** 单次查询可覆写新鲜度策略（例如独立审阅者强制 strict）。 */
   freshnessMode?: FreshnessMode;
+  /** 独立盲审启用时拒绝并过滤 `.workbench/` 目录结果。 */
+  excludeKnowledgeDir?: boolean;
 };
 
 export type SymbolQueryResult = {
@@ -111,6 +114,8 @@ export type WorkspaceDiffOptions = {
   includeDuplicates?: boolean;
   maxBytes?: number;
   freshnessMode?: FreshnessMode;
+  /** 独立盲审启用时隐藏 `.workbench/` 知识目录变更与重复候选。 */
+  excludeKnowledgeDir?: boolean;
 };
 
 export type WorkspaceDiffChange = GitWorkingTreeChange & {
@@ -678,6 +683,7 @@ export class CodeAnalysisService {
       inventoryTruncated = listed.truncated;
       const matchingPaths = listed.paths
         .filter(p => p.endsWith('.py') || p.endsWith('.pyi'))
+        .filter(p => !opts.excludeKnowledgeDir || !withinKnowledgeDirectory(p))
         .filter(p => !opts.prefix || p === opts.prefix || p.startsWith(opts.prefix + '/'));
       totalCandidateFiles = matchingPaths.length;
       targetPaths = matchingPaths.slice(0, PYTHON_MAX_FILES);
@@ -889,6 +895,26 @@ export class CodeAnalysisService {
     const offset = Math.max(0, opts.offset ?? 0);
     const freshnessMode: FreshnessMode = opts.freshnessMode ?? this.options.freshnessMode ?? 'hybrid';
 
+    if (opts.excludeKnowledgeDir) {
+      const normalizeArg = (raw: string | undefined): string =>
+        raw ? posix.normalize(raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')) : '';
+      const normPath = normalizeArg(opts.path);
+      const normPrefix = normalizeArg(opts.prefix);
+      if ((normPath && withinKnowledgeDirectory(normPath)) || (normPrefix && withinKnowledgeDirectory(normPrefix))) {
+        return {
+          status: 'rejected',
+          language,
+          operation,
+          complete: false,
+          hasMore: false,
+          nextOffset: null,
+          totalMatched: 0,
+          items: [],
+          reason: 'path excluded for blind reviewer',
+        };
+      }
+    }
+
     if (language === 'python' && operation === 'symbols') {
       return this.queryPythonSymbolsFallback(entry, ctx, opts, limit, offset, freshnessMode);
     }
@@ -939,6 +965,7 @@ export class CodeAnalysisService {
         engine = cppRes.engine;
         for (const row of cppRes.results) {
           const compact = mapCppRowToCompactHit(row, opts.path ?? '');
+          if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(compact.path)) continue;
           if (matchesSubstring(compact, opts.query)) {
             mappedMatched.push(compact);
           }
@@ -1063,6 +1090,7 @@ export class CodeAnalysisService {
         pagesComplete = pagesComplete && pageRes.value.complete;
         for (const item of pageRes.value.items) {
           const compact = toCompactHit(item);
+          if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(compact.path)) continue;
           if (matchesSubstring(compact, opts.query)) {
             collected.push(compact);
           }
@@ -1224,7 +1252,10 @@ export class CodeAnalysisService {
     }
 
     const comparison = compareRes.value as GitWorkingTreeComparison;
-    const rawChanges = comparison.changes;
+    // 独立盲审模式下先过滤 .workbench/ 路径，再计算未提交行数统计与摘要，防止泄露知识正文/路径。
+    const rawChanges = opts.excludeKnowledgeDir
+      ? comparison.changes.filter(ch => !withinKnowledgeDirectory(ch.path))
+      : comparison.changes;
     const changedPaths = rawChanges.map(c => c.path).slice(0, UNCOMMITTED_FILES_MAX_PATHS);
     const lineStats = new Map<string, { added: number; deleted: number } | null>();
 
@@ -1246,7 +1277,16 @@ export class CodeAnalysisService {
       ...ch,
       ...(lineStats.has(ch.path) ? { lines: lineStats.get(ch.path) ?? null } : {}),
     }));
-    const duplicates = comparison.duplicates ?? null;
+    const rawDuplicates = comparison.duplicates ?? null;
+    const duplicates: DuplicateReportV1 | null =
+      rawDuplicates && opts.excludeKnowledgeDir
+        ? {
+            ...rawDuplicates,
+            candidates: rawDuplicates.candidates.filter(
+              c => !withinKnowledgeDirectory(c.first.path) && !withinKnowledgeDirectory(c.second.path),
+            ),
+          }
+        : rawDuplicates;
     const { summary, truncated } = formatDiffSummary(baseCommit, changes, duplicates, maxBytes);
 
     return {

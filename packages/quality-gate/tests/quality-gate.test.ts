@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import * as workbenchGraphPlugin from '@dsh-workbench/workbench-graph';
 import {
   captureWorkspaceAnchor,
   wrapDatabaseSync,
@@ -50,7 +51,11 @@ describe('@dsh-workbench/quality-gate', () => {
     expect(unknownCallKindOf('read')).toBe('read_only');
     expect(unknownCallKindOf('code_symbols')).toBe('read_only');
     expect(unknownCallKindOf('graph_look')).toBe('read_only');
+    expect(unknownCallKindOf('graph_lint')).toBe('read_only');
     expect(unknownCallKindOf('note_record')).toBe('platform');
+    expect(unknownCallKindOf('graph_maintain')).toBe('platform');
+    expect(containedByHostStop('graph_lint')).toBe(true);
+    expect(containedByHostStop('graph_maintain')).toBe(true);
     expect(unknownCallKindOf('edit')).toBe('file_edit');
     expect(unknownCallKindOf('write')).toBe('file_edit');
     expect(unknownCallKindOf('bash')).toBe('process');
@@ -700,7 +705,8 @@ describe('@dsh-workbench/quality-gate', () => {
     });
 
     try {
-      for (const forbidden of ['graph_look', 'graph_find', 'note_record']) {
+      // Reviewer tools.guard 封锁全部 5 个 M2 图谱/维护工具，以及 paths/cwd/bash 中的 .workbench 路径。
+      for (const forbidden of ['graph_look', 'graph_find', 'note_record', 'graph_lint', 'graph_maintain']) {
         const blocked = guards
           .map(fn =>
             fn({
@@ -712,6 +718,34 @@ describe('@dsh-workbench/quality-gate', () => {
           .find(Boolean) as { info?: { code?: string } } | undefined;
         expect(blocked?.info?.code).toBe('REVIEWER_TOOL_DENIED');
       }
+
+      for (const pathCall of [
+        { name: 'read', arguments: { paths: ['src/a.ts', '.workbench/notes/sentinel/secret.md'] } },
+        { name: 'grep', arguments: { cwd: '.workbench/notes', query: 'secret' } },
+        { name: 'bash', arguments: { command: 'cat .workbench/notes/sentinel/secret.md' } },
+      ]) {
+        const blocked = guards
+          .map(fn =>
+            fn({
+              ...pathCall,
+              agent: { id: 'reviewer-main', preset: 'dsh-workbench-reviewer' },
+            }),
+          )
+          .find(Boolean) as { info?: { code?: string } } | undefined;
+        expect(blocked?.info?.code).toBe('REVIEWER_PATH_DENIED');
+      }
+
+      // 显式非 reviewer preset 优先于 reviewer-* ID 前缀，不应误触发 Reviewer 禁令。
+      const nonReviewerAllowed = guards
+        .map(fn =>
+          fn({
+            name: 'graph_look',
+            arguments: {},
+            agent: { id: 'reviewer-named-scribe', preset: 'dsh-workbench-scribe' },
+          }),
+        )
+        .find(Boolean);
+      expect(nonReviewerAllowed).toBeUndefined();
 
       const wf = (ctx as unknown as {
         waterfall: (event: string, exec: unknown, next: () => Promise<{ kind: string }>) => Promise<{ kind: string }>;
@@ -798,8 +832,87 @@ describe('@dsh-workbench/quality-gate', () => {
       );
       expect(afterRotateDecision.kind).toBe('deny');
       expect(ctx.qualityGate.getLatestGateRun('K3-3')?.k3Effects).toBe('unknown');
+
+      // 4) 同窗口即使存在一次干净 read，只要后续出现结构化 { status: 'rejected' } 返回，K3 仍须记为 unknown 并阻断放行。
+      await wf(
+        'tools/pre-execute',
+        {
+          id: 'c-clean-before-rej',
+          name: 'read',
+          arguments: { path: 'src/a.ts' },
+          agent: { id: 'worker-K3-4' },
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      emit(
+        'tools/result',
+        { id: 'c-clean-before-rej', name: 'read', arguments: { path: 'src/a.ts' }, agent: { id: 'worker-K3-4' } },
+        { isError: false },
+      );
+      await wf(
+        'tools/pre-execute',
+        {
+          id: 'c-rejected',
+          name: 'note_record',
+          arguments: { note_id: 'n1' },
+          agent: { id: 'worker-K3-4' },
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      emit(
+        'tools/result',
+        { id: 'c-rejected', name: 'note_record', arguments: { note_id: 'n1' }, agent: { id: 'worker-K3-4' } },
+        { status: 'rejected', reason: 'stale write_rev' },
+      );
+      const rejectedDecision = await wf(
+        'tools/pre-execute',
+        {
+          name: 'bash',
+          arguments: { command: 'gh pr create --title rejected-k3' },
+          agent: { id: 'worker-K3-4' },
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'allow' }),
+      );
+      expect(rejectedDecision.kind).toBe('deny');
+      expect(ctx.qualityGate.getLatestGateRun('K3-4')?.k3Effects).toBe('unknown');
     } finally {
       await fork.dispose();
+    }
+  });
+
+  it('qualityGate 先于 workbenchGraph 加载时，待图服务就绪后自动重绑至同一共享 SQLite 存储', async () => {
+    const ctx = new Context();
+    const gateFork = await ctx.plugin(qualityGatePlugin, {
+      maxRetries: 2,
+      commands: ['node -e "process.exit(0)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+      defaultWorkspaceRoot: workspace,
+    });
+    const graphFork = await ctx.plugin(workbenchGraphPlugin, {
+      dbPath: ':memory:',
+      registerTools: false,
+    });
+
+    try {
+      // 等待 Cordis inject(['workbenchGraph']) 完成回调。
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const sharedStore = ctx.workbenchGraph.getSqlStore();
+      expect(ctx.qualityGate.getSqlStore()).toBe(sharedStore);
+
+      await ctx.qualityGate.evaluatePrePrGate({
+        ticketId: 'T-REBIND-1',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(0)"'],
+      });
+      const row = sharedStore.db
+        .prepare('SELECT ticket_id FROM workbench_gate_runs WHERE ticket_id = ?')
+        .get('T-REBIND-1') as { ticket_id?: string } | undefined;
+      expect(row?.ticket_id).toBe('T-REBIND-1');
+    } finally {
+      await gateFork.dispose();
+      await graphFork.dispose();
     }
   });
 });

@@ -69,6 +69,7 @@ export const UNKNOWN_CALL_KIND_TABLE: readonly UnknownCallKindEntry[] = Object.f
     'workspace_diff',
     'graph_look',
     'graph_find',
+    'graph_lint',
     'check',
     'list_files',
     'search',
@@ -87,6 +88,7 @@ export const UNKNOWN_CALL_KIND_TABLE: readonly UnknownCallKindEntry[] = Object.f
   // Row 2: Platform / Workbench record-keeping & orchestrator coordination tools.
   ...[
     'note_record',
+    'graph_maintain',
     'skill',
     'todo_write',
     'job_kill',

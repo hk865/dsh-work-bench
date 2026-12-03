@@ -76,7 +76,8 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     description: 'Maintains .workbench/ architecture, modules, and notes, and reconciles staleness.',
     order: 94,
     roleKind: 'scribe',
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find', 'note_record'],
+    // 书记专有 9 项工具预算（补齐 graph_lint / graph_maintain 按需巡检与全量替换维护能力）。
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find', 'note_record', 'graph_lint', 'graph_maintain'],
     hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
     defaultContextSlices: ['stale_knowledge', 'notes_digest', 'architecture_summary'],

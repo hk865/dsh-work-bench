@@ -131,6 +131,8 @@ export interface GateRunRecord {
 
 export interface QualityGateServiceOptions {
   store?: WorkbenchSqlStore;
+  /** 标记当前 store 是否为兜底独立库；允许后续挂载 workbenchGraph 时安全重绑共享库。 */
+  ownsFallbackStore?: boolean;
   resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
   invokeReviewer?: ReviewerJudgePort;
@@ -257,8 +259,10 @@ function parseStoredOutcomes(raw: unknown): GraderOutcome[] {
  * M3 pre-PR deterministic quality gate service backed by `workbench_gate_runs`.
  */
 export class QualityGateService {
-  private readonly store: WorkbenchSqlStore;
-  private readonly closeOwnedStore: (() => void) | null;
+  private store: WorkbenchSqlStore;
+  private ownsFallbackStore: boolean;
+  private closed = false;
+  private closeOwnedStore: (() => void) | null;
   private readonly resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   private readonly resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
   private readonly invokeReviewer?: ReviewerJudgePort;
@@ -273,17 +277,47 @@ export class QualityGateService {
     this.probeFn = options.probeFn;
     if (options.store) {
       this.store = options.store;
+      this.ownsFallbackStore = Boolean(options.ownsFallbackStore);
       this.closeOwnedStore = null;
       ensureWorkbenchSchema(this.store);
     } else {
       const standalone = createStandaloneSqlStore(':memory:');
       this.store = standalone;
+      this.ownsFallbackStore = true;
       this.closeOwnedStore = () => standalone.close();
     }
   }
 
   getSqlStore(): WorkbenchSqlStore {
     return this.store;
+  }
+
+  /** 若当前仍处于未写入门禁记录的兜底独立库状态，则安全重绑至共享 SQLite 存储。 */
+  rebindSqlStore(nextStore: WorkbenchSqlStore): boolean {
+    if (this.closed || !this.ownsFallbackStore) {
+      return false;
+    }
+    if (this.store === nextStore) {
+      this.ownsFallbackStore = false;
+      return true;
+    }
+    const row = this.store.db
+      .prepare('SELECT COUNT(*) AS cnt FROM workbench_gate_runs')
+      .get() as { cnt?: number } | undefined;
+    if ((row?.cnt ?? 0) > 0) {
+      return false;
+    }
+    ensureWorkbenchSchema(nextStore);
+    const oldClose = this.closeOwnedStore;
+    this.store = nextStore;
+    this.ownsFallbackStore = false;
+    this.closeOwnedStore = null;
+    try {
+      oldClose?.();
+    } catch {
+      // 忽略旧兜底库关闭异常。
+    }
+    return true;
   }
 
   /** 注册可插拔不变量检查器并返回注销函数；同一 key 重新注册会覆盖旧检查器。 */
@@ -848,6 +882,9 @@ export class QualityGateService {
   }
 
   close(): void {
-    this.closeOwnedStore?.();
+    this.closed = true;
+    const closeFn = this.closeOwnedStore;
+    this.closeOwnedStore = null;
+    closeFn?.();
   }
 }

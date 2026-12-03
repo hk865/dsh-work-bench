@@ -47,6 +47,15 @@ describe('@dsh-workbench/roles-epic', () => {
     expect(reviewer.communicationPolicy.notifyChannel).toBe('folded_notify');
     expect(reviewer.systemPromptRole).toContain('.workbench/');
 
+    // 书记应保有完整的 9 项工具（含按需巡检与全量替换维护工具）及对应 SKILL 指引。
+    const scribe = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-scribe')!;
+    expect(scribe.allowTools).toHaveLength(9);
+    expect(scribe.allowTools).toContain('graph_lint');
+    expect(scribe.allowTools).toContain('graph_maintain');
+    const scribeSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe');
+    expect(scribeSkill?.content).toContain('graph_lint');
+    expect(scribeSkill?.content).toContain('graph_maintain');
+
     for (const nonRevId of ['dsh-workbench-secretary', 'dsh-workbench-advisor', 'dsh-workbench-scribe']) {
       const p = WORKBENCH_ROLE_PRESETS.find(x => x.id === nonRevId)!;
       expect(p.communicationPolicy.canRequestHumanDecision).toBe(true);

@@ -83,4 +83,73 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     expect((diffResult['changes'] as Array<{ path: string }>).some(c => c.path === 'src/index.ts')).toBe(true);
     expect(diffTool.output.render({}, diffResult)[0]?.text).toContain('src/index.ts');
   }, 20_000);
+
+  it('独立盲审 Reviewer 的 workspace_diff 与 code_symbols 严格过滤并拒绝 .workbench/ 哨兵内容', async () => {
+    const sentinelMarker = 'SENTINEL_SECRET_MARKER_9F3A7C';
+    await mkdir(join(repo, '.workbench/notes/sentinel'), { recursive: true });
+    await writeFile(
+      join(repo, '.workbench/notes/sentinel/secret.md'),
+      `# note\n${sentinelMarker}_BASELINE\n`,
+      'utf8',
+    );
+    await writeFile(
+      join(repo, '.workbench/notes/sentinel/hidden.ts'),
+      `export const ${sentinelMarker}_SYM = "${sentinelMarker}_LITERAL";\n`,
+      'utf8',
+    );
+    await execFileAsync('git', ['add', '.'], { cwd: repo });
+    await execFileAsync('git', ['commit', '-m', 'add sentinel knowledge files'], { cwd: repo });
+
+    // 修改源码与 .workbench 哨兵笔记，构造未提交差异。
+    await writeFile(join(repo, 'src/index.ts'), 'export function greet(name: string): string { return `hi! ${name}`; }\n', 'utf8');
+    await writeFile(
+      join(repo, '.workbench/notes/sentinel/secret.md'),
+      `# note\n${sentinelMarker}_MODIFIED\n`,
+      'utf8',
+    );
+
+    const workerTools: DshToolDefinition[] = [];
+    const reviewerTools: DshToolDefinition[] = [];
+    const emitCreated = (ctx as unknown as { emit(event: string, payload: unknown): void }).emit.bind(ctx);
+
+    emitCreated('agent/created', {
+      agent: {
+        id: 'worker-1',
+        preset: 'worker',
+        session: { header: { cwd: repo } },
+        ctx: { tools: { register: (tool: DshToolDefinition) => { workerTools.push(tool); return () => undefined; } } },
+      },
+    });
+    emitCreated('agent/created', {
+      agent: {
+        id: 'reviewer-1',
+        preset: 'dsh-workbench-reviewer',
+        session: { header: { cwd: repo } },
+        ctx: { tools: { register: (tool: DshToolDefinition) => { reviewerTools.push(tool); return () => undefined; } } },
+      },
+    });
+
+    const ac = new AbortController();
+    const revDiff = reviewerTools.find(t => t.name === 'workspace_diff')!;
+    const revDiffRes = await revDiff.execute({}, { signal: ac.signal });
+    expect(revDiffRes['status']).toBe('ready');
+    const revChanges = revDiffRes['changes'] as Array<{ path: string }>;
+    expect(revChanges.some(c => c.path === 'src/index.ts')).toBe(true);
+    expect(revChanges.some(c => c.path.startsWith('.workbench'))).toBe(false);
+    expect(JSON.stringify(revDiffRes)).not.toContain('.workbench');
+    expect(JSON.stringify(revDiffRes)).not.toContain(sentinelMarker);
+
+    const revSym = reviewerTools.find(t => t.name === 'code_symbols')!;
+    const revSymExplicit = await revSym.execute({ path: '.workbench/notes/sentinel/hidden.ts' }, { signal: ac.signal });
+    expect(revSymExplicit['status']).toBe('rejected');
+
+    const revSymPrefix = await revSym.execute({ prefix: '.workbench' }, { signal: ac.signal });
+    expect(revSymPrefix['status']).toBe('rejected');
+
+    // 普通 Worker 不受 Reviewer 限制，workspace_diff 仍正常运行并返回更改清单。
+    const workerDiff = workerTools.find(t => t.name === 'workspace_diff')!;
+    const workerDiffRes = await workerDiff.execute({}, { signal: ac.signal });
+    expect(workerDiffRes['status']).toBe('ready');
+    expect((workerDiffRes['changes'] as Array<{ path: string }>).some(c => c.path === '.workbench/notes/sentinel/secret.md')).toBe(true);
+  }, 20_000);
 });
