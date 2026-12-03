@@ -514,4 +514,261 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     expect(settingsBody.status).toBe('ready');
     expect(settingsBody.value.workspaces).toHaveLength(1);
   });
+
+  it('串联 M2 架构分层细化/语义联系与 M3 全量任务状态/语义明细到 M4 HTTP 路由', async () => {
+    const repoDir = await initTempGitRepo();
+    cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+
+    await mkdir(path.join(repoDir, 'src/core/parser'), { recursive: true });
+    await mkdir(path.join(repoDir, 'src/core/runtime'), { recursive: true });
+    await writeFile(path.join(repoDir, 'src/core/parser/index.ts'), 'export function parseNode() { return 1; }\n', 'utf8');
+    await writeFile(path.join(repoDir, 'src/core/parser/tokens.ts'), 'export const TOKENS = ["a"];\n', 'utf8');
+    await writeFile(
+      path.join(repoDir, 'src/core/runtime/index.ts'),
+      "import { parseNode } from '../parser/index.js';\nexport function runPlan() { return parseNode(); }\n",
+      'utf8',
+    );
+    await writeFile(path.join(repoDir, 'src/core/runtime/state.ts'), 'export function getState() { return "ok"; }\n', 'utf8');
+    await runGit(repoDir, 'add', '.');
+    await runGit(repoDir, 'commit', '-m', 'nested modules');
+
+    const store = createStandaloneSqlStore(':memory:');
+    ensureWorkbenchSchema(store);
+    cleanups.push(async () => store.close());
+
+    const codeAnalysis = new CodeAnalysisService({ resolveCodeIndexStore: () => undefined });
+    const workbenchGraph = new WorkbenchGraphService({
+      store,
+      resolveCodeAnalysis: () => codeAnalysis,
+    });
+    const qualityGate = new QualityGateService({
+      store,
+      resolveCodeAnalysis: () => codeAnalysis,
+      resolveWorkbenchGraph: () => workbenchGraph,
+    });
+    let rolesEpic!: RolesEpicService;
+    const mockCtx = {
+      get: (k: string) => (k === 'workbenchGraph' ? workbenchGraph : undefined),
+      reflect: {
+        provide: (k: string, v: unknown) => {
+          if (k === 'rolesEpic') rolesEpic = v as RolesEpicService;
+        },
+      },
+      effect: (fn: () => void) => {
+        cleanups.push(async () => fn());
+        return () => undefined;
+      },
+      on: () => () => undefined,
+    };
+    applyRolesEpic(mockCtx as never, { defaultPlanOnly: true });
+
+    cleanups.push(() => workbenchGraph.close());
+    cleanups.push(async () => qualityGate.close());
+    cleanups.push(() => codeAnalysis.close());
+
+    await workbenchGraph.bootstrapArchitecture(repoDir, { force: true });
+    await workbenchGraph.reconcile(repoDir, { trigger: 'manual' });
+
+    // 写入 link 与 flow 结构化语义笔记。
+    const linkRec = await workbenchGraph.recordNote(repoDir, {
+      noteId: 'link-handler-engine',
+      kind: 'link',
+      anchor: 'file:src/api/handler.ts',
+      extraAnchors: ['file:src/core/engine.ts'],
+      basisPaths: ['src/api/handler.ts', 'src/core/engine.ts'],
+      topic: '请求处理调用核心计算',
+      conclusion: 'handle 通过 computeScore 执行业务计算',
+      body: 'relation: calls\nfrom_symbol: handle\nto_symbol: computeScore\n',
+    });
+    expect(linkRec.status).toBe('recorded');
+
+    const flowRec = await workbenchGraph.recordNote(repoDir, {
+      noteId: 'flow-api-compute',
+      kind: 'flow',
+      anchor: 'file:src/api/handler.ts',
+      extraAnchors: ['file:src/core/engine.ts'],
+      basisPaths: ['src/api/handler.ts', 'src/core/engine.ts'],
+      topic: '端到端请求计算链',
+      conclusion: '从 API 入口进入核心得分引擎',
+      body: 'steps: link-handler-engine\n',
+    });
+    expect(flowRec.status).toBe('recorded');
+
+    // 创建涵盖全部 9 种节点状态与 5 种处置语义的 Epic。
+    const epic = rolesEpic.createEpic({
+      repoKey: repoDir,
+      title: '全状态与语义展示验收',
+      objective: '验证 14 种图标状态、任务语义详情与架构下钻',
+      phases: [{ id: 'p-main', title: '全量状态阶段', order: 1 }],
+      nodes: [
+        { id: 't-done', phaseId: 'p-main', title: '已完成任务', description: '已完成详细实现语义', acceptanceCriteria: ['单测通过'], assigneeRole: 'worker', moduleId: 'core' },
+        { id: 't-active', phaseId: 'p-main', title: '运行中任务', assigneeRole: 'worker', moduleId: 'core' },
+        { id: 't-verifying', phaseId: 'p-main', title: '验收中任务', assigneeRole: 'reviewer', statusReason: '正在核验变更测试' },
+        { id: 't-ready', phaseId: 'p-main', title: '可领取任务', assigneeRole: 'worker', statusReason: '前置依赖已就绪' },
+        { id: 't-pending', phaseId: 'p-main', title: '排队等待任务', dependsOn: ['t-ready'], assigneeRole: 'worker' },
+        { id: 't-blocked', phaseId: 'p-main', title: '被阻塞任务', assigneeRole: 'worker', claimPaths: ['src/core/engine.ts'] },
+        { id: 't-paused', phaseId: 'p-main', title: '人工已暂停任务', assigneeRole: 'worker' },
+        { id: 't-decide', phaseId: 'p-main', title: '待人工决策任务', assigneeRole: 'advisor' },
+        {
+          id: 't-failed',
+          phaseId: 'p-main',
+          title: '失败任务',
+          assigneeRole: 'worker',
+          claimPaths: ['src/api/handler.ts'],
+          attempts: [
+            {
+              runId: 'run-fail-1',
+              attempt: 1,
+              sessionId: 'sess-w1',
+              startedAt: new Date(Date.now() - 60_000).toISOString(),
+              finishedAt: new Date(Date.now() - 10_000).toISOString(),
+              status: 'failed',
+              summary: '断言 exit code 1',
+            },
+          ],
+        },
+        { id: 't-future', phaseId: 'p-main', title: '未来规划任务', disposition: 'future_intent', assigneeRole: 'worker' },
+        { id: 't-deferred', phaseId: 'p-main', title: '已延后任务', disposition: 'deferred', dispositionReason: '放到下一阶段迭代', assigneeRole: 'worker' },
+        { id: 't-cancelled', phaseId: 'p-main', title: '已取消任务', disposition: 'cancelled', dispositionReason: '需求收敛移除', assigneeRole: 'worker' },
+        { id: 't-superseded', phaseId: 'p-main', title: '已替代任务', disposition: 'superseded', replacedByTaskId: 't-done', dispositionReason: '由 t-done 替代', assigneeRole: 'worker' },
+      ],
+      mode: 'execute',
+    });
+
+    rolesEpic.updateNodeStatus(epic.id, 't-done', 'done');
+    rolesEpic.updateNodeStatus(epic.id, 't-active', 'active');
+    rolesEpic.updateNodeStatus(epic.id, 't-verifying', 'verifying', { statusReason: '运行测试门禁' });
+    rolesEpic.updateNodeStatus(epic.id, 't-ready', 'ready');
+    rolesEpic.updateNodeStatus(epic.id, 't-blocked', 'blocked', { statusReason: '缺少外部环境变量' });
+    rolesEpic.updateNodeStatus(epic.id, 't-paused', 'paused', { statusReason: '人工暂停排查冲突' });
+    rolesEpic.updateNodeStatus(epic.id, 't-decide', 'awaiting_decision', { statusReason: '需确认 API 兼容策略' });
+    rolesEpic.updateNodeStatus(epic.id, 't-failed', 'failed', { statusReason: '单测断言失败' });
+
+    await workbenchGraph.reconcile(repoDir, { trigger: 'manual' });
+
+    const srv = await startStandaloneWorkbenchServer({
+      workspaces: [{ projectId: 'proj-sem', workspaceId: 'main', root: repoDir }],
+      codeAnalysis,
+      workbenchGraph,
+      rolesEpic,
+      qualityGate,
+    });
+    cleanups.push(() => srv.close());
+
+    const origin = `http://127.0.0.1:${srv.port}`;
+    const scope = { projectId: 'proj-sem', workspaceId: 'main' };
+    const callPost = async <T>(route: string, input: unknown): Promise<{ status: string; value?: T }> => {
+      const r = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PLATFORM_TOKEN_HEADER]: srv.token },
+        body: JSON.stringify({ scope, input }),
+      });
+      return (await r.json()) as { status: string; value?: T };
+    };
+    const callWrite = async <T>(route: string, input: unknown): Promise<{ status: string; value?: T }> => {
+      const r = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PLATFORM_TOKEN_HEADER]: srv.token },
+        body: JSON.stringify({ scope, request: { input, meta: { requestId: 'req-deepen', expected: [] } } }),
+      });
+      return (await r.json()) as { status: string; value?: T };
+    };
+
+    // 1. 触发 workspaces/exploration/deepen 并断言二层子模块 + 接口分组
+    const deepenRes = await callWrite('workspaces/exploration/deepen', { workspace: scope });
+    expect(deepenRes.status).toBe('committed');
+
+    const archRead = await callPost<{
+      catalog: {
+        catalog: {
+          modules: Array<{ ref: { moduleId: string }; interfaces: unknown[] }>;
+          containment: { parentOf: Array<{ parent: { moduleId: string }; child: { moduleId: string } }> };
+        };
+      };
+    }>('architecture/read', {});
+    expect(archRead.value!.catalog.catalog.containment.parentOf.length).toBeGreaterThanOrEqual(2);
+    expect(archRead.value!.catalog.catalog.modules.some((m) => m.ref.moduleId.endsWith('--parser') && m.interfaces.length >= 1)).toBe(true);
+
+    // 2. 验证语义联系与执行流程 + 修改文件后核对失效检测
+    const linksRes = await callPost<{ items: Array<{ noteId: string; version: number; verification: { status: string }; currentEligible: boolean }> }>(
+      'architecture/semantic-links',
+      {},
+    );
+    expect(linksRes.value!.items).toHaveLength(1);
+    expect(linksRes.value!.items[0]!.verification.status).toBe('verified');
+    expect(linksRes.value!.items[0]!.currentEligible).toBe(true);
+
+    const flowsRes = await callPost<{ items: Array<{ noteId: string; steps: unknown[]; gapsAfter: number[]; currentEligible: boolean }> }>(
+      'architecture/semantic-flows',
+      {},
+    );
+    expect(flowsRes.value!.items).toHaveLength(1);
+    expect(flowsRes.value!.items[0]!.gapsAfter).toEqual([]);
+    expect(flowsRes.value!.items[0]!.currentEligible).toBe(true);
+
+    await writeFile(
+      path.join(repoDir, 'src/core/engine.ts'),
+      'export function computeScore(x: number): number {\n  return x * 3;\n}\n',
+      'utf8',
+    );
+    const checkRes = await callPost<{ items: Array<{ noteId: string; verification: { status: string; reason?: string } | null }> }>(
+      'architecture/semantic-links/check',
+      { items: [{ noteId: 'link-handler-engine', version: linksRes.value!.items[0]!.version }] },
+    );
+    expect(checkRes.value!.items[0]!.verification?.status).toBe('unchecked');
+
+    // 3. 验证全量节点状态、处置语义、assignments 语义与 graph/detail 历史/异常/注记
+    const tasksRes = await callPost<{
+      plan: { assignments?: Array<{ taskId: string; instruction: string }> };
+      tasks: Array<{
+        definition: { taskId: string; executionIntent: string; disposition: string };
+        effectivePhase: string;
+        disposition: string;
+        eligibility: { eligible: boolean };
+        phaseCause?: { code: string };
+        dispositionChange?: { replacedByTaskId: string | null };
+      }>;
+    }>('tasks/query', { goalRef: { projectId: 'proj-sem', goalId: epic.id } });
+
+    const byId = new Map(tasksRes.value!.tasks.map((t) => [t.definition.taskId, t]));
+    expect(byId.get('t-verifying')?.effectivePhase).toBe('verifying');
+    expect(byId.get('t-verifying')?.phaseCause?.code).toBe('verification_running');
+    expect(byId.get('t-ready')?.eligibility.eligible).toBe(true);
+    expect(byId.get('t-blocked')?.effectivePhase).toBe('blocked');
+    expect(byId.get('t-blocked')?.phaseCause).toBeUndefined();
+    expect(byId.get('t-paused')?.effectivePhase).toBe('blocked');
+    expect(byId.get('t-paused')?.phaseCause?.code).toBe('paused_interrupted');
+    expect(byId.get('t-decide')?.effectivePhase).toBe('blocked');
+    expect(byId.get('t-decide')?.phaseCause?.code).toBe('run_outcome_unknown');
+    expect(byId.get('t-future')?.definition.executionIntent).toBe('plan_only');
+    expect(byId.get('t-deferred')?.disposition).toBe('deferred');
+    expect(byId.get('t-cancelled')?.disposition).toBe('cancelled');
+    expect(byId.get('t-superseded')?.disposition).toBe('superseded');
+    expect(byId.get('t-superseded')?.dispositionChange?.replacedByTaskId).toBe('t-done');
+    expect(tasksRes.value!.plan.assignments?.some((a) => a.taskId === 't-done' && a.instruction.includes('已完成详细实现语义') && a.instruction.includes('单测通过'))).toBe(true);
+
+    const execDetail = await callPost<{ items: Array<{ runRef: { runId: string }; revision: number; problem: string | null }> }>('graph/detail', {
+      goalRef: { projectId: 'proj-sem', goalId: epic.id },
+      node: { kind: 'task', ref: { taskId: 't-failed' } },
+      section: 'executions',
+    });
+    expect(execDetail.value!.items).toHaveLength(1);
+    expect(execDetail.value!.items[0]!.runRef.runId).toBe('run-fail-1');
+    expect(execDetail.value!.items[0]!.problem).toContain('断言 exit code 1');
+
+    const anomDetail = await callPost<{ items: Array<{ problem: string | null }> }>('graph/detail', {
+      goalRef: { projectId: 'proj-sem', goalId: epic.id },
+      node: { kind: 'task', ref: { taskId: 't-failed' } },
+      section: 'anomalies',
+    });
+    expect(anomDetail.value!.items.length).toBeGreaterThanOrEqual(1);
+
+    const summaryDetail = await callPost<{ notes: { status: string; items: Array<{ noteId: string }> } }>('graph/detail', {
+      goalRef: { projectId: 'proj-sem', goalId: epic.id },
+      node: { kind: 'task', ref: { taskId: 't-done' } },
+      section: 'summary',
+    });
+    expect(summaryDetail.value!.notes.status).toBe('available');
+    expect(summaryDetail.value!.notes.items.length).toBeGreaterThanOrEqual(1);
+  });
 });

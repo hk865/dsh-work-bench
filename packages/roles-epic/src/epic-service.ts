@@ -8,7 +8,18 @@ import {
 
 export type EpicStatus = 'draft' | 'awaiting_confirm' | 'active' | 'done' | 'cancelled';
 export type EpicMode = 'plan_only' | 'execute';
-export type EpicNodeStatus = 'pending' | 'ready' | 'active' | 'done' | 'failed' | 'blocked';
+export type EpicNodeStatus =
+  | 'pending'
+  | 'ready'
+  | 'active'
+  | 'verifying'
+  | 'awaiting_decision'
+  | 'paused'
+  | 'done'
+  | 'failed'
+  | 'blocked';
+/** 节点正交处置状态（与执行阶段 `status` 正交）：支持未来意图、延后、取消或被后续节点替代。 */
+export type EpicNodeDisposition = 'active' | 'future_intent' | 'deferred' | 'cancelled' | 'superseded';
 export type EpicNodeRunOutcome = 'passed' | 'retry' | 'failed' | 'escalated' | 'cancelled';
 
 /** Epic 阶段定义：支持将长程 DAG 分组为有序阶段（Phase）。 */
@@ -55,6 +66,10 @@ export interface EpicNodeInput {
   assigneeRole?: RoleKind;
   dependsOn?: readonly string[];
   status?: EpicNodeStatus;
+  disposition?: EpicNodeDisposition;
+  dispositionReason?: string;
+  replacedByTaskId?: string | null;
+  statusReason?: string;
   ticketId?: string | null;
   sessionId?: string | null;
   lineRef?: string;
@@ -75,6 +90,10 @@ export interface EpicDagNode {
   assigneeRole?: RoleKind;
   dependsOn: string[];
   status: EpicNodeStatus;
+  disposition?: EpicNodeDisposition;
+  dispositionReason?: string;
+  replacedByTaskId?: string | null;
+  statusReason?: string;
   ticketId: string | null;
   sessionId?: string | null;
   lineRef?: string;
@@ -194,10 +213,33 @@ const VALID_NODE_STATUSES = new Set<EpicNodeStatus>([
   'pending',
   'ready',
   'active',
+  'verifying',
+  'awaiting_decision',
+  'paused',
   'done',
   'failed',
   'blocked',
 ]);
+
+const VALID_NODE_DISPOSITIONS = new Set<EpicNodeDisposition>([
+  'active',
+  'future_intent',
+  'deferred',
+  'cancelled',
+  'superseded',
+]);
+
+function isDispositionDropped(disposition: EpicNodeDisposition | undefined): boolean {
+  return disposition === 'deferred' || disposition === 'cancelled' || disposition === 'superseded';
+}
+
+function areAllRunnableNodesDone(nodes: readonly EpicDagNode[]): boolean {
+  return nodes.every(
+    node =>
+      isDispositionDropped(node.disposition)
+      || (node.disposition !== 'future_intent' && node.status === 'done'),
+  );
+}
 
 function normalizePathsList(paths: readonly string[] | undefined): string[] | undefined {
   if (!paths || paths.length === 0) return undefined;
@@ -254,6 +296,11 @@ function validateDag(
       throw new Error(`Invalid node status "${String(status)}" for node "${id}"`);
     }
 
+    const disposition: EpicNodeDisposition | undefined = raw.disposition;
+    if (disposition !== undefined && !VALID_NODE_DISPOSITIONS.has(disposition)) {
+      throw new Error(`Invalid node disposition "${String(disposition)}" for node "${id}"`);
+    }
+
     const phaseId = raw.phaseId?.trim() || undefined;
     if (phaseId && phaseIds && !phaseIds.has(phaseId)) {
       throw new Error(`Epic node "${id}" references missing phaseId "${phaseId}"`);
@@ -275,6 +322,10 @@ function validateDag(
       ...(raw.assigneeRole !== undefined ? { assigneeRole: raw.assigneeRole } : {}),
       dependsOn: [...new Set<string>(raw.dependsOn ?? [])],
       status,
+      ...(disposition !== undefined ? { disposition } : {}),
+      ...(raw.dispositionReason !== undefined ? { dispositionReason: raw.dispositionReason } : {}),
+      ...(raw.replacedByTaskId !== undefined ? { replacedByTaskId: raw.replacedByTaskId } : {}),
+      ...(raw.statusReason !== undefined ? { statusReason: raw.statusReason } : {}),
       ticketId: raw.ticketId ?? null,
       ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
       ...(raw.lineRef?.trim() ? { lineRef: raw.lineRef.trim() } : {}),
@@ -599,6 +650,10 @@ export class EpicDagService {
           return {
             ...candidate,
             status: candidate.status ?? prev.status,
+            disposition: candidate.disposition ?? prev.disposition,
+            dispositionReason: candidate.dispositionReason ?? prev.dispositionReason,
+            replacedByTaskId: candidate.replacedByTaskId !== undefined ? candidate.replacedByTaskId : prev.replacedByTaskId,
+            statusReason: candidate.statusReason ?? prev.statusReason,
             ticketId: candidate.ticketId !== undefined ? candidate.ticketId : prev.ticketId,
             sessionId: candidate.sessionId !== undefined ? candidate.sessionId : prev.sessionId,
             attempts: candidate.attempts ?? prev.attempts,
@@ -636,7 +691,7 @@ export class EpicDagService {
         },
       ].slice(-20);
 
-      const allDone = nextNodes.every(n => n.status === 'done');
+      const allDone = areAllRunnableNodesDone(nextNodes);
       const nextStatus: EpicStatus =
         allDone && existing.mode === 'execute'
           ? 'done'
@@ -706,11 +761,15 @@ export class EpicDagService {
     epicId: string,
     nodeId: string,
     status: EpicNodeStatus,
-    ticketId?: string | null,
+    ticketIdOrOpts?: string | null | { ticketId?: string | null; statusReason?: string },
   ): EpicRecord {
     if (!VALID_NODE_STATUSES.has(status)) {
       throw new Error(`Invalid node status: ${String(status)}`);
     }
+    const opts =
+      ticketIdOrOpts !== undefined && ticketIdOrOpts !== null && typeof ticketIdOrOpts === 'object'
+        ? ticketIdOrOpts
+        : { ticketId: ticketIdOrOpts };
     return this.store.atomic(() => {
       const existing = this.getEpic(epicId);
       if (!existing) throw new Error(`Epic not found: ${epicId}`);
@@ -725,14 +784,15 @@ export class EpicDagService {
         return {
           ...node,
           status,
-          ...(ticketId !== undefined ? { ticketId } : {}),
+          ...(opts.ticketId !== undefined ? { ticketId: opts.ticketId } : {}),
+          ...(opts.statusReason !== undefined ? { statusReason: opts.statusReason } : {}),
         };
       });
       if (!found) {
         throw new Error(`Node "${nodeId}" not found in epic "${epicId}"`);
       }
 
-      const allDone = updatedNodes.every(node => node.status === 'done');
+      const allDone = areAllRunnableNodesDone(updatedNodes);
       const nextEpicStatus: EpicStatus = allDone
         ? 'done'
         : existing.status === 'done'
@@ -744,6 +804,66 @@ export class EpicDagService {
         ...existing,
         status: nextEpicStatus,
         nodes: updatedNodes,
+        updatedAt: now,
+      };
+
+      this.store.db
+        .prepare('UPDATE workbench_epics SET status = ?, dag_json = ?, updated_at = ? WHERE id = ?')
+        .run(nextEpicStatus, serializeDagPayload(updated), now, epicId);
+
+      return updated;
+    });
+  }
+
+  /**
+   * 变更单个节点的正交处置状态（`active` / `future_intent` / `deferred` / `cancelled` / `superseded`）。
+   * 仅更新 `StoredDagEnvelopeV2` `dag_json` 与 `revision`，不修改 SQLite 6 表结构。
+   */
+  setNodeDisposition(
+    epicId: string,
+    nodeId: string,
+    disposition: EpicNodeDisposition,
+    options?: { reason?: string; replacedByTaskId?: string | null },
+  ): EpicRecord {
+    if (!VALID_NODE_DISPOSITIONS.has(disposition)) {
+      throw new Error(`Invalid node disposition: ${String(disposition)}`);
+    }
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) throw new Error(`Epic not found: ${epicId}`);
+      if (existing.status === 'cancelled') {
+        throw new Error(`Cannot update cancelled epic: ${epicId}`);
+      }
+
+      let found = false;
+      const updatedNodes = existing.nodes.map(node => {
+        if (node.id !== nodeId) return node;
+        found = true;
+        return {
+          ...node,
+          disposition,
+          ...(options?.reason !== undefined ? { dispositionReason: options.reason } : {}),
+          ...(options?.replacedByTaskId !== undefined ? { replacedByTaskId: options.replacedByTaskId } : {}),
+        };
+      });
+      if (!found) {
+        throw new Error(`Node "${nodeId}" not found in epic "${epicId}"`);
+      }
+
+      const now = new Date().toISOString();
+      const nextRevision = (existing.revision ?? 1) + 1;
+      const allDone = areAllRunnableNodesDone(updatedNodes);
+      const nextEpicStatus: EpicStatus = allDone && existing.mode === 'execute'
+        ? 'done'
+        : existing.status === 'done' && !allDone
+          ? 'active'
+          : existing.status;
+
+      const updated: EpicRecord = {
+        ...existing,
+        status: nextEpicStatus,
+        nodes: updatedNodes,
+        revision: nextRevision,
         updatedAt: now,
       };
 
@@ -890,7 +1010,7 @@ export class EpicDagService {
         throw new Error(`Run "${runId}" not found on node "${nodeId}" in epic "${epicId}"`);
       }
 
-      const allDone = updatedNodes.every(n => n.status === 'done');
+      const allDone = areAllRunnableNodesDone(updatedNodes);
       const nextEpicStatus: EpicStatus = allDone
         ? 'done'
         : existing.status === 'done'
@@ -958,7 +1078,7 @@ export class EpicDagService {
     return null;
   }
 
-  /** 返回上游依赖已全部 `done`、可以启动的 `pending` 节点（区别于 Worker 自报交付态 `ready`）。 */
+  /** 返回上游依赖已全部完成（或已延后/取消/替代）、且自身处于 `active` 处置状态的待运行 `pending` 节点。 */
   getRunnableNodes(epicId: string): EpicDagNode[] {
     const epic = this.getEpic(epicId);
     if (!epic) throw new Error(`Epic not found: ${epicId}`);
@@ -966,8 +1086,12 @@ export class EpicDagService {
     const byId = new Map(epic.nodes.map(node => [node.id, node]));
     return epic.nodes.filter(
       node =>
-        node.status === 'pending'
-        && node.dependsOn.every(depId => byId.get(depId)?.status === 'done'),
+        (node.disposition ?? 'active') === 'active'
+        && node.status === 'pending'
+        && node.dependsOn.every(depId => {
+          const dep = byId.get(depId);
+          return dep ? dep.status === 'done' || isDispositionDropped(dep.disposition) : false;
+        }),
     );
   }
 

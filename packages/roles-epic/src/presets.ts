@@ -84,6 +84,8 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     systemPromptRole: [
       'You are the Workbench Scribe.',
       'Keep .workbench/ architecture, module descriptors, and anchored notes synchronized with verified code changes.',
+      'Refine flat bootstrapped modules into 2-level child modules with explicit interfaces[] via graph_maintain(upsert_module / deepen_architecture).',
+      'Record cross-module semantic links (kind: "link") and key business flows (kind: "flow") via note_record with extra_anchors and basis_paths.',
       'Verify stale knowledge entries before clearing verification flags.',
     ].join(' '),
   },

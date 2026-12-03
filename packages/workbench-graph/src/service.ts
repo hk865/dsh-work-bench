@@ -57,6 +57,7 @@ import {
   type ArchitectureFileV1,
   type KnowledgeConflictV1,
   type ModuleFileV1,
+  type ModuleInterfaceV1,
   type NoteAnchorV1,
   type NoteFileV1,
   type NoteKindV1,
@@ -284,6 +285,76 @@ export interface BootstrapArchitectureResult {
   filesWritten: string[];
 }
 
+export interface DeepenArchitectureOptions {
+  moduleId?: string;
+  maxDepth?: number;
+  minFilesPerChild?: number;
+  force?: boolean;
+  lineRef?: string;
+}
+
+export interface DeepenArchitectureResult {
+  deepenedModules: number;
+  createdChildModules: string[];
+  updatedInterfaces: number;
+  filesWritten: string[];
+}
+
+export interface SemanticLinkEndpointInfo {
+  anchor: NoteAnchorV1;
+  moduleId: string | null;
+  filePath: string | null;
+  symbolName: string | null;
+  range: { startLine: number; endLine: number } | null;
+  anchorStatus: 'live' | 'retired';
+}
+
+export type SemanticVerificationState =
+  | { status: 'verified' }
+  | { status: 'suspect'; reason: string }
+  | { status: 'broken'; reason: string };
+
+export interface SemanticLinkRecord {
+  noteId: string;
+  version: number;
+  topic: string;
+  conclusion: string;
+  relation: string;
+  from: SemanticLinkEndpointInfo;
+  to: SemanticLinkEndpointInfo;
+  verification: SemanticVerificationState;
+  currentEligible: boolean;
+  freshness: 'fresh' | 'stale';
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface SemanticFlowStepRecord {
+  index: number;
+  linkNoteId: string;
+  item: SemanticLinkRecord | null;
+  problem: string | null;
+}
+
+export interface SemanticFlowRecord {
+  noteId: string;
+  version: number;
+  topic: string;
+  conclusion: string;
+  steps: SemanticFlowStepRecord[];
+  gapsAfter: number[];
+  currentEligible: boolean;
+  freshness: 'fresh' | 'stale';
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface SemanticLinkCheckResult {
+  noteId: string;
+  version: number;
+  verification: SemanticVerificationState;
+}
+
 export interface WorkbenchGraphServiceOptions {
   store: WorkbenchSqlStore;
   resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
@@ -328,6 +399,10 @@ type ExistingKnowledgeRow = {
   codec_rev: number;
   write_rev: number;
 };
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 // codec_rev=4 支持笔记头部 basisHashes 与独立待核验原因集合 verifyReasons。
 const CURRENT_CODEC_REV = 4;
@@ -3868,6 +3943,677 @@ export class WorkbenchGraphService {
       dependencies,
       filesWritten,
     };
+  }
+
+  /**
+   * 对现有扁平模块执行确定性架构分层探索与细化：
+   * - 为拥有多子目录的模块自动拆出第 2 层子模块（`${parentId}--${child}`），填充父模块 `contains` 与 `crossWorkspace.contains`；
+   * - 按入口/边界文件规律提取模块 `interfaces[]`，并在无环前提下计算子模块间依赖；
+   * - 不覆盖已手工编辑的现有子模块（除非显式传入 `force: true`）。
+   */
+  async deepenArchitecture(
+    workspaceRoot: string,
+    opts: DeepenArchitectureOptions = {},
+  ): Promise<DeepenArchitectureResult> {
+    let loaded = await this.loadArchitecture(workspaceRoot);
+    if (loaded.status === 'missing' || !loaded.architecture) {
+      await this.bootstrapArchitecture(workspaceRoot, { lineRef: opts.lineRef });
+      loaded = await this.loadArchitecture(workspaceRoot);
+    }
+    if (!loaded.architecture) {
+      throw new Error('architecture catalog unavailable for deepenArchitecture');
+    }
+
+    const analysis = this.getCodeAnalysis();
+    const graphRes = await analysis.captureFileGraph(workspaceRoot);
+    if (graphRes.status !== 'ready') {
+      throw new Error(`captureFileGraph failed: ${graphRes.reason}`);
+    }
+
+    const sourceFiles = graphRes.value.nodes
+      .filter(n => n.language !== 'other' && isSafeCatalogPath(n.path))
+      .map(n => n.path)
+      .sort(compareAscii);
+
+    const minFiles = Math.max(2, opts.minFilesPerChild ?? 2);
+    const maxDepth = Math.max(1, Math.min(2, opts.maxDepth ?? 2));
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+
+    const moduleById = new Map<string, ModuleFileV1>(loaded.modules.map(m => [m.id, { ...m }]));
+    const archModules = [...loaded.architecture.modules];
+    const containsEdges = [...loaded.architecture.crossWorkspace.contains];
+    const containsSet = new Set(containsEdges.map(e => `${e.parent}\0${e.child}`));
+
+    const existingContainsChildren = new Set(containsEdges.map(e => e.child));
+    const targetParents = opts.moduleId
+      ? loaded.modules.filter(m => m.id === opts.moduleId)
+      : loaded.modules.filter(m => !existingContainsChildren.has(m.id));
+
+    const entryFilePattern = /(?:^|\/)(index|main|routes|router|service|tools|adapter|client|schema|presets|dispatcher|codec)\.[^/]+$/i;
+    const detectInterfacesForPaths = (paths: readonly string[]): ModuleInterfaceV1[] => {
+      const matchedFiles = sourceFiles.filter(f =>
+        paths.some(p => f === p || f.startsWith(`${p}/`)),
+      );
+      const entryFiles = matchedFiles.filter(f => entryFilePattern.test(f));
+      if (entryFiles.length === 0) return [];
+      const ifaceMap = new Map<string, { desc: string; paths: string[] }>();
+      for (const f of entryFiles.slice(0, 6)) {
+        const base = f.split('/').pop()!.replace(/\.[^.]+$/, '').toLowerCase();
+        const id = base.replace(/[^a-z0-9_-]/g, '-');
+        const prev = ifaceMap.get(id);
+        if (prev) {
+          prev.paths.push(f);
+        } else {
+          ifaceMap.set(id, {
+            desc: `模块边界入口（${f}）`,
+            paths: [f],
+          });
+        }
+      }
+      return [...ifaceMap.entries()].map(([id, info]) => ({
+        id,
+        description: info.desc,
+        paths: info.paths,
+      }));
+    };
+
+    const filesWritten: string[] = [];
+    const createdChildModules: string[] = [];
+    let deepenedModules = 0;
+    let updatedInterfaces = 0;
+
+    // 1. 先为自身缺乏接口的已有目标模块补齐入口接口分组。
+    for (const parent of targetParents) {
+      if (parent.interfaces.length === 0) {
+        const detected = detectInterfacesForPaths(parent.paths);
+        if (detected.length > 0) {
+          const updatedParent: ModuleFileV1 = { ...parent, interfaces: detected };
+          moduleById.set(parent.id, updatedParent);
+          const res = await this.writeModule(workspaceRoot, updatedParent, { lineRef });
+          filesWritten.push(res.path);
+          updatedInterfaces += detected.length;
+        }
+      }
+    }
+
+    if (maxDepth >= 2) {
+      // 2. 为拥有多个核心子目录的父模块拆分出第 2 层子模块（限制每父最多 12 个子模块）。
+      const childPathOwners: Array<{ id: string; paths: string[]; files: Set<string>; parentId: string }> = [];
+
+      for (const parent of targetParents) {
+        const latestParent = moduleById.get(parent.id) ?? parent;
+        const ownedFiles = sourceFiles.filter(f =>
+          latestParent.paths.some(p => f === p || f.startsWith(`${p}/`)),
+        );
+        if (ownedFiles.length < minFiles) continue;
+
+        const childBuckets = new Map<string, { seg: string; pathPrefix: string; files: Set<string> }>();
+        for (const f of ownedFiles) {
+          for (const basePath of latestParent.paths) {
+            const normBase = basePath.replace(/\/+$/, '');
+            if (!f.startsWith(`${normBase}/`)) continue;
+            let rel = f.slice(normBase.length + 1);
+            let prefixBase = normBase;
+            // 若父模块根目录先经过单一 `src/` 层，再往下一级子目录拆分更有结构意义。
+            if (rel.startsWith('src/')) {
+              rel = rel.slice('src/'.length);
+              prefixBase = `${normBase}/src`;
+            }
+            const firstSlash = rel.indexOf('/');
+            if (firstSlash <= 0) continue;
+            const seg = rel.slice(0, firstSlash);
+            const pathPrefix = `${prefixBase}/${seg}`;
+            if (!isSafeCatalogPath(pathPrefix)) continue;
+            let b = childBuckets.get(pathPrefix);
+            if (!b) {
+              b = { seg, pathPrefix, files: new Set() };
+              childBuckets.set(pathPrefix, b);
+            }
+            b.files.add(f);
+            break;
+          }
+        }
+
+        const qualifiedChildren = [...childBuckets.values()]
+          .filter(b => b.files.size >= minFiles)
+          .sort((a, b) => b.files.size - a.files.size || compareAscii(a.pathPrefix, b.pathPrefix))
+          .slice(0, 12);
+
+        if (qualifiedChildren.length < 2) continue;
+
+        const parentContains = new Set<string>(latestParent.contains ?? []);
+        let createdForThisParent = 0;
+
+        for (const child of qualifiedChildren) {
+          const safeSeg = child.seg.replace(/[^a-zA-Z0-9_-]/g, '-');
+          const childId = `${latestParent.id}--${safeSeg}`;
+          if (!validateSafeRelativeSegment(childId)) continue;
+          if (moduleById.has(childId) && !opts.force) {
+            if (!parentContains.has(childId)) parentContains.add(childId);
+            continue;
+          }
+
+          const ifaces = detectInterfacesForPaths([child.pathPrefix]);
+          const childMod: ModuleFileV1 = {
+            id: childId,
+            name: `${latestParent.name} / ${child.seg}`,
+            responsibility: `${latestParent.name} 下属「${child.seg}」子模块（覆盖 ${child.pathPrefix}，共 ${child.files.size} 个源码文件）`,
+            paths: [child.pathPrefix],
+            interfaces: ifaces,
+            dependsOn: [],
+          };
+          moduleById.set(childId, childMod);
+          parentContains.add(childId);
+          if (!archModules.includes(childId)) archModules.push(childId);
+          if (!containsSet.has(`${latestParent.id}\0${childId}`)) {
+            containsSet.add(`${latestParent.id}\0${childId}`);
+            containsEdges.push({ parent: latestParent.id, child: childId });
+          }
+          childPathOwners.push({ id: childId, paths: [child.pathPrefix], files: child.files, parentId: latestParent.id });
+          createdChildModules.push(childId);
+          createdForThisParent += 1;
+          updatedInterfaces += ifaces.length;
+        }
+
+        if (createdForThisParent > 0 || parentContains.size !== (latestParent.contains?.length ?? 0)) {
+          deepenedModules += 1;
+          const updatedParent: ModuleFileV1 = {
+            ...latestParent,
+            contains: [...parentContains].sort(compareAscii),
+          };
+          moduleById.set(latestParent.id, updatedParent);
+          const pRes = await this.writeModule(workspaceRoot, updatedParent, { lineRef });
+          filesWritten.push(pRes.path);
+        }
+      }
+
+      // 3. 为新增子模块补齐无环文件级引用依赖并落盘。
+      if (childPathOwners.length > 0) {
+        const fileToChild = new Map<string, string>();
+        for (const owner of childPathOwners) {
+          for (const f of owner.files) fileToChild.set(f, owner.id);
+        }
+        const rawDeps = new Map<string, Set<string>>();
+        for (const edge of graphRes.value.edges) {
+          const fromMod = fileToChild.get(edge.from);
+          const toMod = fileToChild.get(edge.to);
+          if (!fromMod || !toMod || fromMod === toMod) continue;
+          let set = rawDeps.get(fromMod);
+          if (!set) {
+            set = new Set();
+            rawDeps.set(fromMod, set);
+          }
+          set.add(toMod);
+        }
+
+        const existingEdgeList = loaded.adopted?.dependencies.map(d => ({ from: d.from, to: d.to })) ?? [];
+        const allIds = [...moduleById.keys()];
+        for (const owner of childPathOwners) {
+          const mod = moduleById.get(owner.id)!;
+          const nextDeps: Array<{ to: string; reason: string }> = [];
+          for (const targetId of [...(rawDeps.get(owner.id) ?? [])].sort(compareAscii)) {
+            const candidateEdges = [...existingEdgeList, { from: owner.id, to: targetId }];
+            if (detectModuleCycles(allIds, candidateEdges).length === 0) {
+              existingEdgeList.push({ from: owner.id, to: targetId });
+              nextDeps.push({ to: targetId, reason: `子模块静态引用 (${owner.id} -> ${targetId})` });
+            }
+          }
+          const finalMod: ModuleFileV1 = { ...mod, dependsOn: nextDeps };
+          moduleById.set(owner.id, finalMod);
+          const cRes = await this.writeModule(workspaceRoot, finalMod, { lineRef });
+          filesWritten.push(cRes.path);
+        }
+      }
+    }
+
+    if (createdChildModules.length > 0) {
+      const nextArch: ArchitectureFileV1 = {
+        ...loaded.architecture,
+        modules: archModules.sort(compareAscii),
+        crossWorkspace: {
+          dependsOn: loaded.architecture.crossWorkspace.dependsOn,
+          contains: containsEdges.sort((a, b) => compareAscii(a.parent, b.parent) || compareAscii(a.child, b.child)),
+        },
+      };
+      const aRes = await this.writeArchitecture(workspaceRoot, nextArch, { lineRef });
+      filesWritten.push(aRes.path);
+    }
+
+    await this.reconcile(workspaceRoot, { lineRef });
+    return {
+      deepenedModules,
+      createdChildModules,
+      updatedInterfaces,
+      filesWritten,
+    };
+  }
+
+  /** 从 SQLite 索引获取每条笔记已记录的 basisHashes 与版本号元信息。 */
+  private readIndexedNoteMetaMap(realRoot: string, lineRef: string): Map<string, { version: number; basisHashes: Record<string, string> }> {
+    const repoKey = repoKeyFor(realRoot);
+    const rows = this.store.db
+      .prepare(
+        `SELECT entity_id, write_rev, meta_json FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id IS NOT NULL`,
+      )
+      .all(repoKey, lineRef) as Array<{ entity_id: string; write_rev: number | null; meta_json: string }>;
+    const out = new Map<string, { version: number; basisHashes: Record<string, string> }>();
+    for (const row of rows) {
+      const meta = parseMetaJson(row.meta_json);
+      const rawHashes = meta['basisHashes'];
+      const basisHashes =
+        rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
+          ? (rawHashes as Record<string, string>)
+          : {};
+      out.set(row.entity_id, {
+        version: typeof row.write_rev === 'number' && row.write_rev >= 1 ? row.write_rev : 1,
+        basisHashes,
+      });
+    }
+    return out;
+  }
+
+  /** 解析笔记正文中的轻量语义指令（`relation:` / `from_symbol:` / `to_symbol:` / `steps:`）。 */
+  private parseSemanticDirectives(body: string): {
+    relation: string;
+    fromSymbol: string | null;
+    toSymbol: string | null;
+    steps: string[];
+  } {
+    let relation = 'calls';
+    let fromSymbol: string | null = null;
+    let toSymbol: string | null = null;
+    const steps: string[] = [];
+
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim().replace(/^[-*]\s+/, '');
+      const mRel = /^relation\s*:\s*([a-zA-Z0-9_-]+)/i.exec(line);
+      if (mRel) {
+        relation = mRel[1]!.toLowerCase();
+        continue;
+      }
+      const mFromSym = /^from_symbol\s*:\s*(.+)$/i.exec(line);
+      if (mFromSym) {
+        const val = mFromSym[1]!.trim();
+        if (val) fromSymbol = val;
+        continue;
+      }
+      const mToSym = /^to_symbol\s*:\s*(.+)$/i.exec(line);
+      if (mToSym) {
+        const val = mToSym[1]!.trim();
+        if (val) toSymbol = val;
+        continue;
+      }
+      const mSteps = /^steps\s*:\s*(.+)$/i.exec(line);
+      if (mSteps) {
+        for (const item of mSteps[1]!.split(/[,\s]+/).map(s => s.trim()).filter(Boolean)) {
+          steps.push(item);
+        }
+      }
+    }
+    return { relation, fromSymbol, toSymbol, steps };
+  }
+
+  /** 解析锚点对应的模块归属、文件路径、符号行号及实时存活状态。 */
+  private async resolveSemanticEndpoint(
+    boundary: PathBoundary,
+    anchor: NoteAnchorV1,
+    symbolName: string | null,
+    catalog: LoadedArchitectureCatalog,
+  ): Promise<{ info: SemanticLinkEndpointInfo; brokenReason: string | null }> {
+    const matchModuleForPath = (relPath: string): string | null => {
+      let bestId: string | null = null;
+      let bestLen = -1;
+      for (const mod of catalog.modules) {
+        for (const p of mod.paths) {
+          const cleanP = p.replace(/\/+$/, '');
+          if (relPath === cleanP || relPath.startsWith(`${cleanP}/`)) {
+            if (cleanP.length > bestLen) {
+              bestLen = cleanP.length;
+              bestId = mod.id;
+            }
+          }
+        }
+      }
+      return bestId;
+    };
+
+    if (anchor.kind === 'module') {
+      const mod = catalog.modules.find(m => m.id === anchor.moduleId);
+      if (!mod) {
+        return {
+          info: {
+            anchor,
+            moduleId: anchor.moduleId,
+            filePath: null,
+            symbolName,
+            range: null,
+            anchorStatus: 'retired',
+          },
+          brokenReason: `模块 ${anchor.moduleId} 不存在`,
+        };
+      }
+      return {
+        info: {
+          anchor,
+          moduleId: mod.id,
+          filePath: mod.paths[0] ?? null,
+          symbolName,
+          range: null,
+          anchorStatus: 'live',
+        },
+        brokenReason: null,
+      };
+    }
+
+    if (anchor.kind === 'interface') {
+      const mod = catalog.modules.find(m => m.id === anchor.moduleId);
+      const ifc = mod?.interfaces.find(i => i.id === anchor.interfaceId);
+      if (!mod || !ifc) {
+        return {
+          info: {
+            anchor,
+            moduleId: anchor.moduleId,
+            filePath: null,
+            symbolName,
+            range: null,
+            anchorStatus: 'retired',
+          },
+          brokenReason: `接口 ${anchor.moduleId}/${anchor.interfaceId} 不存在`,
+        };
+      }
+      return {
+        info: {
+          anchor,
+          moduleId: mod.id,
+          filePath: ifc.paths[0] ?? mod.paths[0] ?? null,
+          symbolName,
+          range: null,
+          anchorStatus: 'live',
+        },
+        brokenReason: null,
+      };
+    }
+
+    // anchor.kind === 'file'
+    const filePath = anchor.path;
+    const moduleId = matchModuleForPath(filePath);
+    try {
+      const buf = await boundary.readRaw(filePath, MAX_KNOWLEDGE_FILE_BYTES);
+      const text = buf.toString('utf8');
+      let range: { startLine: number; endLine: number } | null = null;
+      if (symbolName) {
+        const escaped = symbolName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const symRe = new RegExp(`\\b(?:function|class|interface|type|const|let|var|def|export\\s+(?:async\\s+)?function)\\s+${escaped}\\b|\\b${escaped}\\s*[:=]`);
+        const lines = text.split(/\r?\n/);
+        const hitIdx = lines.findIndex(line => symRe.test(line));
+        if (hitIdx < 0) {
+          return {
+            info: {
+              anchor,
+              moduleId,
+              filePath,
+              symbolName,
+              range: null,
+              anchorStatus: 'retired',
+            },
+            brokenReason: `文件 ${filePath} 中找不到导出符号 ${symbolName}`,
+          };
+        }
+        range = { startLine: hitIdx + 1, endLine: hitIdx + 1 };
+      }
+      return {
+        info: {
+          anchor,
+          moduleId,
+          filePath,
+          symbolName,
+          range,
+          anchorStatus: 'live',
+        },
+        brokenReason: null,
+      };
+    } catch {
+      return {
+        info: {
+          anchor,
+          moduleId,
+          filePath,
+          symbolName,
+          range: null,
+          anchorStatus: 'retired',
+        },
+        brokenReason: `锚点文件不存在：${filePath}`,
+      };
+    }
+  }
+
+  /** 对单个语义连接/步骤执行真实基线哈希与锚点实时校验。 */
+  private async evaluateSemanticVerification(
+    boundary: PathBoundary,
+    basisFiles: readonly string[],
+    basisHashes: Readonly<Record<string, string>>,
+    fromBroken: string | null,
+    toBroken: string | null,
+  ): Promise<SemanticVerificationState> {
+    if (fromBroken || toBroken) {
+      return { status: 'broken', reason: fromBroken || toBroken! };
+    }
+    for (const relPath of basisFiles) {
+      try {
+        const buf = await boundary.readRaw(relPath, MAX_KNOWLEDGE_FILE_BYTES);
+        const expected = basisHashes[relPath];
+        if (expected) {
+          const actual = gitBlobId(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), 'sha1');
+          if (actual !== expected) {
+            return { status: 'suspect', reason: `依据文件已改动（${relPath}），语义需复核` };
+          }
+        }
+      } catch {
+        return { status: 'broken', reason: `依据文件缺失：${relPath}` };
+      }
+    }
+    return { status: 'verified' };
+  }
+
+  /** 加载全部 `.workbench/notes` 目录下的解码笔记及实时边界上下文。 */
+  private async loadNotesAndContext(workspaceRoot: string, signal?: AbortSignal): Promise<{
+    realRoot: string;
+    boundary: PathBoundary;
+    catalog: LoadedArchitectureCatalog;
+    notes: NoteFileV1[];
+    indexedMeta: Map<string, { version: number; basisHashes: Record<string, string> }>;
+  }> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const scanResult = await this.scanKnowledgeFiles(realRoot, { includeNotes: true }, signal);
+    const boundary = await PathBoundary.create(realRoot, {
+      deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
+      maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
+    });
+    const catalog = await this.loadArchitecture(realRoot, signal);
+    const indexedMeta = this.readIndexedNoteMetaMap(realRoot, this.defaultLineRef);
+    const notes: NoteFileV1[] = [];
+    for (const file of scanResult.files) {
+      if (file.kind !== 'note') continue;
+      const decoded = decodeNoteFile(file.relPath, file.bytes);
+      if (typeof decoded !== 'string') notes.push(decoded);
+    }
+    notes.sort((a, b) => compareAscii(a.id, b.id));
+    return { realRoot, boundary, catalog, notes, indexedMeta };
+  }
+
+  /**
+   * 查询所有结构化语义联系（`kind === 'link'` 笔记），并附带模块归属、符号行号与实时新鲜度检验。
+   */
+  async listSemanticLinks(
+    workspaceRoot: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ items: SemanticLinkRecord[]; catalogRevision: number }> {
+    const { boundary, catalog, notes, indexedMeta } = await this.loadNotesAndContext(workspaceRoot, opts.signal);
+    const items: SemanticLinkRecord[] = [];
+    for (const note of notes) {
+      if (note.kind !== 'link') continue;
+      const dir = this.parseSemanticDirectives(note.body);
+      const toAnchor = note.extraAnchors[0] ?? note.anchor;
+      const fromRes = await this.resolveSemanticEndpoint(boundary, note.anchor, dir.fromSymbol, catalog);
+      const toRes = await this.resolveSemanticEndpoint(boundary, toAnchor, dir.toSymbol, catalog);
+      const meta = indexedMeta.get(note.id);
+      const mergedHashes = { ...(meta?.basisHashes ?? {}), ...(note.basisHashes ?? {}) };
+      const verification = await this.evaluateSemanticVerification(
+        boundary,
+        note.basisFiles,
+        mergedHashes,
+        fromRes.brokenReason,
+        toRes.brokenReason,
+      );
+      items.push({
+        noteId: note.id,
+        version: meta?.version ?? 1,
+        topic: note.topic,
+        conclusion: note.conclusion,
+        relation: dir.relation,
+        from: fromRes.info,
+        to: toRes.info,
+        verification,
+        currentEligible: verification.status === 'verified',
+        freshness: verification.status === 'verified' ? 'fresh' : 'stale',
+        ...(note.updatedBy ? { updatedBy: note.updatedBy } : {}),
+        ...(note.updatedAt ? { updatedAt: note.updatedAt } : {}),
+      });
+    }
+    return { items, catalogRevision: Math.max(1, catalog.modules.length) };
+  }
+
+  /**
+   * 查询跨模块执行流程图（`kind === 'flow'` 笔记），支持显式引用 `link` 序列或从多跳 `extraAnchors` 合成步骤并检测断链缺口。
+   */
+  async listSemanticFlows(
+    workspaceRoot: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ items: SemanticFlowRecord[]; catalogRevision: number }> {
+    const { boundary, catalog, notes, indexedMeta } = await this.loadNotesAndContext(workspaceRoot, opts.signal);
+    const linkList = await this.listSemanticLinks(workspaceRoot, opts);
+    const linkById = new Map(linkList.items.map(l => [l.noteId, l]));
+
+    const flows: SemanticFlowRecord[] = [];
+    for (const note of notes) {
+      if (note.kind !== 'flow') continue;
+      const dir = this.parseSemanticDirectives(note.body);
+      const meta = indexedMeta.get(note.id);
+      const mergedHashes = { ...(meta?.basisHashes ?? {}), ...(note.basisHashes ?? {}) };
+      const flowBasisVerification = await this.evaluateSemanticVerification(
+        boundary,
+        note.basisFiles,
+        mergedHashes,
+        null,
+        null,
+      );
+
+      const steps: SemanticFlowStepRecord[] = [];
+      if (dir.steps.length > 0) {
+        dir.steps.forEach((stepLinkId, idx) => {
+          const found = linkById.get(stepLinkId) ?? null;
+          steps.push({
+            index: idx + 1,
+            linkNoteId: stepLinkId,
+            item: found,
+            problem: found ? null : `缺失语义联系 ${stepLinkId}`,
+          });
+        });
+      } else {
+        const anchors = [note.anchor, ...note.extraAnchors];
+        for (let i = 0; i < anchors.length - 1; i += 1) {
+          const fromRes = await this.resolveSemanticEndpoint(boundary, anchors[i]!, null, catalog);
+          const toRes = await this.resolveSemanticEndpoint(boundary, anchors[i + 1]!, null, catalog);
+          const stepVerif = await this.evaluateSemanticVerification(
+            boundary,
+            note.basisFiles,
+            mergedHashes,
+            fromRes.brokenReason,
+            toRes.brokenReason,
+          );
+          const synthId = `${note.id}#step-${i + 1}`;
+          const synthItem: SemanticLinkRecord = {
+            noteId: synthId,
+            version: meta?.version ?? 1,
+            topic: `${fromRes.info.moduleId ?? formatAnchorString(anchors[i]!)} → ${toRes.info.moduleId ?? formatAnchorString(anchors[i + 1]!)}`,
+            conclusion: note.conclusion,
+            relation: dir.relation,
+            from: fromRes.info,
+            to: toRes.info,
+            verification: stepVerif,
+            currentEligible: stepVerif.status === 'verified',
+            freshness: stepVerif.status === 'verified' ? 'fresh' : 'stale',
+            ...(note.updatedBy ? { updatedBy: note.updatedBy } : {}),
+            ...(note.updatedAt ? { updatedAt: note.updatedAt } : {}),
+          };
+          steps.push({
+            index: i + 1,
+            linkNoteId: synthId,
+            item: synthItem,
+            problem: stepVerif.status === 'verified' ? null : stepVerif.reason,
+          });
+        }
+      }
+
+      const gapsAfter: number[] = [];
+      for (let i = 0; i < steps.length - 1; i += 1) {
+        const cur = steps[i]!.item;
+        const next = steps[i + 1]!.item;
+        if (!cur || !next) {
+          gapsAfter.push(i + 1);
+          continue;
+        }
+        const curToMod = cur.to.moduleId;
+        const nextFromMod = next.from.moduleId;
+        const curToFile = cur.to.filePath;
+        const nextFromFile = next.from.filePath;
+        const sameMod = curToMod !== null && curToMod === nextFromMod;
+        const sameFile = curToFile !== null && curToFile === nextFromFile;
+        if (!sameMod && !sameFile) {
+          gapsAfter.push(i + 1);
+        }
+      }
+
+      const allStepsOk =
+        steps.length > 0 &&
+        steps.every(s => s.problem === null && s.item !== null && s.item.verification.status === 'verified');
+      const eligible = flowBasisVerification.status === 'verified' && allStepsOk && gapsAfter.length === 0;
+
+      flows.push({
+        noteId: note.id,
+        version: meta?.version ?? 1,
+        topic: note.topic,
+        conclusion: note.conclusion,
+        steps,
+        gapsAfter,
+        currentEligible: eligible,
+        freshness: eligible ? 'fresh' : 'stale',
+        ...(note.updatedBy ? { updatedBy: note.updatedBy } : {}),
+        ...(note.updatedAt ? { updatedAt: note.updatedAt } : {}),
+      });
+    }
+
+    return { items: flows, catalogRevision: linkList.catalogRevision };
+  }
+
+  /** 按需复检一组语义联系笔记的最新存活状态。 */
+  async checkSemanticLinks(
+    workspaceRoot: string,
+    requests: ReadonlyArray<{ noteId: string; version?: number }>,
+  ): Promise<SemanticLinkCheckResult[]> {
+    const { items } = await this.listSemanticLinks(workspaceRoot);
+    const byId = new Map(items.map(item => [item.noteId, item]));
+    return requests.map(req => {
+      const hit = byId.get(req.noteId);
+      return {
+        noteId: req.noteId,
+        version: hit?.version ?? req.version ?? 1,
+        verification: hit
+          ? hit.verification
+          : { status: 'broken', reason: `未找到语义联系笔记 ${req.noteId}` },
+      };
+    });
   }
 
   async close(): Promise<void> {

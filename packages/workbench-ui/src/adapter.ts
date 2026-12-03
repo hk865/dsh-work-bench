@@ -12,10 +12,12 @@ import * as path from 'node:path';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import type { GateRunRecord, QualityGateService } from '@dsh-workbench/quality-gate';
 import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
-import type {
-  KnowledgeDriftReport,
-  LoadedArchitectureCatalog,
-  WorkbenchGraphService,
+import {
+  decodeNoteFile,
+  type KnowledgeDriftReport,
+  type LoadedArchitectureCatalog,
+  type NoteFileV1,
+  type WorkbenchGraphService,
 } from '@dsh-workbench/workbench-graph';
 import {
   buildArchitectureFindResult,
@@ -39,6 +41,9 @@ import {
   projectEpicToGoalRow,
   projectEpicToTaskGraph,
   projectFileGraphToObserved,
+  projectSemanticFlowToDto,
+  projectSemanticLinkToDto,
+  projectSemanticLinkVerification,
   projectWorkLinesList,
   readWorkspaceFileSafe,
   saveWorkspaceFileSafe,
@@ -912,11 +917,58 @@ export class WorkbenchHostAdapter {
             });
           return okReady({ items, nextCursor: null });
         }
-        if (section === 'anomalies' || section === 'executions') {
-          return okReady({ items: [], nextCursor: null });
+        const epicNode = epic?.nodes.find((n) => n.id === taskId);
+        if (section === 'executions') {
+          const items = (epicNode?.attempts ?? []).map((att, idx) => ({
+            runRef: {
+              aggregateType: 'Run' as const,
+              projectId: scope.projectId,
+              goalId: gid,
+              runId: att.runId || `run-${gid}-${taskId}-${idx + 1}`,
+            },
+            revision: idx + 1,
+            problem: att.status === 'failed' ? (att.summary || '执行失败') : null,
+          }));
+          return okReady({ items, nextCursor: null });
+        }
+        if (section === 'anomalies') {
+          const isAnomalous =
+            epicNode &&
+            (epicNode.status === 'failed' ||
+              epicNode.status === 'blocked' ||
+              epicNode.status === 'awaiting_decision') &&
+            (Boolean(epicNode.statusReason) || (epicNode.attempts ?? []).some((a) => a.status === 'failed'));
+          if (!isAnomalous || !epicNode) {
+            return okReady({ items: [], nextCursor: null });
+          }
+          const lastFailed = [...(epicNode.attempts ?? [])].reverse().find((a) => a.status === 'failed');
+          const recordedAt = lastFailed?.finishedAt ?? lastFailed?.startedAt ?? epic!.updatedAt;
+          const sid = epicNode.sessionId || epicNode.lineRef || presetSessionId(dutyForRoleName(epicNode.assigneeRole));
+          const claimPaths = epicNode.claimPaths ?? [];
+          return okReady({
+            items: [
+              {
+                anchor: {
+                  cause: 'archive_interrupted',
+                  archivedBy: { kind: 'platform' },
+                  recordedAt,
+                  changedFiles:
+                    claimPaths.length > 0
+                      ? { status: 'partial', confirmed: [], possible: claimPaths, omitted: 0, source: 'worktree' }
+                      : { status: 'not_entered' },
+                },
+                line: {
+                  key: { projectId: scope.projectId, sessionId: sid },
+                  name: { primary: epicNode.statusReason || lastFailed?.summary || '异常中断' },
+                },
+                problem: epicNode.statusReason || lastFailed?.summary || null,
+                pickedUpBy: null,
+              },
+            ],
+            nextCursor: null,
+          });
         }
 
-        const epicNode = epic?.nodes.find((n) => n.id === taskId);
         const planned = row?.definition.plannedFiles ?? [];
         const executedFiles = planned.map((p) => ({
           runRef: row?.execution ?? { aggregateType: 'Run', projectId: scope.projectId, goalId: gid, runId: `run-${gid}-${taskId}` },
@@ -926,6 +978,56 @@ export class WorkbenchHostAdapter {
         }));
         const duty = epicNode ? dutyForRoleName(epicNode.assigneeRole) : 'executor';
         const sid = epicNode?.sessionId || epicNode?.lineRef || presetSessionId(duty);
+        const noteQuery = epicNode?.moduleId || taskId;
+        let nodeNotes: Record<string, unknown> = { status: 'not_available', reason: 'no_note_anchor' };
+        if (this.workbenchGraph && epicNode) {
+          try {
+            const foundNotes = await this.workbenchGraph.find(ws.root, noteQuery, { kind: 'note', limit: 6 });
+            if (foundNotes.hits.length > 0) {
+              const items = [];
+              for (const h of foundNotes.hits) {
+                const decoded = await this.readDecodedNoteSafe(ws.root, h.path);
+                const isFresh = h.verifyState !== 'needs_verification';
+                items.push({
+                  noteId: h.id,
+                  version: 1,
+                  storedState: 'accepted',
+                  kind: decoded?.kind === 'link' || decoded?.kind === 'flow' || decoded?.kind === 'understanding' || decoded?.kind === 'decision' ? decoded.kind : 'understanding',
+                  label: `${h.title}${h.verifyState ? ` · ${h.verifyState}` : ''}`,
+                  topic: decoded?.topic ?? h.title,
+                  topicKey: decoded?.topic ?? h.title,
+                  conclusion: decoded?.conclusion ?? (h.snippet || h.subtitle || ''),
+                  anchor: decoded?.anchor ?? (epicNode.moduleId ? { kind: 'module', moduleId: epicNode.moduleId } : { kind: 'file', path: (epicNode.claimPaths ?? [])[0] ?? '' }),
+                  extraAnchors: decoded?.extraAnchors ?? [],
+                  source: { kind: 'platform' },
+                  goalId: gid,
+                  confirmedByUser: false,
+                  freshness: isFresh ? 'fresh' : 'stale',
+                  changedFiles: [],
+                  staleReasons: [],
+                  sourceUnavailable: false,
+                  invalid: false,
+                  conflicting: false,
+                  overQuota: false,
+                  currentEligible: isFresh,
+                  crossGoal: false,
+                  anchorStatus: 'live',
+                  anchorRetiredReasons: [],
+                  retiredExtraAnchors: [],
+                });
+              }
+              nodeNotes = {
+                status: 'available',
+                understanding: null,
+                items,
+                next: null,
+                complete: !foundNotes.hasMore,
+              };
+            }
+          } catch {
+            // 读取任务关联注记失败时回退为 no_note_anchor，避免阻塞详情面板。
+          }
+        }
         return okReady({
           section: 'summary',
           task: row
@@ -966,9 +1068,10 @@ export class WorkbenchHostAdapter {
                 holdRelease: null,
                 dispatch: null,
                 stop: null,
-                notes: { status: 'not_available', reason: 'no_note_anchor' },
+                notes: nodeNotes,
               }
             : null,
+          notes: nodeNotes,
           workspaceId: scope.workspaceId,
           mainWorkspaceId: scope.workspaceId,
         });
@@ -1119,14 +1222,50 @@ export class WorkbenchHostAdapter {
       case 'architecture/proposal-batch-files':
         return okReady({ files: [] });
 
-      case 'architecture/semantic-flows':
-        return okReady({ items: [], next: null, catalogRevision: 1 });
+      case 'architecture/semantic-flows': {
+        if (!this.workbenchGraph) return okReady({ items: [], next: null, catalogRevision: 1 });
+        const flowsRes = await this.workbenchGraph.listSemanticFlows(ws.root);
+        return okReady({
+          items: flowsRes.items.map(projectSemanticFlowToDto),
+          next: null,
+          catalogRevision: flowsRes.catalogRevision,
+        });
+      }
 
-      case 'architecture/semantic-links':
-        return okReady({ items: [], next: null, catalogRevision: 1 });
+      case 'architecture/semantic-links': {
+        if (!this.workbenchGraph) return okReady({ items: [], next: null, catalogRevision: 1 });
+        const linksRes = await this.workbenchGraph.listSemanticLinks(ws.root);
+        return okReady({
+          items: linksRes.items.map(projectSemanticLinkToDto),
+          next: null,
+          catalogRevision: linksRes.catalogRevision,
+        });
+      }
 
-      case 'architecture/semantic-links/check':
-        return okReady({ items: [] });
+      case 'architecture/semantic-links/check': {
+        if (!this.workbenchGraph) return okReady({ items: [] });
+        const rawItems = Array.isArray(input.items) ? input.items : [];
+        const requests = rawItems
+          .map((entry) => {
+            const rec = asRec(entry);
+            const noteId = asStr(rec.noteId);
+            const version = typeof rec.version === 'number' ? rec.version : undefined;
+            return noteId ? { noteId, version } : null;
+          })
+          .filter((x): x is { noteId: string; version: number | undefined } => x !== null);
+        const results = await this.workbenchGraph.checkSemanticLinks(ws.root, requests);
+        this.emitChange(scope.projectId, ['architecture']);
+        return okReady({
+          items: results.map((r) => ({
+            noteId: r.noteId,
+            version: r.version,
+            verification:
+              r.verification.status === 'broken' && r.verification.reason?.startsWith('未找到语义联系笔记')
+                ? null
+                : projectSemanticLinkVerification(r.verification),
+          })),
+        });
+      }
 
       case 'notes/list': {
         if (!this.workbenchGraph) return okReady({ items: [] });
@@ -1142,14 +1281,21 @@ export class WorkbenchHostAdapter {
             kind: 'note',
             limit: 10,
           });
-          const items = found.hits.map((h) => ({
-            noteId: h.id,
-            label: `${h.title}${h.verifyState ? ` · ${h.verifyState}` : ''}`,
-            sections: {
-              status: h.verifyState ?? 'verified',
-              conclusion: h.snippet || h.subtitle || '无摘要',
-            },
-          }));
+          const items = [];
+          for (const h of found.hits) {
+            const decoded = await this.readDecodedNoteSafe(ws.root, h.path);
+            const conclusion = decoded?.conclusion || h.snippet || h.subtitle || '无摘要';
+            const detailText = decoded?.body?.trim() ? decoded.body.trim().slice(0, 800) : conclusion;
+            items.push({
+              noteId: h.id,
+              label: `${h.title}${h.verifyState ? ` · ${h.verifyState}` : ''}`,
+              sections: {
+                status: h.verifyState ?? 'verified',
+                conclusion,
+                detail: detailText,
+              },
+            });
+          }
           return okReady({ items });
         } catch {
           return okReady({ items: [] });
@@ -1197,7 +1343,21 @@ export class WorkbenchHostAdapter {
         return okReady({ commit: head || 'HEAD', branch: branch || 'main', files: 1 });
       }
 
-      case 'workspaces/exploration/deepen':
+      case 'workspaces/exploration/deepen': {
+        if (this.workbenchGraph) {
+          const nestedInput = asRec(input.input);
+          const modObj = asRec(nestedInput.module);
+          const moduleId = asStr(modObj.moduleId) || asStr(input.moduleId) || undefined;
+          await this.workbenchGraph.deepenArchitecture(ws.root, {
+            ...(moduleId ? { moduleId } : {}),
+          });
+          this.fileGraphCache.delete(ws.root);
+          await this.getOrCaptureFileGraph(ws);
+          this.emitChange(scope.projectId, ['architecture']);
+        }
+        return okCommitted({ explored: true, deepened: true });
+      }
+
       case 'workspaces/exploration/continue': {
         if (this.workbenchGraph) {
           await this.workbenchGraph.bootstrapArchitecture(ws.root, {});
@@ -2330,6 +2490,18 @@ export class WorkbenchHostAdapter {
 
       default:
         return reject(404, 'not_found', `未实现的核心路由 ${route}`);
+    }
+  }
+
+  /** 安全读取并解码工作区内 `.workbench/notes/` Markdown 笔记；不存在或解码失败时返回 null。 */
+  private async readDecodedNoteSafe(root: string, relPath?: string): Promise<NoteFileV1 | null> {
+    if (!relPath) return null;
+    try {
+      const file = await readWorkspaceFileSafe(root, relPath);
+      const decoded = decodeNoteFile(relPath, Buffer.from(file.content, 'utf8'));
+      return typeof decoded === 'string' ? null : decoded;
+    } catch {
+      return null;
     }
   }
 }

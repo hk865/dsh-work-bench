@@ -141,6 +141,24 @@ function parseNodesArg(raw: unknown): EpicNodeInput[] {
       ...(parseOptionalStringArray(rec['acceptance_criteria'] ?? rec['acceptanceCriteria'])
         ? { acceptanceCriteria: parseOptionalStringArray(rec['acceptance_criteria'] ?? rec['acceptanceCriteria']) }
         : {}),
+      ...(typeof rec['disposition'] === 'string'
+        ? { disposition: rec['disposition'] as EpicNodeInput['disposition'] }
+        : {}),
+      ...(typeof rec['disposition_reason'] === 'string'
+        ? { dispositionReason: rec['disposition_reason'] }
+        : typeof rec['dispositionReason'] === 'string'
+          ? { dispositionReason: rec['dispositionReason'] }
+          : {}),
+      ...(typeof rec['replaced_by_task_id'] === 'string' || rec['replaced_by_task_id'] === null
+        ? { replacedByTaskId: rec['replaced_by_task_id'] as string | null }
+        : typeof rec['replacedByTaskId'] === 'string' || rec['replacedByTaskId'] === null
+          ? { replacedByTaskId: rec['replacedByTaskId'] as string | null }
+          : {}),
+      ...(typeof rec['status_reason'] === 'string'
+        ? { statusReason: rec['status_reason'] }
+        : typeof rec['statusReason'] === 'string'
+          ? { statusReason: rec['statusReason'] }
+          : {}),
       ...(typeof rec['line_ref'] === 'string'
         ? { lineRef: rec['line_ref'] }
         : typeof rec['lineRef'] === 'string'
@@ -261,7 +279,8 @@ export function createAdvisorEpicTools(
         nodes: {
           type: 'array',
           items: { type: 'object', additionalProperties: true },
-          description: 'DAG nodes [{ id, title, description?, module_id?, phase_id?, batch_id?, claim_paths?, depends_on?, acceptance_criteria? }].',
+          description:
+            'DAG nodes [{ id, title, description?, module_id?, phase_id?, batch_id?, claim_paths?, depends_on?, acceptance_criteria?, disposition?, disposition_reason?, status_reason? }].',
         },
         contracts: {
           type: 'array',

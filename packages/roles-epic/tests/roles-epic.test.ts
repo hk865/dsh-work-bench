@@ -640,4 +640,80 @@ describe('@dsh-workbench/roles-epic', () => {
       db.close();
     }
   });
+
+  it('支持全部 9 种 EpicNodeStatus、5 种正交 disposition 处置及 epic_plan 详细语义字段持久化', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const dag = new EpicDagService(store);
+
+      const epic = dag.createEpic({
+        repoKey: '/tmp/ext-states-repo',
+        title: 'M3 扩展状态与处置测试',
+        mode: 'execute',
+        nodes: [
+          { id: 'n_done', title: 'Done', status: 'done', description: '已完成节点详情', acceptanceCriteria: ['构建通过'] },
+          { id: 'n_dropped', title: 'Deferred', status: 'pending', disposition: 'deferred', dispositionReason: '延后到下期' },
+          { id: 'n_down', title: 'Downstream Active', dependsOn: ['n_done', 'n_dropped'], description: '验证延后上游不阻断下游', acceptanceCriteria: ['可直接派发'] },
+          { id: 'n_future', title: 'Future Intent', disposition: 'future_intent', description: '未来意图任务' },
+          { id: 'n_verify', title: 'Verifying', status: 'verifying', statusReason: '正在运行 Pre-PR 检查' },
+          { id: 'n_decide', title: 'Need Decide', status: 'awaiting_decision', statusReason: '等待人类确认重做' },
+          { id: 'n_paused', title: 'Paused', status: 'paused', statusReason: '人工暂停' },
+        ],
+      });
+
+      const hydrated = dag.getEpic(epic.id)!;
+      expect(hydrated.nodes.find(n => n.id === 'n_verify')?.status).toBe('verifying');
+      expect(hydrated.nodes.find(n => n.id === 'n_decide')?.status).toBe('awaiting_decision');
+      expect(hydrated.nodes.find(n => n.id === 'n_paused')?.status).toBe('paused');
+      expect(hydrated.nodes.find(n => n.id === 'n_done')?.acceptanceCriteria).toEqual(['构建通过']);
+
+      // 上游包含 deferred 节点时，下游 active 节点 n_down 依然可运行；future_intent 不会被自动调度。
+      const runnable = dag.getRunnableNodes(epic.id);
+      expect(runnable.map(n => n.id)).toEqual(['n_down']);
+
+      // setNodeDisposition 支持 cancelled / superseded，更新 revision 与 replacedByTaskId。
+      const updated = dag.setNodeDisposition(epic.id, 'n_future', 'superseded', {
+        reason: '已由新节点替代',
+        replacedByTaskId: 'n_down',
+      });
+      const futureAfter = updated.nodes.find(n => n.id === 'n_future')!;
+      expect(futureAfter.disposition).toBe('superseded');
+      expect(futureAfter.replacedByTaskId).toBe('n_down');
+      expect(updated.revision).toBeGreaterThan(epic.revision ?? 1);
+
+      // epic_plan propose 正确透传 description / acceptance_criteria / disposition / status_reason。
+      const ctx = new Context();
+      ctx.provide('database', db);
+      const fork = await ctx.plugin(rolesEpicPlugin, { defaultPlanOnly: true });
+      const [advisorTool] = rolesEpicPlugin.createAdvisorEpicTools(ctx.rolesEpic, () => '/tmp/ext-tool-repo');
+      const res = await advisorTool!.execute(
+        {
+          action: 'propose',
+          title: 'Rich Node Plan',
+          nodes: [
+            {
+              id: 'r1',
+              title: '实现语义链接',
+              description: '解析跨模块关系并生成链接索引',
+              acceptance_criteria: ['支持符号行号校验', '支持单测覆盖'],
+              disposition: 'future_intent',
+              disposition_reason: '留作后续阶段',
+            },
+          ],
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(res['status']).toBe('ready');
+      const createdId = String(res['epicId']);
+      const nodeR1 = ctx.rolesEpic.getEpic(createdId)?.nodes[0];
+      expect(nodeR1?.description).toBe('解析跨模块关系并生成链接索引');
+      expect(nodeR1?.acceptanceCriteria).toEqual(['支持符号行号校验', '支持单测覆盖']);
+      expect(nodeR1?.disposition).toBe('future_intent');
+      await fork.dispose();
+    } finally {
+      db.close();
+    }
+  });
 });

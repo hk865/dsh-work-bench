@@ -755,6 +755,132 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     expect(codeStore.getByPath('rk', 'sc', 'src/a.ts')).toBeNull();
     expect(codeStore.upsertIfUnchanged(read1!, 1)).toBe(false);
   });
+
+  it('deepenArchitecture 可生成二层子模块、接口分组与 contains 关系且不覆盖已有子模块', async () => {
+    await mkdir(join(repo, 'src/core/parser'), { recursive: true });
+    await mkdir(join(repo, 'src/core/runtime'), { recursive: true });
+    await mkdir(join(repo, 'src/api/routes'), { recursive: true });
+
+    await writeFile(join(repo, 'src/core/parser/index.ts'), 'export function parseAst() { return 1; }\n', 'utf8');
+    await writeFile(join(repo, 'src/core/parser/lex.ts'), 'export function tokenize() { return []; }\n', 'utf8');
+    await writeFile(
+      join(repo, 'src/core/runtime/index.ts'),
+      "import { parseAst } from '../parser/index.js';\nexport function runCore() { return parseAst(); }\n",
+      'utf8',
+    );
+    await writeFile(join(repo, 'src/core/runtime/exec.ts'), 'export const VERSION = 1;\n', 'utf8');
+    await writeFile(join(repo, 'src/api/routes/index.ts'), 'export function registerRoutes() { return true; }\n', 'utf8');
+    await writeFile(join(repo, 'src/api/routes/health.ts'), 'export const health = () => "ok";\n', 'utf8');
+
+    await runGit(repo, ['add', '.']);
+    await runGit(repo, ['commit', '-m', 'nested structure']);
+
+    await graph.bootstrapArchitecture(repo, { force: true });
+    const first = await graph.deepenArchitecture(repo);
+    expect(first.deepenedModules).toBeGreaterThanOrEqual(1);
+    expect(first.createdChildModules.some(id => id.includes('--parser'))).toBe(true);
+    expect(first.createdChildModules.some(id => id.includes('--runtime'))).toBe(true);
+
+    const catalog = await graph.loadArchitecture(repo);
+    expect(catalog.status).toBe('ready');
+    const parserMod = catalog.modules.find(m => m.id.endsWith('--parser'));
+    const runtimeMod = catalog.modules.find(m => m.id.endsWith('--runtime'));
+    expect(parserMod).toBeTruthy();
+    expect(runtimeMod).toBeTruthy();
+    expect(parserMod?.interfaces.length).toBeGreaterThanOrEqual(1);
+    expect((catalog.architecture?.crossWorkspace.contains.length ?? 0)).toBeGreaterThanOrEqual(2);
+    expect(runtimeMod?.dependsOn.some(d => d.to === parserMod?.id)).toBe(true);
+
+    // 再次执行 deepenArchitecture 不应重复覆盖已有子模块。
+    const second = await graph.deepenArchitecture(repo);
+    expect(second.createdChildModules).toEqual([]);
+  });
+
+  it('recordNote(link/flow) 可解析符号位置并检验实时失效状态', async () => {
+    await mkdir(join(repo, 'src/core'), { recursive: true });
+    await mkdir(join(repo, 'src/api'), { recursive: true });
+    await writeFile(
+      join(repo, 'src/api/handler.ts'),
+      "import { compute } from '../core/engine.js';\nexport function handleRequest() {\n  return compute();\n}\n",
+      'utf8',
+    );
+    await writeFile(
+      join(repo, 'src/core/engine.ts'),
+      'export function compute() {\n  return 42;\n}\nexport function finalizeResult() {\n  return "ok";\n}\n',
+      'utf8',
+    );
+    await runGit(repo, ['add', '.']);
+    await runGit(repo, ['commit', '-m', 'semantic sample']);
+
+    await graph.bootstrapArchitecture(repo, { force: true });
+    await graph.reconcile(repo, { trigger: 'manual' });
+
+    const link1 = await graph.recordNote(repo, {
+      noteId: 'link-api-engine',
+      kind: 'link',
+      anchor: 'file:src/api/handler.ts',
+      extraAnchors: ['file:src/core/engine.ts'],
+      basisPaths: ['src/api/handler.ts', 'src/core/engine.ts'],
+      topic: 'API 调用核心计算',
+      conclusion: 'handleRequest 调用 compute 完成计算',
+      body: 'relation: calls\nfrom_symbol: handleRequest\nto_symbol: compute\n说明：跨模块函数调用。',
+    });
+    expect(link1.status).toBe('recorded');
+
+    const link2 = await graph.recordNote(repo, {
+      noteId: 'link-engine-finalize',
+      kind: 'link',
+      anchor: 'file:src/core/engine.ts',
+      extraAnchors: ['file:src/core/engine.ts'],
+      basisPaths: ['src/core/engine.ts'],
+      topic: '核心计算收尾',
+      conclusion: 'compute 后调用 finalizeResult',
+      body: 'relation: calls\nfrom_symbol: compute\nto_symbol: finalizeResult\n',
+    });
+    expect(link2.status).toBe('recorded');
+
+    const flow1 = await graph.recordNote(repo, {
+      noteId: 'flow-request-lifecycle',
+      kind: 'flow',
+      anchor: 'file:src/api/handler.ts',
+      extraAnchors: ['file:src/core/engine.ts'],
+      basisPaths: ['src/api/handler.ts', 'src/core/engine.ts'],
+      topic: '请求端到端链路',
+      conclusion: 'API 接入 -> 核心计算 -> 收尾返回',
+      body: 'steps: link-api-engine, link-engine-finalize\n',
+    });
+    expect(flow1.status).toBe('recorded');
+
+    await graph.reconcile(repo, { trigger: 'manual' });
+
+    const linksRes = await graph.listSemanticLinks(repo);
+    expect(linksRes.items.length).toBe(2);
+    const l1 = linksRes.items.find(l => l.noteId === 'link-api-engine');
+    expect(l1?.verification.status).toBe('verified');
+    expect(l1?.from.range?.startLine).toBe(2);
+    expect(l1?.to.range?.startLine).toBe(1);
+    expect(l1?.currentEligible).toBe(true);
+
+    const flowsRes = await graph.listSemanticFlows(repo);
+    expect(flowsRes.items.length).toBe(1);
+    expect(flowsRes.items[0]?.steps.length).toBe(2);
+    expect(flowsRes.items[0]?.gapsAfter).toEqual([]);
+    expect(flowsRes.items[0]?.currentEligible).toBe(true);
+
+    // 修改源文件后再次核对，应捕获 basis 变更并标记为 suspect / stale。
+    await writeFile(
+      join(repo, 'src/core/engine.ts'),
+      'export function compute() {\n  return 99;\n}\nexport function finalizeResult() {\n  return "ok";\n}\n',
+      'utf8',
+    );
+    const checked = await graph.checkSemanticLinks(repo, [{ noteId: 'link-api-engine', version: l1?.version }]);
+    expect(checked[0]?.verification.status).toBe('suspect');
+
+    const linksAfterEdit = await graph.listSemanticLinks(repo);
+    const l1After = linksAfterEdit.items.find(l => l.noteId === 'link-api-engine');
+    expect(l1After?.freshness).toBe('stale');
+    expect(l1After?.currentEligible).toBe(false);
+  });
 });
 
 describe('M2 Batch 3 Git 探测与 ReconcileScheduler 调度闭环', () => {

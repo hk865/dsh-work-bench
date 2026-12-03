@@ -14,6 +14,7 @@ import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import type { GateRunRecord } from '@dsh-workbench/quality-gate';
 import type {
   EpicDagNode,
+  EpicNodeDisposition,
   EpicNodeRun,
   EpicNodeStatus,
   EpicRecord,
@@ -24,6 +25,8 @@ import type {
   KnowledgeDriftReport,
   LoadedArchitectureCatalog,
   ModuleFileV1,
+  SemanticFlowRecord,
+  SemanticLinkRecord,
 } from '@dsh-workbench/workbench-graph';
 import type {
   AdoptedArchitecture,
@@ -52,17 +55,29 @@ import type {
 } from './contracts/goal-decisions.js';
 import type { CoreScope } from './contracts/host-http.js';
 import type { KnowledgeCommitStatus } from './contracts/knowledge.js';
+import {
+  isSemanticRelation,
+  type LinkEndRequestV1,
+  type LinkEvidenceStoredV1,
+  type LinkVerificationV1,
+  type NoteAnchorV1,
+  type SemanticRelationV1,
+} from './contracts/note.js';
 import type {
   AcceptanceObligation,
+  Disposition,
   Phase,
   PlanRevisionSnapshot,
   PlanStage,
+  PlanTaskAssignment,
   RuntimeTask,
+  TaskDispositionChangeV1,
 } from './contracts/plan.js';
 import type { PlatformDutyV1 } from './contracts/platform-duty.js';
 import type { QueryJobRef, QueryRoundKind } from './contracts/query-job.js';
 import type { RoleLineDutyV1 } from './contracts/role-line-duties.js';
 import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES } from './contracts/role-line-duties.js';
+import type { SemanticEndV1, SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from './contracts/semantic-layer.js';
 import type { TaskGraph, TaskRow } from './contracts/task-graph.js';
 import type {
   LineControlV1,
@@ -232,7 +247,7 @@ export function mapEpicToDisplayPhase(
   return 'RUNNING';
 }
 
-/** 将 M3 `EpicNodeStatus` (`'pending' | 'ready' | 'active' | 'done' | 'failed' | 'blocked'`) 映射为前端正交 `Phase`。 */
+/** 将 M3 全部 `EpicNodeStatus`（9 种运行时节点状态）映射为前端正交 `Phase`。 */
 export function mapNodeStatusToPhase(status: EpicNodeStatus): Phase {
   switch (status) {
     case 'pending':
@@ -241,11 +256,15 @@ export function mapNodeStatusToPhase(status: EpicNodeStatus): Phase {
       return 'ready';
     case 'active':
       return 'running';
+    case 'verifying':
+      return 'verifying';
     case 'done':
       return 'satisfied';
     case 'failed':
       return 'failed';
     case 'blocked':
+    case 'awaiting_decision':
+    case 'paused':
       return 'blocked';
   }
 }
@@ -431,7 +450,9 @@ export function projectEpicToTaskGraph(
 
   const runtimeTasks: RuntimeTask[] = [];
   const taskRows: TaskRow[] = [];
+  const assignments: PlanTaskAssignment[] = [];
   const dependsOn: PlanRevisionSnapshot['executionDag']['dependsOn'] = [];
+  const proposalId = `prop-${epic.id}-r${Math.max(1, epic.revision ?? 1)}`;
 
   for (const node of epic.nodes) {
     const stageId = node.phaseId || defaultStageId;
@@ -445,19 +466,45 @@ export function projectEpicToTaskGraph(
     const attempts = node.attempts ?? [];
     const lastAttempt = attempts.at(-1);
 
+    // 处置语义映射到前端正交 Disposition + executionIntent：
+    // - future_intent -> active + plan_only（虚框待启用未来计划）
+    // - deferred / cancelled / superseded -> 对应 Disposition 与变更追踪记录
+    const rawDisp: EpicNodeDisposition = node.disposition ?? 'active';
+    const rowDisposition: Disposition =
+      rawDisp === 'future_intent' ? 'active' : rawDisp;
+    const nodeExecutionIntent =
+      rawDisp === 'future_intent' ? ('plan_only' as const) : executionIntent;
+
     const definition: RuntimeTask = {
       taskId: node.id,
       stageId,
       title: node.title,
       requirementLevel: 'required',
       taskKind: 'work',
-      disposition: 'active',
+      disposition: rowDisposition,
       phase: mappedPhase,
       scope: scopeVal,
-      executionIntent,
+      executionIntent: nodeExecutionIntent,
       ...(plannedFiles.length > 0 ? { plannedFiles } : {}),
     };
     runtimeTasks.push(definition);
+
+    // 将任务语义说明（description + acceptanceCriteria）写入 plan.assignments，供 NodeDetail 的「语义」栏渲染。
+    const semanticParts: string[] = [];
+    if (node.description && node.description.trim().length > 0) {
+      semanticParts.push(node.description.trim());
+    }
+    const acList = (node.acceptanceCriteria ?? []).map((s) => s.trim()).filter(Boolean);
+    if (acList.length > 0) {
+      semanticParts.push(`验收标准：\n- ${acList.join('\n- ')}`);
+    }
+    if (semanticParts.length > 0) {
+      assignments.push({
+        taskId: node.id,
+        role: node.assigneeRole || 'executor',
+        instruction: semanticParts.join('\n\n'),
+      });
+    }
 
     const runId = lastAttempt?.runId || (node.sessionId ? `run-${epic.id}-${node.id}-${attempts.length || 1}` : null);
     const runRef = runId
@@ -475,13 +522,60 @@ export function projectEpicToTaskGraph(
           }
         : null;
 
-    const isEligible = (node.status === 'pending' || node.status === 'ready') && !isDraft;
+    const isEligible =
+      node.status === 'ready' &&
+      !isDraft &&
+      rowDisposition === 'active' &&
+      nodeExecutionIntent !== 'plan_only';
+
+    const statusDetail = node.statusReason || nodeSummaryText(node);
+    const phaseCause: TaskRow['phaseCause'] | undefined =
+      node.status === 'paused'
+        ? {
+            code: 'paused_interrupted',
+            detail: { kernelPaused: true },
+          }
+        : node.status === 'awaiting_decision'
+          ? { code: 'run_outcome_unknown' }
+          : node.status === 'verifying'
+            ? { code: 'verification_running' }
+            : undefined;
+
+    const dispositionChange: TaskDispositionChangeV1 | undefined =
+      rowDisposition !== 'active'
+        ? {
+            taskId: node.id,
+            from: 'active',
+            to: rowDisposition,
+            replacedByTaskId: node.replacedByTaskId ?? null,
+            traced: attempts.length > 0,
+            setIn: planRef,
+            proposalRef: {
+              aggregateType: 'PlanProposal',
+              projectId,
+              workspaceId: scope.workspaceId,
+              proposalId,
+            },
+            reason: {
+              text:
+                node.dispositionReason ||
+                (rowDisposition === 'deferred'
+                  ? '已暂缓到后续轮次处理'
+                  : rowDisposition === 'superseded'
+                    ? '已被新规划任务替代'
+                    : '规划调整已取消'),
+              sources: [],
+              affectedTaskIds: node.replacedByTaskId ? [node.id, node.replacedByTaskId] : [node.id],
+            },
+            actor: { kind: 'human', id: 'user' },
+          }
+        : undefined;
 
     taskRows.push({
       ref: taskRef,
       definition,
       effectivePhase: mappedPhase,
-      disposition: 'active',
+      disposition: rowDisposition,
       currentAttempt,
       execution: runRef,
       eligibilityScope: 'task_state',
@@ -490,18 +584,24 @@ export function projectEpicToTaskGraph(
         : {
             eligible: false,
             reasons: [
-              isDraft
+              isDraft || nodeExecutionIntent === 'plan_only'
                 ? {
                     code: 'task_planning_only',
                     taskId: node.id,
-                    message: `当前处于规划草案状态 (${node.status})`,
+                    message:
+                      rawDisp === 'future_intent'
+                        ? '未来规划任务，尚未进入当前执行'
+                        : `当前处于规划草案状态 (${node.status})`,
                   }
                 : {
                     code: 'task_phase_not_dispatchable',
                     taskId: node.id,
                     phase: mappedPhase,
-                    blocked: node.status === 'blocked',
-                    message: `当前状态 ${node.status}`,
+                    blocked:
+                      node.status === 'blocked' ||
+                      node.status === 'paused' ||
+                      node.status === 'awaiting_decision',
+                    message: statusDetail || `当前状态 ${node.status}`,
                   },
             ],
           },
@@ -509,23 +609,26 @@ export function projectEpicToTaskGraph(
       inputRequirements: [],
       legacyDependencies: [],
       ...(attempts.length > 0 ? { attemptOrdinal: attempts.length } : {}),
+      ...(attempts.length >= 2
+        ? {
+            rework: {
+              entries: [],
+              requeueAutoCount: attempts.length - 1,
+              cap: 5,
+            },
+          }
+        : {}),
+      ...(dispositionChange ? { dispositionChange } : {}),
       ...(node.status === 'failed'
         ? {
             failure: {
               category: 'execution_failed',
-              summary: nodeSummaryText(node) || '节点执行失败',
+              summary: statusDetail || '节点执行失败',
               requeueActors: ['human', 'system'],
             } as unknown as TaskRow['failure'],
           }
         : {}),
-      ...(node.status === 'blocked'
-        ? {
-            phaseCause: {
-              code: 'paused_interrupted',
-              reason: nodeSummaryText(node) || '节点等待放行或人工处理',
-            } as unknown as TaskRow['phaseCause'],
-          }
-        : {}),
+      ...(phaseCause ? { phaseCause } : {}),
     });
 
     for (const depId of node.dependsOn) {
@@ -622,13 +725,14 @@ export function projectEpicToTaskGraph(
     },
   ];
 
-  const planSnapshot: PlanRevisionSnapshot & { acceptedAt?: string } = {
+  const planSnapshot: PlanRevisionSnapshot & { acceptedAt?: string; assignments?: PlanTaskAssignment[] } = {
     schemaVersion: 2,
     planId: planRef.planId,
     planRevision: Math.max(1, epic.revision ?? 1),
     goalId: epic.id,
     stages,
     tasks: runtimeTasks,
+    ...(assignments.length > 0 ? { assignments } : {}),
     obligations,
     taskHierarchy: { parentOf: [] },
     executionDag: { dependsOn },
@@ -636,7 +740,7 @@ export function projectEpicToTaskGraph(
     planHash: sha256Hex(`${epic.id}:${epic.revision ?? 1}:${epic.nodes.map((n) => n.id).join(',')}`),
     acceptedBy: { kind: 'human', actorId: 'user' },
     acceptedAt: epic.updatedAt,
-  } as unknown as PlanRevisionSnapshot & { acceptedAt?: string };
+  } as unknown as PlanRevisionSnapshot & { acceptedAt?: string; assignments?: PlanTaskAssignment[] };
 
   return {
     plan: planSnapshot,
@@ -2006,5 +2110,175 @@ export function buildArchitectureWorkScope(
     modules,
     counts: { runs: runs.length, files: files.length, modules: modules.length },
     sources: { catalog: loadedCatalog?.status === 'ready' ? 'available' : 'not_adopted' },
+  };
+}
+
+/** 根据文件后缀推断语言标识，供 SymbolRequestV1 / SymbolLocatorV1 使用。 */
+function inferLanguageFromPath(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.rs')) return 'rust';
+  return 'unknown';
+}
+
+/** 将 M2 语义端点投影为前端契约 `SemanticEndV1`。 */
+function projectSemanticEndToDto(end: SemanticLinkRecord['from']): SemanticEndV1 {
+  const retiredReasons: SemanticEndV1['anchorRetiredReasons'] = [];
+  if (end.anchorStatus === 'retired') {
+    if (end.anchor.kind === 'module') retiredReasons.push('module_removed');
+    else if (end.anchor.kind === 'interface') retiredReasons.push('interface_removed');
+    else if (end.symbolName) retiredReasons.push('symbol_missing');
+    else retiredReasons.push('file_deleted');
+  }
+
+  let anchor: NoteAnchorV1;
+  let request: LinkEndRequestV1;
+  if (end.anchor.kind === 'module') {
+    anchor = { kind: 'module', moduleId: end.anchor.moduleId };
+    request = { kind: 'module', moduleId: end.anchor.moduleId };
+  } else if (end.anchor.kind === 'interface') {
+    anchor = { kind: 'interface', moduleId: end.anchor.moduleId, interfaceId: end.anchor.interfaceId };
+    request = { kind: 'interface', moduleId: end.anchor.moduleId, interfaceId: end.anchor.interfaceId };
+  } else {
+    const lang = inferLanguageFromPath(end.anchor.path);
+    const symbolLocator = end.symbolName
+      ? {
+          qualifiedName: end.symbolName,
+          language: lang,
+          signatureDigest: '',
+          fileDigest: '',
+          range: end.range ?? { startLine: 1, endLine: 1 },
+        }
+      : undefined;
+    anchor = {
+      kind: 'file',
+      path: end.anchor.path,
+      ...(symbolLocator ? { symbol: symbolLocator } : {}),
+    };
+    request = {
+      kind: 'file',
+      path: end.anchor.path,
+      ...(end.symbolName ? { symbolRequest: { language: lang, name: end.symbolName } } : {}),
+    };
+  }
+
+  return {
+    anchor,
+    request,
+    moduleId: end.moduleId,
+    unresolved: end.moduleId ? null : 'not_owned',
+    anchorStatus: end.anchorStatus,
+    anchorRetiredReasons: retiredReasons,
+  };
+}
+
+/** 将 M2 实时语义核对结果投影为前端 `LinkVerificationV1`。 */
+export function projectSemanticLinkVerification(
+  verification: SemanticLinkRecord['verification'],
+): LinkVerificationV1 {
+  switch (verification.status) {
+    case 'verified':
+      return { status: 'verified' };
+    case 'broken':
+      return { status: 'broken', missing: [0] };
+    case 'suspect':
+      return { status: 'unchecked', reason: 'refs_pending' };
+  }
+}
+
+/** 从端点解析结果提取符合契约的证据定位列表。 */
+function buildSemanticEvidence(rec: SemanticLinkRecord): Array<Omit<LinkEvidenceStoredV1, 'fileDigest' | 'digestBasis'>> {
+  const out: Array<Omit<LinkEvidenceStoredV1, 'fileDigest' | 'digestBasis'>> = [];
+  const addEnd = (end: SemanticLinkRecord['from'], role: 'use' | 'entry') => {
+    const filePath = end.filePath ?? (end.anchor.kind === 'file' ? end.anchor.path : null);
+    if (!filePath) return;
+    const lang = inferLanguageFromPath(filePath);
+    out.push({
+      role,
+      at: {
+        path: filePath,
+        ...(end.symbolName ? { symbolRequest: { language: lang, name: end.symbolName } } : {}),
+        ...(end.range ? { range: end.range } : {}),
+        ...(end.symbolName && end.range
+          ? {
+              symbol: {
+                qualifiedName: end.symbolName,
+                language: lang,
+                signatureDigest: '',
+                fileDigest: '',
+                range: end.range,
+              },
+            }
+          : {}),
+      },
+    });
+  };
+  addEnd(rec.from, 'use');
+  addEnd(rec.to, 'entry');
+  return out;
+}
+
+/** 将 M2 `SemanticLinkRecord` 投影为前端 React 消费的 `SemanticLinkV1`。 */
+export function projectSemanticLinkToDto(rec: SemanticLinkRecord): SemanticLinkV1 {
+  const relation: SemanticRelationV1 = isSemanticRelation(rec.relation) ? rec.relation : 'calls';
+  return {
+    noteId: rec.noteId,
+    version: rec.version,
+    state: 'accepted',
+    relation,
+    from: projectSemanticEndToDto(rec.from),
+    to: projectSemanticEndToDto(rec.to),
+    via: null,
+    key: null,
+    evidence: buildSemanticEvidence(rec),
+    verification: projectSemanticLinkVerification(rec.verification),
+    currentEligible: rec.currentEligible,
+    topic: rec.topic,
+    conclusion: rec.conclusion,
+    source: { kind: 'platform' },
+    goalId: null,
+    confirmedByUser: false,
+    freshness: rec.freshness,
+  };
+}
+
+/** 将 M2 `SemanticFlowRecord` 投影为前端 React 消费的 `SemanticFlowV1`。 */
+export function projectSemanticFlowToDto(rec: SemanticFlowRecord): SemanticFlowV1 {
+  const steps: SemanticFlowStepV1[] = rec.steps.map((s) => {
+    const item = s.item ? projectSemanticLinkToDto(s.item) : null;
+    let problem: SemanticFlowStepV1['problem'] = null;
+    if (!item) {
+      problem = 'not_current';
+    } else if (item.verification.status === 'broken') {
+      problem = 'broken';
+    } else if (item.freshness === 'stale') {
+      problem = 'stale';
+    } else if (item.verification.status === 'unchecked' || item.freshness === 'unchecked') {
+      problem = 'unchecked';
+    } else if (s.problem) {
+      problem = 'stale';
+    }
+    return {
+      link: s.linkNoteId,
+      item,
+      problem,
+    };
+  });
+
+  return {
+    noteId: rec.noteId,
+    version: rec.version,
+    state: 'accepted',
+    topic: rec.topic,
+    conclusion: rec.conclusion,
+    source: { kind: 'platform' },
+    goalId: null,
+    steps,
+    gapsAfter: rec.gapsAfter,
+    currentEligible: rec.currentEligible,
+    freshness: rec.freshness,
   };
 }

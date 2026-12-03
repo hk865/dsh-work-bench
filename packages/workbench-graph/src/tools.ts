@@ -364,13 +364,13 @@ export function createScribeMaintenanceTools(
   const graphMaintain: DshToolDefinition = {
     name: 'graph_maintain',
     description:
-      'Perform full-replacement schema-validated Scribe maintenance inside .workbench/ (upsert_architecture, upsert_module, verify_note, archive_note).',
+      'Perform schema-validated Scribe maintenance inside .workbench/ (upsert_architecture, upsert_module, verify_note, archive_note, deepen_architecture).',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['upsert_architecture', 'upsert_module', 'verify_note', 'archive_note'],
+          enum: ['upsert_architecture', 'upsert_module', 'verify_note', 'archive_note', 'deepen_architecture'],
         },
         payload_json: {
           type: 'string',
@@ -378,6 +378,8 @@ export function createScribeMaintenanceTools(
         },
         architecture: { type: 'object', additionalProperties: true },
         module: { type: 'object', additionalProperties: true },
+        module_id: { type: 'string', description: 'Optional target module ID for deepen_architecture.' },
+        max_depth: { type: 'integer', minimum: 1, maximum: 2, description: 'Optional max depth (1-2) for deepen_architecture.' },
         note_id: { type: 'string' },
         updated_by: { type: 'string' },
         expected_write_rev: { type: 'integer', minimum: 1 },
@@ -464,6 +466,20 @@ export function createScribeMaintenanceTools(
         }
         const res = await service.writeModule(root, decoded as ModuleFileV1);
         return { status: 'updated', ...res };
+      }
+
+      if (action === 'deepen_architecture') {
+        const moduleId = typeof args['module_id'] === 'string' && args['module_id'].trim()
+          ? args['module_id'].trim()
+          : undefined;
+        const maxDepth = typeof args['max_depth'] === 'number' && Number.isSafeInteger(args['max_depth'])
+          ? args['max_depth']
+          : undefined;
+        const res = await service.deepenArchitecture(root, {
+          ...(moduleId !== undefined ? { moduleId } : {}),
+          ...(maxDepth !== undefined ? { maxDepth } : {}),
+        });
+        return { status: 'deepened', ...res };
       }
 
       return { status: 'rejected', reason: `unsupported action: ${String(action)}` };

@@ -22,6 +22,7 @@ import {
   type ClaimOverlapWarning,
   type CreateEpicInput,
   type EpicDagNode,
+  type EpicNodeDisposition,
   type EpicNodeStatus,
   type EpicRecord,
   type ReviseEpicInput,
@@ -86,7 +87,18 @@ export interface RolesEpicService {
     epic: EpicRecord;
     dispatch: DispatchRunnableResult;
   }>;
-  updateNodeStatus(epicId: string, nodeId: string, status: EpicNodeStatus, ticketId?: string | null): EpicRecord;
+  updateNodeStatus(
+    epicId: string,
+    nodeId: string,
+    status: EpicNodeStatus,
+    ticketIdOrOpts?: string | null | { ticketId?: string | null; statusReason?: string },
+  ): EpicRecord;
+  setNodeDisposition(
+    epicId: string,
+    nodeId: string,
+    disposition: EpicNodeDisposition,
+    options?: { reason?: string; replacedByTaskId?: string | null },
+  ): EpicRecord;
   getRunnableNodes(epicId: string): EpicDagNode[];
   getReadyNodes(epicId: string): EpicDagNode[];
   getEpic(epicId: string): EpicRecord | null;
@@ -249,8 +261,13 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
       });
       return { epic: epicService.getEpic(epic.id) ?? epic, dispatch };
     },
-    updateNodeStatus: (epicId, nodeId, status, ticketId) =>
-      epicService.updateNodeStatus(epicId, nodeId, status, ticketId),
+    updateNodeStatus: (epicId, nodeId, status, ticketIdOrOpts) =>
+      epicService.updateNodeStatus(epicId, nodeId, status, ticketIdOrOpts),
+    setNodeDisposition: (epicId, nodeId, disposition, options) => {
+      const updated = epicService.setNodeDisposition(epicId, nodeId, disposition, options);
+      dispatcher.emitEvent({ type: 'epic_revised', epicId: updated.id, revision: updated.revision ?? 1 });
+      return updated;
+    },
     getRunnableNodes: epicId => epicService.getRunnableNodes(epicId),
     getReadyNodes: epicId => epicService.getReadyNodes(epicId),
     getEpic: epicId => epicService.getEpic(epicId),
