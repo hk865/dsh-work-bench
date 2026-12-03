@@ -992,4 +992,76 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       await rm(monoRepo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('稀疏检出、ESM 无后缀相对导入、未知语言后缀与未入库 C++ 源码均能诚实处理', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-fixes-'));
+    const svc = new CodeAnalysisService();
+    try {
+      // 1) 初始化仓库并构造：ESM 无根 tsconfig 子包、未知 .cu 后缀文件、与 compile_commands.json 并存的未入库 C++ 文件。
+      await runGit(tmpRepo, ['init']);
+      await runGit(tmpRepo, ['config', 'user.name', 'Test User']);
+      await runGit(tmpRepo, ['config', 'user.email', 'test@example.com']);
+
+      await mkdir(join(tmpRepo, 'packages/esm-pkg/src'), { recursive: true });
+      await writeFile(
+        join(tmpRepo, 'packages/esm-pkg/package.json'),
+        JSON.stringify({ name: '@acme/esm-pkg', type: 'module' }, null, 2),
+        'utf8',
+      );
+      await writeFile(join(tmpRepo, 'packages/esm-pkg/src/helper.ts'), 'export const val = 42;\n', 'utf8');
+      await writeFile(
+        join(tmpRepo, 'packages/esm-pkg/src/entry.ts'),
+        "import { val } from './helper';\nexport const out = val;\n",
+        'utf8',
+      );
+      await writeFile(join(tmpRepo, 'kernel.cu'), '__global__ void k() {}\n', 'utf8');
+      await writeFile(join(tmpRepo, 'configured.cpp'), 'int helperFn() { return 1; }\nint mainFn() { return helperFn(); }\n', 'utf8');
+      await writeFile(join(tmpRepo, 'unconfigured.cpp'), 'int strayFn() { return 2; }\n', 'utf8');
+      await writeFile(
+        join(tmpRepo, 'compile_commands.json'),
+        JSON.stringify([{ directory: tmpRepo, file: 'configured.cpp', arguments: ['clang++', '-c', 'configured.cpp'] }], null, 2),
+        'utf8',
+      );
+      await runGit(tmpRepo, ['add', '.']);
+      await runGit(tmpRepo, ['commit', '-m', 'fixtures']);
+
+      // 2) ESM "type": "module" 无根 tsconfig.json 时，'./helper' 应回退解析出真实文件边。
+      const graphBeforeSparse = await svc.captureFileGraph(tmpRepo);
+      expect(graphBeforeSparse.status).toBe('ready');
+      if (graphBeforeSparse.status === 'ready') {
+        expect(
+          graphBeforeSparse.value.edges.some(
+            e => e.from === 'packages/esm-pkg/src/entry.ts' && e.to === 'packages/esm-pkg/src/helper.ts',
+          ),
+        ).toBe(true);
+      }
+
+      // 3) 启用 core.sparseCheckout=true 后，listProjectFiles 回退本地遍历仍可成功完成图谱抓取。
+      await runGit(tmpRepo, ['config', 'core.sparseCheckout', 'true']);
+      const sparseGraph = await svc.captureFileGraph(tmpRepo);
+      expect(sparseGraph.status).toBe('ready');
+
+      // 4) 未知后缀（如 .cu）未显式指定 language 时，诚实返回 unsupported + unknown。
+      const cuRes = await svc.querySymbols(tmpRepo, { path: 'kernel.cu', operation: 'symbols' });
+      expect(cuRes.status).toBe('unsupported');
+      expect(cuRes.language).toBe('unknown');
+
+      // 5) 对未列入 compile_commands.json 的 C++ 文件查询语义操作时，must 标记 complete: false 并提示原因。
+      if (existsSync(LIBCLANG_PATH)) {
+        const unconfCalls = await svc.querySymbols(tmpRepo, { path: 'unconfigured.cpp', operation: 'calls' });
+        expect(unconfCalls.status).toBe('ready');
+        expect(unconfCalls.complete).toBe(false);
+        expect(unconfCalls.coverageReason).toContain('compile_commands.json');
+      }
+
+      // 6) 删除 compile_commands.json 后，C++ calls 应在预检阶段直接返回 unsupported（不预读源码）。
+      await rm(join(tmpRepo, 'compile_commands.json'));
+      const noDbCalls = await svc.querySymbols(tmpRepo, { path: 'configured.cpp', operation: 'calls' });
+      expect(noDbCalls.status).toBe('unsupported');
+      expect(noDbCalls.reason).toContain('compile_commands.json');
+    } finally {
+      await svc.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

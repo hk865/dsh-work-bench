@@ -623,4 +623,63 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     const modLook = await graph.look(repo, 'module:core');
     expect(Buffer.byteLength(JSON.stringify(modLook), 'utf8')).toBeLessThanOrEqual(16 * 1024);
   });
+
+  it('recordNote 修订省略 kind 时保留原类型，且 bootstrapArchitecture 自动折叠成环 src 子分桶为合法 DAG', async () => {
+    await mkdir(join(repo, '.workbench/modules'), { recursive: true });
+    await graph.writeArchitecture(repo, {
+      modules: ['core'],
+      crossWorkspace: { dependsOn: [], contains: [] },
+    });
+    await graph.writeModule(repo, {
+      id: 'core',
+      name: 'Core',
+      responsibility: 'Core module',
+      paths: ['src'],
+      interfaces: [],
+      dependsOn: [],
+    });
+
+    // 1) 写入 kind: 'decision'，随后修订同 noteId 但省略 kind，必须保留 'decision' 而非静默降级为 'understanding'。
+    const first = await graph.recordNote(repo, {
+      noteId: 'keep-decision-kind',
+      anchor: 'module:core',
+      kind: 'decision',
+      topic: 'Keep Kind',
+      conclusion: 'Initial decision.',
+      body: 'v1',
+    });
+    expect(first.status).toBe('recorded');
+    const second = await graph.recordNote(repo, {
+      noteId: 'keep-decision-kind',
+      anchor: 'module:core',
+      topic: 'Keep Kind',
+      conclusion: 'Updated decision.',
+      body: 'v2',
+    });
+    expect(second.status).toBe('recorded');
+    const looked = await graph.look(repo, 'note:keep-decision-kind');
+    expect((looked.data as { note?: { kind?: string } }).note?.kind).toBe('decision');
+
+    // 2) 构造 src/alpha <-> src/beta 互引与独立的 src/leaf 子目录，冷启动 bootstrap 应仅折叠成环子分桶而保留 src-leaf，并形成无环 DAG。
+    const bootRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-boot-dag-'));
+    try {
+      await mkdir(join(bootRepo, 'src/alpha'), { recursive: true });
+      await mkdir(join(bootRepo, 'src/beta'), { recursive: true });
+      await mkdir(join(bootRepo, 'src/leaf'), { recursive: true });
+      await writeFile(join(bootRepo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext' }, include: ['src/**/*.ts'] }), 'utf8');
+      await writeFile(join(bootRepo, 'src/leaf/util.ts'), 'export const LEAF = 1;\n', 'utf8');
+      await writeFile(join(bootRepo, 'src/alpha/a.ts'), "import { b } from '../beta/b.js';\nimport { LEAF } from '../leaf/util.js';\nexport const a = () => b() + LEAF;\n", 'utf8');
+      await writeFile(join(bootRepo, 'src/beta/b.ts'), "import { a } from '../alpha/a.js';\nexport const b = () => (a ? 1 : 0);\n", 'utf8');
+
+      const bootRes = await graph.bootstrapArchitecture(bootRepo);
+      expect(bootRes.modules).toBe(2);
+      const cmpRes = await graph.compareArchitecture(bootRepo);
+      expect(cmpRes.status).toBe('ready');
+      expect(cmpRes.catalogConflicts).toEqual([]);
+      const loaded = await graph.loadArchitecture(bootRepo);
+      expect(loaded.modules.map(m => m.id).sort()).toEqual(['src', 'src-leaf']);
+    } finally {
+      await rm(bootRepo, { recursive: true, force: true });
+    }
+  });
 });

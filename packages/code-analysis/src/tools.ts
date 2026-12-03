@@ -162,6 +162,10 @@ export function createCodeAnalysisTools(
           type: 'string',
           description: 'Optional git commit OID or ref (defaults to HEAD).',
         },
+        prefix: {
+          type: 'string',
+          description: 'Optional workspace-relative directory prefix to scope diff and duplicate scanning.',
+        },
         include_duplicates: {
           type: 'boolean',
           description: 'Whether to run duplicate declaration & literal candidate detection (defaults to true).',
@@ -180,10 +184,14 @@ export function createCodeAnalysisTools(
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
       const { freshnessMode, excludeKnowledgeDir } = resolveReviewerPolicy(exec);
+      const prefix = typeof args['prefix'] === 'string' && args['prefix'].trim().length > 0
+        ? args['prefix'].trim()
+        : undefined;
       const result = await service.analyzeWorkspaceDiff(
         root,
         {
           ...(typeof args['base_commit'] === 'string' ? { baseCommit: args['base_commit'] } : {}),
+          ...(prefix ? { prefix } : {}),
           ...(freshnessMode ? { freshnessMode } : {}),
           ...(excludeKnowledgeDir ? { excludeKnowledgeDir: true } : {}),
           includeDuplicates: args['include_duplicates'] !== false,

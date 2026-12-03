@@ -479,6 +479,28 @@ export function createWorkspaceGitReadAccess(binding: WorkspaceGitReadBinding): 
       const handle = await binding.acquireRootHandle();
       try {
         binding.signal.throwIfAborted();
+        const cwd = handleCwd(handle);
+        // 稀疏检出仓库中 `git ls-files --cached` 会吐出未落盘的全量索引条目（如 Linux 内核约 9.7 万条），
+        // 改由调用方回退到本地文件遍历以仅扫描实际检出文件。
+        const probe = await probeWorkTree(cwd, binding.signal);
+        if (probe.kind !== 'work_tree') return probe;
+        try {
+          const sparseCheck = await runGitProcess({
+            cwd,
+            args: ['config', '--bool', '--get', 'core.sparseCheckout'],
+            maxStdout: 1024,
+            signal: binding.signal,
+          });
+          if (sparseCheck.aborted) {
+            binding.signal.throwIfAborted();
+            return { kind: 'not_repository' };
+          }
+          if (sparseCheck.code === 0 && sparseCheck.stdout.toString('utf8').trim() === 'true') {
+            return { kind: 'unusable', reason: '稀疏检出工作区，改用本地文件遍历' };
+          }
+        } catch {
+          // 配置读取失败时继续走标准 ls-files 分支进行错误分类。
+        }
         // Deliberately no openRepository: the workspace root may be a subdirectory of the
         // repository, and paths must stay relative to this authorized root.
         return await runProjectListing(handle, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], binding.signal);

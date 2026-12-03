@@ -42,6 +42,7 @@ import {
   decodeArchitectureFile,
   decodeModuleFile,
   decodeNoteFile,
+  detectModuleCycles,
   encodeArchitectureFile,
   encodeModuleFile,
   encodeNoteFile,
@@ -1981,7 +1982,6 @@ export class WorkbenchGraphService {
       };
     }
 
-    const kind: NoteKindV1 = input.kind ?? 'understanding';
     let parsedExtraAnchors: NoteAnchorV1[] | undefined;
     if (input.extraAnchors !== undefined) {
       parsedExtraAnchors = [];
@@ -2094,7 +2094,8 @@ export class WorkbenchGraphService {
               ? slugify(anchor.moduleId)
               : 'files';
 
-      // 字段级更新语义：已有 noteId 修订时，省略可选数组/字段保留原值，显式传 [] 才清空。
+      // 字段级更新语义：已有 noteId 修订时，省略可选数组/字段（含 kind）保留原值，显式传 [] 才清空。
+      const kind: NoteKindV1 = input.kind ?? existingNote?.kind ?? 'understanding';
       const extraAnchors = parsedExtraAnchors ?? existingNote?.extraAnchors ?? [];
       const basisFiles = explicitBasisFiles ?? existingNote?.basisFiles ?? [];
       const supersedes =
@@ -3756,21 +3757,77 @@ export class WorkbenchGraphService {
 
     finalBuckets.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-    const fileToModule = new Map<string, string>();
-    const dependsByModule = new Map<string, Set<string>>();
-    for (const bucket of finalBuckets) {
-      dependsByModule.set(bucket.id, new Set());
-      for (const f of bucket.files) {
-        fileToModule.set(f, bucket.id);
+    const computeDependsByModule = (activeBuckets: readonly ModuleBucket[]): Map<string, Set<string>> => {
+      const fileToModule = new Map<string, string>();
+      const deps = new Map<string, Set<string>>();
+      for (const bucket of activeBuckets) {
+        deps.set(bucket.id, new Set());
+        for (const f of bucket.files) {
+          fileToModule.set(f, bucket.id);
+        }
       }
-    }
+      for (const edge of graphRes.value.edges) {
+        const fromMod = fileToModule.get(edge.from);
+        const toMod = fileToModule.get(edge.to);
+        if (fromMod && toMod && fromMod !== toMod) {
+          deps.get(fromMod)?.add(toMod);
+        }
+      }
+      return deps;
+    };
 
-    for (const edge of graphRes.value.edges) {
-      const fromMod = fileToModule.get(edge.from);
-      const toMod = fileToModule.get(edge.to);
-      if (fromMod && toMod && fromMod !== toMod) {
-        dependsByModule.get(fromMod)?.add(toMod);
+    const isSrcOnlyBucket = (bucket: ModuleBucket): boolean =>
+      bucket.paths.size > 0 && [...bucket.paths].every(p => p === 'src' || p.startsWith('src/'));
+
+    // 分层单包仓库按 src/<subDir> 切分后易形成模块级双向依赖环（如 hono / stripe-node）；
+    // 将成环的纯 src/* 子分桶合并回父模块 src，确保冷启动生成合法 DAG。
+    let dependsByModule = computeDependsByModule(finalBuckets);
+    while (finalBuckets.length > 1) {
+      const bucketById = new Map(finalBuckets.map(b => [b.id, b] as const));
+      const depEdges: { from: string; to: string }[] = [];
+      for (const [from, tos] of dependsByModule.entries()) {
+        for (const to of tos) depEdges.push({ from, to });
       }
+      const cycles = detectModuleCycles(
+        finalBuckets.map(b => b.id),
+        depEdges,
+      );
+      const srcCycleMembers = new Set<string>();
+      for (const component of cycles) {
+        if (component.length < 2) continue;
+        if (component.every(id => {
+          const b = bucketById.get(id);
+          return b ? isSrcOnlyBucket(b) : false;
+        })) {
+          for (const id of component) srcCycleMembers.add(id);
+        }
+      }
+      if (srcCycleMembers.size === 0) break;
+
+      const target = bucketById.get('src') ?? {
+        id: 'src',
+        paths: new Set<string>(),
+        files: new Set<string>(),
+      };
+      for (const id of srcCycleMembers) {
+        if (id === 'src') continue;
+        const member = bucketById.get(id);
+        if (!member) continue;
+        for (const p of member.paths) target.paths.add(p);
+        for (const f of member.files) target.files.add(f);
+      }
+      if (target.paths.has('src')) {
+        for (const p of [...target.paths]) {
+          if (p !== 'src') target.paths.delete(p);
+        }
+      }
+      const nextBuckets = finalBuckets.filter(b => b.id === 'src' || !srcCycleMembers.has(b.id));
+      if (!bucketById.has('src')) {
+        nextBuckets.push(target);
+      }
+      nextBuckets.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      finalBuckets = nextBuckets;
+      dependsByModule = computeDependsByModule(finalBuckets);
     }
 
     const writeOpts = opts.lineRef !== undefined ? { lineRef: opts.lineRef } : {};

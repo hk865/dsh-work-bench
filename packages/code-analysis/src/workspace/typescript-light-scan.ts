@@ -127,6 +127,73 @@ function extractExportCandidates(exportsField: unknown, subpath: string): string
   return candidates;
 }
 
+const isAcceptableSourceTarget = (
+  material: ReadonlyMap<string, MaterialFile>,
+  allowJs: boolean,
+  rel: string,
+): boolean => {
+  if (!material.has(rel)) return false;
+  const ext = extensionOf(rel);
+  if (ext === null) return false;
+  if (JS_EXTENSION.test(rel)) return allowJs;
+  return true;
+};
+
+const probeTargetStem = (
+  material: ReadonlyMap<string, MaterialFile>,
+  allowJs: boolean,
+  allowedExts: readonly string[],
+  stemPath: string,
+): string | null => {
+  for (const ext of allowedExts) {
+    const candidate = `${stemPath}${ext}`;
+    if (isAcceptableSourceTarget(material, allowJs, candidate)) return candidate;
+  }
+  for (const ext of allowedExts) {
+    const candidate = `${stemPath}/index${ext}`;
+    if (isAcceptableSourceTarget(material, allowJs, candidate)) return candidate;
+  }
+  return null;
+};
+
+const stripSwappableSourceExt = (rel: string): string => {
+  const lower = rel.toLowerCase();
+  for (const suffix of EXT_SWAP_SUFFIXES) {
+    if (lower.endsWith(suffix)) {
+      return rel.slice(0, -suffix.length);
+    }
+  }
+  return rel;
+};
+
+/**
+ * 构建无根配置时的相对路径回退解析器（零磁盘 I/O）：
+ * 当工作区缺少根 `tsconfig.json` 且子包声明 `"type": "module"` 导致 TS NodeNext
+ * 拒绝无后缀相对导入（如 `./focusManager`）时，按 bundler 风格在冻结 `material` 内解析。
+ */
+function buildRelativeFallbackResolver(
+  material: ReadonlyMap<string, MaterialFile>,
+  allowJs: boolean,
+): (sourceRelative: string, specifier: string) => string | null {
+  const allowedExts = allowJs ? [...TS_TARGET_EXTENSIONS, ...JS_TARGET_EXTENSIONS] : [...TS_TARGET_EXTENSIONS];
+  return (sourceRelative: string, specifier: string): string | null => {
+    if (!specifier) return null;
+    if (specifier !== '.' && specifier !== '..' && !specifier.startsWith('./') && !specifier.startsWith('../')) {
+      return null;
+    }
+    const baseDir = posix.dirname(sourceRelative);
+    const joined = baseDir === '.' ? specifier : `${baseDir}/${specifier}`;
+    const normalized = posix.normalize(joined.replace(/\\/g, '/'));
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('/') || normalized.startsWith('..')) {
+      return null;
+    }
+    const cleanRel = normalized.replace(/\/$/, '');
+    if (!cleanRel || cleanRel === '.') return null;
+    if (isAcceptableSourceTarget(material, allowJs, cleanRel)) return cleanRel;
+    return probeTargetStem(material, allowJs, allowedExts, stripSwappableSourceExt(cleanRel));
+  };
+}
+
 /**
  * 基于当前冻结的 `material` 构建 monorepo workspace 子包解析器（零磁盘 I/O）：
  * 将 `@scope/pkg` 或 `@scope/pkg/sub` 解析为包目录内真实存在的源/声明文件路径。
@@ -166,35 +233,9 @@ function buildWorkspacePackageResolver(
   const pkgNames = [...byName.keys()].sort((a, b) => b.length - a.length);
   const allowedExts = allowJs ? [...TS_TARGET_EXTENSIONS, ...JS_TARGET_EXTENSIONS] : [...TS_TARGET_EXTENSIONS];
 
-  const isAcceptableTarget = (rel: string): boolean => {
-    if (!material.has(rel)) return false;
-    const ext = extensionOf(rel);
-    if (ext === null) return false;
-    if (JS_EXTENSION.test(rel)) return allowJs;
-    return true;
-  };
-
-  const probeStem = (stemPath: string): string | null => {
-    for (const ext of allowedExts) {
-      const candidate = `${stemPath}${ext}`;
-      if (isAcceptableTarget(candidate)) return candidate;
-    }
-    for (const ext of allowedExts) {
-      const candidate = `${stemPath}/index${ext}`;
-      if (isAcceptableTarget(candidate)) return candidate;
-    }
-    return null;
-  };
-
-  const stripSwappableExt = (rel: string): string => {
-    const lower = rel.toLowerCase();
-    for (const suffix of EXT_SWAP_SUFFIXES) {
-      if (lower.endsWith(suffix)) {
-        return rel.slice(0, -suffix.length);
-      }
-    }
-    return rel;
-  };
+  const isAcceptableTarget = (rel: string): boolean => isAcceptableSourceTarget(material, allowJs, rel);
+  const probeStem = (stemPath: string): string | null => probeTargetStem(material, allowJs, allowedExts, stemPath);
+  const stripSwappableExt = stripSwappableSourceExt;
 
   const probeCandidate = (pkgDir: string, rawCandidate: string): string | null => {
     const normalized = posix.normalize(rawCandidate.replace(/\\/g, '/').replace(/^\.\//, ''));
@@ -512,6 +553,7 @@ export async function scanTypeScript(input: LightScanInput): Promise<LightScanRe
     return rootSet.has(posix.normalize(SOURCE_ROOT + target)) ? target : null;
   };
   const resolveWorkspacePackage = buildWorkspacePackageResolver(material, allowJs);
+  const resolveRelativeFallback = chosenConfig === null ? buildRelativeFallbackResolver(material, allowJs) : null;
 
   const resolveModuleReference = (sourceFile: ts.SourceFile, reference: Extract<RawReference, { kind: 'module' }>): { target: string | null; resolution: 'resolved' | 'unknown' } => {
     const mode = ts.getModeForUsageLocation(sourceFile, reference.node, options);
@@ -529,6 +571,19 @@ export async function scanTypeScript(input: LightScanInput): Promise<LightScanRe
       const accepted = acceptedTarget(wsTarget);
       if (accepted !== null) {
         return { target: accepted, resolution: 'resolved' };
+      }
+    }
+    // 无根配置（chosenConfig === null）时，对被 ESM package.json 拒绝的无后缀相对导入做 bundler 风格回退。
+    if (resolveRelativeFallback !== null) {
+      const sourceRel = relativeOf(sourceFile.fileName);
+      if (sourceRel !== null) {
+        const relTarget = resolveRelativeFallback(sourceRel, reference.specifier);
+        if (relTarget !== null) {
+          const accepted = acceptedTarget(relTarget);
+          if (accepted !== null) {
+            return { target: accepted, resolution: 'resolved' };
+          }
+        }
       }
     }
     return { target: null, resolution: 'unknown' };

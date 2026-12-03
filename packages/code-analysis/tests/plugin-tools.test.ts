@@ -146,8 +146,18 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     const revSymPrefix = await revSym.execute({ prefix: '.workbench' }, { signal: ac.signal });
     expect(revSymPrefix['status']).toBe('rejected');
 
-    // 普通 Worker 不受 Reviewer 限制，workspace_diff 仍正常运行并返回更改清单。
+    // Reviewer 对 workspace_diff 传入 .workbench* prefix 同样必须被拒绝；Worker 则可使用合法 prefix 缩窄 diff 范围。
+    const revDiffKnowledgePrefix = await revDiff.execute({ prefix: '.workbench/notes' }, { signal: ac.signal });
+    expect(revDiffKnowledgePrefix['status']).toBe('rejected');
+
     const workerDiff = workerTools.find(t => t.name === 'workspace_diff')!;
+    const workerScopedDiff = await workerDiff.execute({ prefix: 'src' }, { signal: ac.signal });
+    expect(workerScopedDiff['status']).toBe('ready');
+    const scopedChanges = workerScopedDiff['changes'] as Array<{ path: string }>;
+    expect(scopedChanges.some(c => c.path === 'src/index.ts')).toBe(true);
+    expect(scopedChanges.some(c => c.path.startsWith('.workbench'))).toBe(false);
+
+    // 普通 Worker 不受 Reviewer 限制，workspace_diff 默认正常运行并返回更改清单。
     const workerDiffRes = await workerDiff.execute({}, { signal: ac.signal });
     expect(workerDiffRes['status']).toBe('ready');
     expect((workerDiffRes['changes'] as Array<{ path: string }>).some(c => c.path === '.workbench/notes/sentinel/secret.md')).toBe(true);

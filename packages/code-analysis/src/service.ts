@@ -88,7 +88,7 @@ export type SymbolQueryOptions = {
 
 export type SymbolQueryResult = {
   status: 'ready' | 'unsupported' | 'rejected';
-  language: CodeLanguage;
+  language: CodeLanguage | 'unknown';
   operation: SymbolOperation;
   engine?: string;
   complete: boolean;
@@ -173,13 +173,18 @@ const PYTHON_EXTS = new Set(['.py', '.pyi']);
 const CPP_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inc', '.ipp', '.inl', '.tcc', '.def']);
 const TS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 
-function detectLanguage(path?: string): CodeLanguage {
+function detectLanguage(path?: string): CodeLanguage | null {
   if (!path) return 'typescript';
   const ext = extname(path).toLowerCase();
   if (PYTHON_EXTS.has(ext)) return 'python';
   if (CPP_EXTS.has(ext)) return 'cpp';
   if (TS_EXTS.has(ext)) return 'typescript';
-  return 'typescript';
+  // 未识别后缀（如 .cu / .rs / Makefile）不再静默回落到 TypeScript，由上层显式返回 unsupported。
+  return null;
+}
+
+function normalizeQueryPathArg(raw: string | undefined): string {
+  return raw ? posix.normalize(raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')) : '';
 }
 
 function workspaceIdFor(resolvedRoot: string): string {
@@ -889,21 +894,19 @@ export class CodeAnalysisService {
   ): Promise<SymbolQueryResult> {
     const entry = await this.ensureWorkspace(workspaceRoot);
     const ctx = this.callContext(entry, signal);
-    const language = opts.language ?? detectLanguage(opts.path);
+    const detectedLanguage = opts.language ?? detectLanguage(opts.path);
     const operation = opts.operation ?? 'symbols';
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
     const offset = Math.max(0, opts.offset ?? 0);
     const freshnessMode: FreshnessMode = opts.freshnessMode ?? this.options.freshnessMode ?? 'hybrid';
 
     if (opts.excludeKnowledgeDir) {
-      const normalizeArg = (raw: string | undefined): string =>
-        raw ? posix.normalize(raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')) : '';
-      const normPath = normalizeArg(opts.path);
-      const normPrefix = normalizeArg(opts.prefix);
+      const normPath = normalizeQueryPathArg(opts.path);
+      const normPrefix = normalizeQueryPathArg(opts.prefix);
       if ((normPath && withinKnowledgeDirectory(normPath)) || (normPrefix && withinKnowledgeDirectory(normPrefix))) {
         return {
           status: 'rejected',
-          language,
+          language: detectedLanguage ?? 'unknown',
           operation,
           complete: false,
           hasMore: false,
@@ -914,6 +917,22 @@ export class CodeAnalysisService {
         };
       }
     }
+
+    if (detectedLanguage === null) {
+      return {
+        status: 'unsupported',
+        language: 'unknown',
+        operation,
+        complete: false,
+        hasMore: false,
+        nextOffset: null,
+        totalMatched: 0,
+        items: [],
+        reason: `unsupported language for path: ${opts.path}`,
+      };
+    }
+
+    const language: CodeLanguage = detectedLanguage;
 
     if (language === 'python' && operation === 'symbols') {
       return this.queryPythonSymbolsFallback(entry, ctx, opts, limit, offset, freshnessMode);
@@ -940,6 +959,8 @@ export class CodeAnalysisService {
       let engine = 'libclang';
       let pageCount = 0;
       let partialError: { status: 'unsupported' | 'rejected'; reason: string } | null = null;
+      let targetUnconfigured = false;
+      const normTargetPath = opts.path ? normalizeQueryPathArg(opts.path) : '';
 
       while (upstreamOffset !== null && pageCount < CPP_MAX_PAGES) {
         pageCount += 1;
@@ -963,6 +984,17 @@ export class CodeAnalysisService {
           break;
         }
         engine = cppRes.engine;
+        // 若显式查询的 C/C++ 文件不在 compile_commands.json 覆盖范围内，显式标记 complete: false 防止静默空结果。
+        if (normTargetPath) {
+          const coverage = (cppRes as { coverage?: { unconfiguredSources?: unknown } }).coverage;
+          if (
+            coverage
+            && Array.isArray(coverage.unconfiguredSources)
+            && coverage.unconfiguredSources.some(p => typeof p === 'string' && p === normTargetPath)
+          ) {
+            targetUnconfigured = true;
+          }
+        }
         for (const row of cppRes.results) {
           const compact = mapCppRowToCompactHit(row, opts.path ?? '');
           if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(compact.path)) continue;
@@ -991,6 +1023,7 @@ export class CodeAnalysisService {
       }
 
       const exhausted = upstreamOffset === null && partialError === null;
+      const complete = exhausted && !targetUnconfigured;
       const hasMore = mappedMatched.length > offset + limit || !exhausted;
       const nextOffset = hasMore ? offset + limit : null;
       const coverageReason =
@@ -1000,14 +1033,16 @@ export class CodeAnalysisService {
             ? pageCount >= CPP_MAX_PAGES
               ? `reached C++ upstream page limit (${CPP_MAX_PAGES} pages)`
               : 'stopped after collecting requested window + 1'
-            : undefined;
+            : targetUnconfigured
+              ? `path is not listed in compile_commands.json: ${opts.path}`
+              : undefined;
 
       return {
         status: 'ready',
         language: 'cpp',
         operation,
         engine,
-        complete: exhausted,
+        complete,
         hasMore,
         nextOffset,
         ...(coverageReason ? { coverageReason } : {}),
@@ -1199,6 +1234,21 @@ export class CodeAnalysisService {
     const entry = await this.ensureWorkspace(workspaceRoot);
     const ctx = this.callContext(entry, signal);
     const maxBytes = Math.max(256, Math.min(opts.maxBytes ?? DEFAULT_DIFF_MAX_BYTES, DEFAULT_DIFF_MAX_BYTES));
+
+    if (opts.excludeKnowledgeDir && opts.prefix) {
+      const normPrefix = normalizeQueryPathArg(opts.prefix);
+      if (normPrefix && withinKnowledgeDirectory(normPrefix)) {
+        return {
+          status: 'rejected',
+          baseCommit: null,
+          changes: [],
+          duplicates: null,
+          summary: 'Diff comparison rejected: path excluded for blind reviewer',
+          summaryTruncated: false,
+          reason: 'path excluded for blind reviewer',
+        };
+      }
+    }
 
     let baseCommit: string | null = null;
     if (opts.baseCommit) {

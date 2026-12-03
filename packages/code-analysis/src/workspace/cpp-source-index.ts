@@ -20,6 +20,30 @@ export class CppSourceIndex {
   private previousByScope = new Map<string, Map<string, string>>();
   constructor(private readonly access: ProjectSourceAccess, private readonly options: { libraryPath?: string; pythonPath?: string } = {}) {}
 
+  private async inspectCompileDatabases(signal: AbortSignal, configPath?: string): Promise<
+    | { status: 'ready'; configPath: string }
+    | { status: 'unsupported' | 'rejected'; message: string }
+  > {
+    const inventory = await this.access.inventory(signal);
+    if (inventory.truncated) throw Error('C/C++ project inventory incomplete; narrow workspace');
+    const configs = [...new Set(inventory.paths)]
+      .filter(p => safe(p) && !ignored(p) && this.access.allowed(p) && isCompileDatabase(p))
+      .sort();
+    const chosen = configPath ?? (configs.includes('compile_commands.json') ? 'compile_commands.json' : configs.length === 1 ? configs[0]! : undefined);
+    if (!chosen) {
+      return {
+        status: 'unsupported',
+        message: configs.length
+          ? 'Multiple compilation databases; select configPath explicitly'
+          : 'C/C++ semantic analysis requires a readable compile_commands.json; no compiler flags are invented',
+      };
+    }
+    if (!configs.includes(chosen)) {
+      return { status: 'rejected', message: 'compilation database unavailable' };
+    }
+    return { status: 'ready', configPath: chosen };
+  }
+
   private async capture(signal: AbortSignal, prefix?: string) {
     const identity = await this.access.sourceIdentity(), inventory = await this.access.inventory(signal);
     if (inventory.truncated) throw Error('C/C++ project inventory incomplete; narrow workspace');
@@ -56,10 +80,14 @@ export class CppSourceIndex {
       for (const p of [query.path, normalizedPrefix, query.configPath]) if (p !== undefined && (!safe(p) || ignored(p) || !this.access.allowed(p))) throw Error('path outside readable scope');
       const offset = query.offset ?? 0, limit = query.limit ?? 100;
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw Error('invalid pagination');
+      // 先仅凭路径清单校验 compile_commands.json 是否存在，避免在无编译数据库的大仓库中提前读取 64 MiB 源码后才报 unsupported。
+      const precheck = await this.inspectCompileDatabases(signal, query.configPath);
+      if (precheck.status !== 'ready') {
+        if (precheck.status === 'rejected') throw Error(precheck.message);
+        return precheck;
+      }
       const captured = await this.capture(signal, normalizedPrefix);
-      const configs = captured.files.filter(f => isCompileDatabase(f.path));
-      const configPath = query.configPath ?? (configs.some(f => f.path === 'compile_commands.json') ? 'compile_commands.json' : configs.length === 1 ? configs[0]!.path : undefined);
-      if (!configPath) return { status: 'unsupported' as const, message: configs.length ? 'Multiple compilation databases; select configPath explicitly' : 'C/C++ semantic analysis requires a readable compile_commands.json; no compiler flags are invented' };
+      const configPath = precheck.configPath;
       if (!captured.files.some(f => f.path === configPath)) throw Error('compilation database unavailable');
       if (query.path && !captured.files.some(f => f.path === query.path && source(f.path))) throw Error('C/C++ source unavailable or outside indexed scope');
       if (['definitions', 'references'].includes(query.operation)) {

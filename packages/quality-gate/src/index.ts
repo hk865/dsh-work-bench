@@ -146,7 +146,7 @@ function extractCandidatePaths(args: unknown): string[] {
   if (!args || typeof args !== 'object') return [];
   const rec = args as Record<string, unknown>;
   const paths: string[] = [];
-  for (const key of ['path', 'file_path', 'filePath', 'target', 'pattern', 'cwd', 'dir', 'directory']) {
+  for (const key of ['path', 'file_path', 'filePath', 'target', 'pattern', 'cwd', 'dir', 'directory', 'prefix']) {
     if (typeof rec[key] === 'string' && rec[key].length > 0) paths.push(rec[key]);
   }
   if (Array.isArray(rec['paths'])) {

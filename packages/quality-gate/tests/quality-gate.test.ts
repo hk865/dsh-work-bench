@@ -723,6 +723,8 @@ describe('@dsh-workbench/quality-gate', () => {
         { name: 'read', arguments: { paths: ['src/a.ts', '.workbench/notes/sentinel/secret.md'] } },
         { name: 'grep', arguments: { cwd: '.workbench/notes', query: 'secret' } },
         { name: 'bash', arguments: { command: 'cat .workbench/notes/sentinel/secret.md' } },
+        { name: 'workspace_diff', arguments: { prefix: '.workbench' } },
+        { name: 'code_symbols', arguments: { prefix: '.workbench/notes' } },
       ]) {
         const blocked = guards
           .map(fn =>
