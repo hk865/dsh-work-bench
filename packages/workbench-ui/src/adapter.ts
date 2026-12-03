@@ -518,17 +518,18 @@ export class WorkbenchHostAdapter {
       }
 
       case 'structural-approval/save': {
-        if (body.proposals === 'auto' || body.proposals === 'ask') {
-          this.settingsState.structuralApproval.proposals = body.proposals;
+        const val = body.value && typeof body.value === 'object' ? asRec(body.value) : body;
+        if (val.proposals === 'auto' || val.proposals === 'ask') {
+          this.settingsState.structuralApproval.proposals = val.proposals;
         }
-        if (body.repairs === 'auto' || body.repairs === 'ask') {
-          this.settingsState.structuralApproval.repairs = body.repairs;
+        if (val.repairs === 'auto' || val.repairs === 'ask') {
+          this.settingsState.structuralApproval.repairs = val.repairs;
         }
         return okReady(this.buildSettingsSnapshot());
       }
 
       case 'command-review/save': {
-        const val = body.lines ?? body.value ?? body.commandReviewLine;
+        const val = body.commandReviewLineMinutes ?? body.lines ?? body.value ?? body.commandReviewLine;
         this.settingsState.commandReviewLine =
           typeof val === 'number' && Number.isFinite(val) ? Math.max(1, Math.round(val)) : null;
         return okReady(this.buildSettingsSnapshot());
@@ -886,7 +887,7 @@ export class WorkbenchHostAdapter {
             items: [
               {
                 key: { projectId: scope.projectId, sessionId: sid },
-                name: { source: 'duty_only', primary: dutyTitleCn(duty), extraCount: 0, ordinal: null, tasks: [], goalRef: null, complete: true },
+                name: { source: 'duty_only', primary: duty, extraCount: 0, ordinal: null, tasks: [], goalRef: null, complete: true },
                 status: { own: row?.effectivePhase === 'running' ? 'working' : 'standby', bucket: 'working' },
                 via: 'claimed',
                 duty,
@@ -938,7 +939,7 @@ export class WorkbenchHostAdapter {
                     duty,
                     name: {
                       source: 'duty_only',
-                      primary: dutyTitleCn(duty),
+                      primary: duty,
                       extraCount: 0,
                       ordinal: null,
                       tasks: [],
