@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as workbenchGraphPlugin from '../src/index.js';
 import {
   WorkbenchGraphService,
+  classifyFragmentedModule,
   decodeNoteFile,
   encodeNoteFile,
   ensureWorkbenchSchema,
@@ -335,13 +336,15 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     expect(report.flowCoverage.verifiedFlowAndLinkNotes).toBe(0);
   });
 
-  it('插件层工具边界：Worker 仅拿 3 个基础工具，Scribe 额外获得 graph_lint 与 graph_maintain，Reviewer 零工具', async () => {
+  it('插件层工具边界：Worker 3 工具(默认 observed)、Secretary 仅 2 只读工具、Scribe 5 工具(严格全量校验)、Reviewer 零工具', async () => {
     await mkdir(join(repo, 'docs'), { recursive: true });
     await writeFile(join(repo, 'docs/PRD.md'), '# Spec\n', 'utf8');
 
     const ctx = new Context();
     const registered: Record<string, DshToolDefinition[]> = {
       worker: [],
+      spoofedWorker: [],
+      secretary: [],
       scribe: [],
       reviewer: [],
     };
@@ -368,10 +371,15 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     try {
       const emit = (ctx as unknown as { emit(event: string, payload: unknown): void }).emit.bind(ctx);
       emit('agent/created', { agent: makeAgent('worker-T1', 'dsh-workbench-worker', registered['worker']!) });
+      // preset=worker 但 id=scribe-helper 时必须按可信 preset 降权为 worker，绝不给维护工具。
+      emit('agent/created', { agent: makeAgent('scribe-helper', 'dsh-workbench-worker', registered['spoofedWorker']!) });
+      emit('agent/created', { agent: makeAgent('secretary-main', 'dsh-workbench-secretary', registered['secretary']!) });
       emit('agent/created', { agent: makeAgent('scribe-main', 'dsh-workbench-scribe', registered['scribe']!) });
       emit('agent/created', { agent: makeAgent('reviewer-main', 'dsh-workbench-reviewer', registered['reviewer']!) });
 
       expect(registered['worker']!.map(t => t.name)).toEqual(['graph_look', 'graph_find', 'note_record']);
+      expect(registered['spoofedWorker']!.map(t => t.name)).toEqual(['graph_look', 'graph_find', 'note_record']);
+      expect(registered['secretary']!.map(t => t.name)).toEqual(['graph_look', 'graph_find']);
       expect(registered['reviewer']!).toHaveLength(0);
       expect(registered['scribe']!.map(t => t.name)).toEqual([
         'graph_look',
@@ -381,39 +389,89 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
         'graph_maintain',
       ]);
 
-      // Worker 使用扩展版 note_record 记录一线 observed 笔记。
       const workerNoteTool = registered['worker']!.find(t => t.name === 'note_record')!;
       const scribeMaintain = registered['scribe']!.find(t => t.name === 'graph_maintain')!;
       const scribeLint = registered['scribe']!.find(t => t.name === 'graph_lint')!;
 
-      await scribeMaintain.execute(
+      // 不完整的 architecture / module 参数必须整体拒绝，绝不能静默清空 crossWorkspace/dependsOn。
+      const badArch = await scribeMaintain.execute(
         { action: 'upsert_architecture', architecture: { modules: ['app'] } },
         { signal: new AbortController().signal },
       );
-      await scribeMaintain.execute(
+      expect(badArch['status']).toBe('rejected');
+
+      const badMod = await scribeMaintain.execute(
         {
           action: 'upsert_module',
           module: { id: 'app', name: 'App', responsibility: 'Main app', paths: ['src'] },
         },
         { signal: new AbortController().signal },
       );
+      expect(badMod['status']).toBe('rejected');
 
+      const okArch = await scribeMaintain.execute(
+        {
+          action: 'upsert_architecture',
+          payload_json: JSON.stringify({
+            modules: ['app'],
+            crossWorkspace: { dependsOn: [], contains: [] },
+          }),
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(okArch['status']).toBe('updated');
+
+      const okMod = await scribeMaintain.execute(
+        {
+          action: 'upsert_module',
+          payload_json: JSON.stringify({
+            id: 'app',
+            name: 'App',
+            responsibility: 'Main app',
+            paths: ['src'],
+            interfaces: [],
+            dependsOn: [],
+          }),
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(okMod['status']).toBe('updated');
+
+      // Worker 传自定义 updated_by 且省略 trust_state 时，闭包绑定角色仍强制默认 observed。
       const rec = await workerNoteTool.execute(
+        {
+          note_id: 'worker-note-1',
+          anchor: 'module:app',
+          extra_anchors: ['file:docs/PRD.md'],
+          kind: 'understanding',
+          topic: 'PRD Pointer',
+          conclusion: 'Tracks docs/PRD.md.',
+          basis_paths: ['docs/PRD.md'],
+          updated_by: 'alice-custom',
+          body: 'Line 1',
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(rec['status']).toBe('recorded');
+      const lookedObs = await ctx.workbenchGraph.look(repo, 'note:worker-note-1');
+      expect((lookedObs.data['note'] as { trustState?: string }).trustState).toBe('observed');
+
+      // 缺省 basis_paths 与 extra_anchors 原地修订正文时必须保留原有指针；显式传 [] 才清空。
+      const partialRev = await workerNoteTool.execute(
         {
           note_id: 'worker-note-1',
           anchor: 'module:app',
           kind: 'understanding',
           topic: 'PRD Pointer',
-          conclusion: 'Tracks docs/PRD.md.',
-          basis_paths: ['docs/PRD.md'],
-          body: 'Line 1',
+          conclusion: 'Updated body keeping links.',
+          body: 'Line 2',
         },
-        {
-          signal: new AbortController().signal,
-          agent: { id: 'worker-T1', preset: 'dsh-workbench-worker' } as never,
-        },
+        { signal: new AbortController().signal },
       );
-      expect(rec['status']).toBe('recorded');
+      expect(partialRev['status']).toBe('recorded');
+      const keptLook = await ctx.workbenchGraph.look(repo, 'note:worker-note-1');
+      expect((keptLook.data['note'] as { basisFiles: string[]; extraAnchors: unknown[] }).basisFiles).toEqual(['docs/PRD.md']);
+      expect((keptLook.data['note'] as { extraAnchors: unknown[] }).extraAnchors).toHaveLength(1);
 
       const verifyRes = await scribeMaintain.execute(
         { action: 'verify_note', note_id: 'worker-note-1' },
@@ -423,6 +481,8 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
 
       const lintRes = await scribeLint.execute({}, { signal: new AbortController().signal });
       expect(lintRes['severity']).toBe('clean');
+      const lintRendered = scribeLint.output.render({}, lintRes)[0]?.text ?? '';
+      expect(lintRendered).toContain('Flow/Link Coverage:');
 
       const archiveRes = await scribeMaintain.execute(
         { action: 'archive_note', note_id: 'worker-note-1' },
@@ -433,5 +493,134 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     } finally {
       await fork.dispose();
     }
+  });
+
+  it('Astra 深度稳健性验证：跨空库重建识别 Git 基准漂移、保留 external_edit、CAS 并发拒绝、目录锚点报错与 16KiB 上限', async () => {
+    await mkdir(join(repo, 'docs'), { recursive: true });
+    await mkdir(join(repo, 'src/core'), { recursive: true });
+    await writeFile(join(repo, 'docs/PRD.md'), '# PRD v1\n', 'utf8');
+    await writeFile(join(repo, 'src/core/main.ts'), 'export const v = 1;\n', 'utf8');
+
+    await graph.writeArchitecture(repo, {
+      modules: ['core'],
+      crossWorkspace: { dependsOn: [], contains: [] },
+    });
+    await graph.writeModule(repo, {
+      id: 'core',
+      name: 'Core',
+      responsibility: 'Core module',
+      paths: ['src/core'],
+      interfaces: [],
+      dependsOn: [],
+    });
+
+    const r1 = await graph.recordNote(repo, {
+      noteId: 'adr-git-portable',
+      anchor: 'module:core',
+      kind: 'decision',
+      topic: 'PRD Rule',
+      conclusion: 'Follow v1.',
+      basisPaths: ['docs/PRD.md'],
+      trustState: 'verified',
+      updatedBy: 'scribe',
+      body: 'Body v1',
+    });
+    expect(r1.writeRev).toBe(1);
+
+    // 1) 同 noteId 拒绝切换 bucket；旧 expectedWriteRev 触发 conflict。
+    const moveBucketRes = await graph.recordNote(repo, {
+      noteId: 'adr-git-portable',
+      bucket: 'other',
+      anchor: 'module:core',
+      topic: 'Move',
+      conclusion: 'Should fail.',
+      body: 'x',
+    });
+    expect(moveBucketRes.status).toBe('rejected');
+
+    const rev2 = await graph.recordNote(repo, {
+      noteId: 'adr-git-portable',
+      anchor: 'module:core',
+      kind: 'decision',
+      topic: 'PRD Rule',
+      conclusion: 'Follow v1.',
+      body: 'Body v1 updated',
+      expectedWriteRev: r1.writeRev,
+    });
+    expect(rev2.status).toBe('recorded');
+    expect(rev2.writeRev).toBe(2);
+
+    const staleVerify = await graph.verifyNote(repo, 'adr-git-portable', { expectedWriteRev: 1 });
+    expect(staleVerify.status).toBe('conflict');
+    const staleArchive = await graph.archiveNote(repo, 'adr-git-portable', { expectedWriteRev: 1 });
+    expect(staleArchive.status).toBe('conflict');
+
+    // 2) 全新空 SQLite DB 重建索引（模拟新 worktree）：PRD 被改后必须直接通过写入笔记头的 basisHashes 检出漂移。
+    await writeFile(join(repo, 'docs/PRD.md'), '# PRD v2 breaking\n', 'utf8');
+    const freshDb = new DatabaseSync(':memory:');
+    const freshStore = wrapDatabaseSync(freshDb);
+    ensureWorkbenchSchema(freshStore);
+    const freshGraph = new WorkbenchGraphService({ store: freshStore });
+    try {
+      const freshReport = await freshGraph.lintKnowledge(repo);
+      expect(freshReport.severity).toBe('recommended');
+      expect(freshReport.triggeredRules).toContain('p1:high_priority_basis_changed');
+      // 同一时间 look(note) 不得展示互相矛盾的 verified + [changed]。
+      const noteLook = await freshGraph.look(repo, 'note:adr-git-portable');
+      expect(noteLook.summary).toContain('Freshness: stale:basis_changed');
+      expect(noteLook.summary).toContain('docs/PRD.md [changed]');
+    } finally {
+      await freshGraph.close();
+      freshDb.close();
+    }
+
+    // 3) 多原因保留：先对 PRD v2 核验，随后从外部改写笔记引入 external_edit，再临时删又恢复 basis 文件，external_edit 绝不能被误清。
+    await graph.verifyNote(repo, 'adr-git-portable', { updatedBy: 'scribe' });
+    const rawSaved = await import('node:fs/promises').then(m => m.readFile(join(repo, '.workbench/notes/core/adr-git-portable.md')));
+    const parsedSaved = decodeNoteFile('.workbench/notes/core/adr-git-portable.md', new Uint8Array(rawSaved));
+    if (typeof parsedSaved === 'string') throw new Error(parsedSaved);
+    await writeFile(
+      join(repo, '.workbench/notes/core/adr-git-portable.md'),
+      encodeNoteFile({ ...parsedSaved, conclusion: 'External tweak keeping basisHashes.' }),
+    );
+    const extRec = await graph.reconcile(repo, { trigger: 'manual' });
+    expect(extRec.stalePaths).toContain('.workbench/notes/core/adr-git-portable.md');
+    await unlink(join(repo, 'docs/PRD.md'));
+    await graph.reconcile(repo, { trigger: 'manual' });
+    await writeFile(join(repo, 'docs/PRD.md'), '# PRD v2 breaking\n', 'utf8');
+    const restoredRec = await graph.reconcile(repo, { trigger: 'manual' });
+    expect(restoredRec.stalePaths).toContain('.workbench/notes/core/adr-git-portable.md');
+
+    // 4) classifyFragmentedModule 仅统计模块自有目录：1 源码 + 1 外部 PRD 不应建议拆分模块。
+    expect(
+      classifyFragmentedModule(
+        [['src/core/a.ts'], ['docs/PRD.md']],
+        ['src/core'],
+        1,
+      ).suggestion,
+    ).toBe('compress_notes');
+
+    // 5) 目录当作 file: 锚点 + 损坏笔记 + flow 多悬空跳统计 + 16 KiB 整包输出预算。
+    await graph.recordNote(repo, {
+      noteId: 'flow-bad-dir',
+      anchor: 'module:core',
+      extraAnchors: ['file:src/core', 'module:ghost'],
+      kind: 'flow',
+      topic: 'Bad Hops',
+      conclusion: 'Two broken extra anchors.',
+      basisPaths: ['docs/PRD.md'],
+      body: '正文 '.repeat(4000),
+    });
+    await writeFile(join(repo, '.workbench/notes/core/corrupt-note.md'), 'not-a-valid-note-header', 'utf8');
+    const badReport = await graph.lintKnowledge(repo);
+    expect(badReport.severity).toBe('required');
+    expect(badReport.triggeredRules).toContain('p0:decode_errors');
+    expect(badReport.triggeredRules).toContain('p0:broken_anchors');
+    expect(badReport.flowCoverage.danglingFlowHops).toBe(2);
+
+    const bigLook = await graph.look(repo, 'note:flow-bad-dir');
+    expect(Buffer.byteLength(JSON.stringify(bigLook), 'utf8')).toBeLessThanOrEqual(16 * 1024);
+    const modLook = await graph.look(repo, 'module:core');
+    expect(Buffer.byteLength(JSON.stringify(modLook), 'utf8')).toBeLessThanOrEqual(16 * 1024);
   });
 });

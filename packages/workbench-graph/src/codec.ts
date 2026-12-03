@@ -105,6 +105,8 @@ export interface NoteHeaderV1 {
   updatedAt?: string;
   /** 当新 ADR 决策替代旧决策时指向被替代的 noteId。 */
   supersedes?: string;
+  /** 核验或写入时随 Git 提交的 basisFiles 指纹基准，保障跨 worktree/重建索引时不丢失漂移检测。 */
+  basisHashes?: Readonly<Record<string, string>>;
 }
 
 export interface NoteFileV1 extends NoteHeaderV1 {
@@ -149,6 +151,28 @@ export function withinKnowledgeDirectory(relPath: string): boolean {
 
 export function withinLocalKnowledgeDirectory(relPath: string): boolean {
   return relPath === LOCAL_KNOWLEDGE_DIRECTORY || relPath.startsWith(`${LOCAL_KNOWLEDGE_DIRECTORY}/`);
+}
+
+const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHA_HEX_PATTERN = /^[a-f0-9]{40,64}$/;
+
+/** 统一校验安全的 noteId 片段（写入入口与解码器共用）。 */
+export function isSafeNoteIdSegment(segment: string): boolean {
+  return (
+    typeof segment === 'string'
+    && segment.length > 0
+    && segment !== '.'
+    && segment !== '..'
+    && !segment.includes('/')
+    && !segment.includes('\\')
+    && !segment.includes('\0')
+    && !segment.startsWith('.')
+  );
+}
+
+/** 校验严格 ISO-8601 时间戳格式。 */
+export function isValidIsoTimestamp(value: string): boolean {
+  return ISO_TIMESTAMP_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
 }
 
 /**
@@ -458,6 +482,17 @@ export function encodeNoteFile(note: NoteHeaderV1 & { body: string }): Uint8Arra
   if (note.updatedBy !== undefined) payload['updatedBy'] = note.updatedBy;
   if (note.updatedAt !== undefined) payload['updatedAt'] = note.updatedAt;
   if (note.supersedes !== undefined) payload['supersedes'] = note.supersedes;
+  if (note.basisHashes !== undefined) {
+    const keys = Object.keys(note.basisHashes).sort(compareAscii);
+    if (keys.length > 0) {
+      const sortedHashes: { [key: string]: JsonValue } = {};
+      for (const k of keys) {
+        const val = note.basisHashes[k];
+        if (val !== undefined) sortedHashes[k] = val;
+      }
+      payload['basisHashes'] = sortedHashes;
+    }
+  }
 
   const headerJson = canonicalPrettyJson(payload);
   const text = `${NOTE_FORMAT_LINE}\n${headerJson}---\n${note.body}`;
@@ -507,7 +542,7 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     || !keysAre(
       parsed,
       ['anchor', 'extraAnchors', 'kind', 'topic', 'conclusion', 'basisFiles'],
-      ['trustState', 'updatedBy', 'updatedAt', 'supersedes'],
+      ['trustState', 'updatedBy', 'updatedAt', 'supersedes', 'basisHashes'],
     )
   ) {
     return `${relPath}: note header missing required keys or contains unknown keys`;
@@ -552,18 +587,34 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
 
   let updatedAt: string | undefined;
   if (Object.hasOwn(parsed, 'updatedAt')) {
-    if (!isNonEmptyString(parsed['updatedAt'])) {
-      return `${relPath}: updatedAt must be a non-empty string`;
+    if (typeof parsed['updatedAt'] !== 'string' || !isValidIsoTimestamp(parsed['updatedAt'])) {
+      return `${relPath}: updatedAt must be a valid ISO-8601 timestamp`;
     }
     updatedAt = parsed['updatedAt'];
   }
 
   let supersedes: string | undefined;
   if (Object.hasOwn(parsed, 'supersedes')) {
-    if (!isNonEmptyString(parsed['supersedes'])) {
-      return `${relPath}: supersedes must be a non-empty string`;
+    if (typeof parsed['supersedes'] !== 'string' || !isSafeNoteIdSegment(parsed['supersedes'])) {
+      return `${relPath}: supersedes must be a safe noteId`;
     }
     supersedes = parsed['supersedes'];
+  }
+
+  let basisHashes: Record<string, string> | undefined;
+  if (Object.hasOwn(parsed, 'basisHashes')) {
+    const rawHashes = parsed['basisHashes'];
+    if (!isRecord(rawHashes)) {
+      return `${relPath}: basisHashes must be a JSON object`;
+    }
+    const validated: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawHashes)) {
+      if (!isSafeCatalogPath(k) || typeof v !== 'string' || !SHA_HEX_PATTERN.test(v)) {
+        return `${relPath}: invalid basisHashes entry "${k}"`;
+      }
+      validated[k] = v;
+    }
+    basisHashes = validated;
   }
 
   return {
@@ -579,6 +630,7 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     ...(updatedBy !== undefined ? { updatedBy } : {}),
     ...(updatedAt !== undefined ? { updatedAt } : {}),
     ...(supersedes !== undefined ? { supersedes } : {}),
+    ...(basisHashes !== undefined ? { basisHashes } : {}),
     body,
   };
 }

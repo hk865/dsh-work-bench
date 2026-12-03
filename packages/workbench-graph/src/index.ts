@@ -54,16 +54,45 @@ const KNOWLEDGE_WRITE_TOOLS = new Set([
   'rename',
 ]);
 
+export type WorkbenchAgentRole =
+  | 'reviewer'
+  | 'secretary'
+  | 'advisor'
+  | 'scribe'
+  | 'worker'
+  | 'master'
+  | 'unknown';
+
+const PRESET_TO_ROLE: Readonly<Record<string, WorkbenchAgentRole>> = {
+  'dsh-workbench-reviewer': 'reviewer',
+  'dsh-workbench-secretary': 'secretary',
+  'dsh-workbench-advisor': 'advisor',
+  'dsh-workbench-scribe': 'scribe',
+  'dsh-workbench-worker': 'worker',
+};
+
+/** 优先依据可信 preset 解析运行时角色，仅在无有效 preset 时才参考 id 前缀，避免 id 伪造越权。 */
+export function resolveWorkbenchRole(agent?: DshAgentLike): WorkbenchAgentRole {
+  if (typeof agent?.preset === 'string' && PRESET_TO_ROLE[agent.preset]) {
+    return PRESET_TO_ROLE[agent.preset]!;
+  }
+  const id = agent?.id;
+  if (typeof id !== 'string' || id.length === 0) return 'unknown';
+  if (id === 'master' || id.startsWith('master-')) return 'master';
+  if (id.startsWith('reviewer-')) return 'reviewer';
+  if (id.startsWith('secretary-')) return 'secretary';
+  if (id.startsWith('advisor-')) return 'advisor';
+  if (id.startsWith('scribe-')) return 'scribe';
+  if (id.startsWith('worker-')) return 'worker';
+  return 'unknown';
+}
+
 function isMasterAgent(agent?: DshAgentLike): boolean {
-  return agent?.id === 'master' || (typeof agent?.id === 'string' && agent.id.startsWith('master-'));
+  return resolveWorkbenchRole(agent) === 'master';
 }
 
 function isReviewerAgent(agent?: DshAgentLike): boolean {
-  return agent?.preset === 'dsh-workbench-reviewer' || (typeof agent?.id === 'string' && agent.id.startsWith('reviewer-'));
-}
-
-function isScribeAgent(agent?: DshAgentLike): boolean {
-  return agent?.preset === 'dsh-workbench-scribe' || (typeof agent?.id === 'string' && agent.id.startsWith('scribe-'));
+  return resolveWorkbenchRole(agent) === 'reviewer';
 }
 
 function resolveAgentWorkspaceRootStrict(
@@ -131,20 +160,26 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
     if (!agent || typeof agent !== 'object' || attachedAgents.has(agent)) return;
     attachedAgents.add(agent);
 
+    const role = resolveWorkbenchRole(agent);
+
     // 独立审阅者（dsh-workbench-reviewer / reviewer-*）必须与 .workbench/ 知识目录完全隔离，既不挂知识工具，也不注入陈旧摘要。
-    if (isReviewerAgent(agent)) {
+    if (role === 'reviewer') {
       return;
     }
 
     if (config.registerTools !== false && typeof agent.ctx?.tools?.register === 'function') {
       const resolveRoot = (exec: DshToolRunContext): string =>
         resolveAgentWorkspaceRoot(ctx, exec.agent ?? agent, config.defaultWorkspaceRoot);
-      const tools = createWorkbenchGraphTools(service, resolveRoot);
-      for (const tool of tools) {
+      const baseTools = createWorkbenchGraphTools(service, resolveRoot, { actorRole: role });
+      // 秘书保持只读（仅挂 graph_look / graph_find），不挂写笔记工具；Scribe 额外挂载维护工具；Worker 保持 3 个 M2 工具。
+      const toolsToRegister =
+        role === 'secretary'
+          ? baseTools.filter(t => t.name !== 'note_record')
+          : baseTools;
+      for (const tool of toolsToRegister) {
         agent.ctx.tools.register(tool);
       }
-      // 仅对 Scribe（书记）定向暴露结构化体检与维护工具，Worker 保持 5 工具精简面不变。
-      if (isScribeAgent(agent)) {
+      if (role === 'scribe') {
         for (const scribeTool of createScribeMaintenanceTools(service, resolveRoot)) {
           agent.ctx.tools.register(scribeTool);
         }

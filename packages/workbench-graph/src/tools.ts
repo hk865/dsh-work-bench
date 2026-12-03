@@ -1,11 +1,13 @@
 import {
   NOTE_KINDS,
+  decodeArchitectureFile,
+  decodeModuleFile,
   type ArchitectureFileV1,
   type ModuleFileV1,
   type NoteKindV1,
   type NoteTrustState,
 } from './codec.js';
-import type { KnowledgeLintOptions } from './doc-linter.js';
+import type { KnowledgeDriftReport, KnowledgeLintOptions } from './doc-linter.js';
 import type { WorkbenchGraphService } from './service.js';
 
 export type DshContentBlock = {
@@ -51,13 +53,18 @@ export interface DshAgentLike {
   };
 }
 
+export interface GraphToolBindingOptions {
+  readonly actorRole?: string;
+}
+
 /**
  * Build the 3 flat DSH tools for M2 (`graph_look`, `graph_find`, `note_record`).
- * `workspaceRoot` is captured via closure and NEVER exposed in parameters.
+ * `workspaceRoot` and `actorRole` are captured via closure and NEVER exposed in parameters.
  */
 export function createWorkbenchGraphTools(
   service: WorkbenchGraphService,
   resolveWorkspaceRoot: (exec: DshToolRunContext) => string,
+  options: GraphToolBindingOptions = {},
 ): DshToolDefinition[] {
   const graphLook: DshToolDefinition = {
     name: 'graph_look',
@@ -193,6 +200,11 @@ export function createWorkbenchGraphTools(
           type: 'string',
           description: 'Optional previous ADR noteId superseded by this decision.',
         },
+        expected_write_rev: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional SQLite write_rev CAS check when revising an existing note.',
+        },
       },
       required: ['anchor', 'topic', 'conclusion', 'body'],
       additionalProperties: false,
@@ -208,39 +220,58 @@ export function createWorkbenchGraphTools(
         typeof rawKind === 'string' && (NOTE_KINDS as readonly string[]).includes(rawKind)
           ? (rawKind as NoteKindV1)
           : 'understanding';
-      const basisPaths = Array.isArray(args['basis_paths'])
-        ? args['basis_paths'].filter((p): p is string => typeof p === 'string')
-        : [];
-      const extraAnchors = Array.isArray(args['extra_anchors'])
-        ? args['extra_anchors'].filter((a): a is string => typeof a === 'string')
-        : [];
+
+      // 严格区分“缺省未传”与“显式传 []”，避免局部修订误清空既有 basis_paths / extra_anchors。
+      let basisPaths: string[] | undefined;
+      if (Object.hasOwn(args, 'basis_paths') && args['basis_paths'] !== undefined) {
+        if (!Array.isArray(args['basis_paths']) || !args['basis_paths'].every(p => typeof p === 'string')) {
+          return { status: 'rejected', reason: 'basis_paths must be an array of relative path strings' };
+        }
+        basisPaths = [...args['basis_paths']];
+      }
+
+      let extraAnchors: string[] | undefined;
+      if (Object.hasOwn(args, 'extra_anchors') && args['extra_anchors'] !== undefined) {
+        if (!Array.isArray(args['extra_anchors']) || !args['extra_anchors'].every(a => typeof a === 'string')) {
+          return { status: 'rejected', reason: 'extra_anchors must be an array of anchor strings' };
+        }
+        extraAnchors = [...args['extra_anchors']];
+      }
+
       const rawTrust = args['trust_state'];
       const trustState: NoteTrustState | undefined =
         rawTrust === 'observed' || rawTrust === 'verified' ? rawTrust : undefined;
-      const defaultAgentTag =
-        exec.agent?.preset === 'dsh-workbench-worker' || exec.agent?.id?.startsWith('worker-')
+      const boundRole =
+        options.actorRole
+        ?? (exec.agent?.preset === 'dsh-workbench-worker' || exec.agent?.id?.startsWith('worker-')
           ? 'worker'
-          : exec.agent?.preset ?? exec.agent?.id;
+          : exec.agent?.preset ?? exec.agent?.id);
       const updatedBy =
         typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
           ? args['updated_by'].trim()
-          : defaultAgentTag;
+          : boundRole;
       const noteId = typeof args['note_id'] === 'string' && args['note_id'].trim().length > 0 ? args['note_id'].trim() : undefined;
       const supersedes =
         typeof args['supersedes'] === 'string' && args['supersedes'].trim().length > 0 ? args['supersedes'].trim() : undefined;
+      const expectedWriteRev =
+        typeof args['expected_write_rev'] === 'number' && Number.isSafeInteger(args['expected_write_rev'])
+          ? args['expected_write_rev']
+          : undefined;
 
       const result = await service.recordNote(root, {
         ...(noteId !== undefined ? { noteId } : {}),
         anchor: typeof args['anchor'] === 'string' ? args['anchor'] : '',
-        ...(extraAnchors.length > 0 ? { extraAnchors } : {}),
+        ...(extraAnchors !== undefined ? { extraAnchors } : {}),
         kind,
         topic: typeof args['topic'] === 'string' ? args['topic'] : '',
         conclusion: typeof args['conclusion'] === 'string' ? args['conclusion'] : '',
         body: typeof args['body'] === 'string' ? args['body'] : '',
-        basisPaths,
+        ...(basisPaths !== undefined ? { basisPaths } : {}),
         ...(trustState !== undefined ? { trustState } : {}),
         ...(updatedBy !== undefined ? { updatedBy } : {}),
         ...(supersedes !== undefined ? { supersedes } : {}),
+        ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
+        ...(boundRole !== undefined ? { actorRole: boundRole } : {}),
       });
       return result as unknown as Record<string, unknown>;
     },
@@ -272,21 +303,50 @@ export function createScribeMaintenanceTools(
     output: {
       schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => {
-        const report = value as {
-          severity?: string;
-          triggeredRules?: string[];
-          p0Broken?: { brokenAnchors?: unknown[]; missingBasisFiles?: unknown[] };
-          p1Drift?: { changedBasisNotes?: unknown[]; unownedSourceFiles?: unknown[] };
-          p2Hygiene?: { fragmentedModules?: unknown[]; oversizedNotes?: unknown[] };
-        };
-        const text = [
-          `Knowledge Drift Severity: ${report.severity ?? 'unknown'}`,
+        const report = value as Partial<KnowledgeDriftReport>;
+        const lines = [
+          `Knowledge Drift Severity: ${report.severity ?? 'unknown'} (codeCoverage=${report.codeCoverageStatus ?? 'unknown'})`,
           `Rules: ${(report.triggeredRules ?? []).join(', ') || '(none)'}`,
-          `P0 brokenAnchors=${report.p0Broken?.brokenAnchors?.length ?? 0}, missingBasis=${report.p0Broken?.missingBasisFiles?.length ?? 0}`,
-          `P1 changedBasis=${report.p1Drift?.changedBasisNotes?.length ?? 0}, unownedFiles=${report.p1Drift?.unownedSourceFiles?.length ?? 0}`,
-          `P2 oversized=${report.p2Hygiene?.oversizedNotes?.length ?? 0}, fragmentedModules=${report.p2Hygiene?.fragmentedModules?.length ?? 0}`,
-        ].join('\n');
-        return [{ type: 'text', text }];
+        ];
+        if (report.p0Broken) {
+          for (const d of report.p0Broken.decodeErrors.slice(0, 5)) {
+            lines.push(`- [P0 decode] ${d.path}: ${d.reason}`);
+          }
+          for (const b of report.p0Broken.brokenAnchors.slice(0, 5)) {
+            lines.push(`- [P0 anchor] note:${b.noteId} -> ${b.anchor} (${b.reason})`);
+          }
+          for (const m of report.p0Broken.missingBasisFiles.slice(0, 5)) {
+            lines.push(`- [P0 missing_basis] note:${m.noteId} -> ${m.missingPath}`);
+          }
+        }
+        if (report.p1Drift) {
+          for (const c of report.p1Drift.changedBasisNotes.slice(0, 5)) {
+            lines.push(`- [P1 changed] note:${c.noteId} (${c.kind}): ${c.changedPaths.join(', ')}`);
+          }
+          for (const u of report.p1Drift.unbaselinedBasisNotes.slice(0, 5)) {
+            lines.push(`- [P1 unbaselined] note:${u.noteId}: ${u.basisPaths.join(', ')}`);
+          }
+          for (const e of report.p1Drift.basisAccessErrors.slice(0, 5)) {
+            lines.push(`- [P1 access_err] note:${e.noteId} -> ${e.basisPath} (${e.reason})`);
+          }
+          if (report.p1Drift.unownedSourceDirs.length > 0) {
+            lines.push(`- [P1 unowned_dirs] ${report.p1Drift.unownedSourceDirs.slice(0, 6).join(', ')}`);
+          }
+        }
+        if (report.p2Hygiene) {
+          for (const o of report.p2Hygiene.oversizedNotes.slice(0, 5)) {
+            lines.push(`- [P2 oversized] note:${o.noteId} (${o.bytes}/${o.limitBytes} B)`);
+          }
+          for (const f of report.p2Hygiene.fragmentedModules.slice(0, 5)) {
+            lines.push(`- [P2 fragmented] module:${f.moduleId} notes=${f.noteCount} subdirs=${f.distinctSubdirs} files=${f.moduleSourceFileCount} -> ${f.suggestion}`);
+          }
+        }
+        if (report.flowCoverage) {
+          lines.push(
+            `Flow/Link Coverage: total=${report.flowCoverage.totalFlowAndLinkNotes}, verified=${report.flowCoverage.verifiedFlowAndLinkNotes}, stale=${report.flowCoverage.staleFlowAndLinkNotes}, danglingHops=${report.flowCoverage.danglingFlowHops}`,
+          );
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
       },
     },
     execute: async (args, exec) => {
@@ -304,7 +364,7 @@ export function createScribeMaintenanceTools(
   const graphMaintain: DshToolDefinition = {
     name: 'graph_maintain',
     description:
-      'Perform schema-validated Scribe maintenance inside .workbench/ only (upsert_architecture, upsert_module, verify_note, archive_note).',
+      'Perform full-replacement schema-validated Scribe maintenance inside .workbench/ (upsert_architecture, upsert_module, verify_note, archive_note).',
     parameters: {
       type: 'object',
       properties: {
@@ -312,10 +372,15 @@ export function createScribeMaintenanceTools(
           type: 'string',
           enum: ['upsert_architecture', 'upsert_module', 'verify_note', 'archive_note'],
         },
+        payload_json: {
+          type: 'string',
+          description: 'JSON string representing full ArchitectureFileV1 (for upsert_architecture) or full ModuleFileV1 (for upsert_module).',
+        },
         architecture: { type: 'object', additionalProperties: true },
         module: { type: 'object', additionalProperties: true },
         note_id: { type: 'string' },
         updated_by: { type: 'string' },
+        expected_write_rev: { type: 'integer', minimum: 1 },
       },
       required: ['action'],
       additionalProperties: false,
@@ -327,6 +392,10 @@ export function createScribeMaintenanceTools(
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
       const action = args['action'];
+      const expectedWriteRev =
+        typeof args['expected_write_rev'] === 'number' && Number.isSafeInteger(args['expected_write_rev'])
+          ? args['expected_write_rev']
+          : undefined;
 
       if (action === 'verify_note') {
         const noteId = typeof args['note_id'] === 'string' ? args['note_id'].trim() : '';
@@ -335,54 +404,65 @@ export function createScribeMaintenanceTools(
           typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
             ? args['updated_by'].trim()
             : 'scribe';
-        return (await service.verifyNote(root, noteId, { updatedBy })) as unknown as Record<string, unknown>;
+        return (await service.verifyNote(root, noteId, {
+          updatedBy,
+          ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
+        })) as unknown as Record<string, unknown>;
       }
 
       if (action === 'archive_note') {
         const noteId = typeof args['note_id'] === 'string' ? args['note_id'].trim() : '';
         if (!noteId) return { status: 'rejected', reason: 'note_id is required for archive_note' };
-        return (await service.archiveNote(root, noteId)) as unknown as Record<string, unknown>;
+        return (await service.archiveNote(root, noteId, {
+          ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
+        })) as unknown as Record<string, unknown>;
       }
 
       if (action === 'upsert_architecture') {
-        const arch = args['architecture'] as Partial<ArchitectureFileV1> | undefined;
-        if (!arch || typeof arch !== 'object' || !Array.isArray(arch.modules)) {
-          return { status: 'rejected', reason: 'architecture.modules array is required' };
+        // 强制走严格全量替换契约：必须显式提供完整合法架构定义，禁止缺失 crossWorkspace 时静默置空既有依赖。
+        let rawPayload: unknown = args['architecture'];
+        if (typeof args['payload_json'] === 'string') {
+          try {
+            rawPayload = JSON.parse(args['payload_json']) as unknown;
+          } catch {
+            return { status: 'rejected', reason: 'payload_json is not valid JSON' };
+          }
         }
-        const normalized: ArchitectureFileV1 = {
-          modules: arch.modules.filter((m): m is string => typeof m === 'string'),
-          crossWorkspace: {
-            dependsOn: Array.isArray(arch.crossWorkspace?.dependsOn) ? arch.crossWorkspace.dependsOn : [],
-            contains: Array.isArray(arch.crossWorkspace?.contains) ? arch.crossWorkspace.contains : [],
-          },
-          ...(arch.baseline ? { baseline: arch.baseline } : {}),
-        };
-        const res = await service.writeArchitecture(root, normalized);
+        if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+          return { status: 'rejected', reason: 'full architecture object (payload_json or architecture) is required' };
+        }
+        const bytes = new TextEncoder().encode(JSON.stringify(rawPayload));
+        const decoded = decodeArchitectureFile(bytes);
+        if (typeof decoded === 'string') {
+          return { status: 'rejected', reason: decoded };
+        }
+        const res = await service.writeArchitecture(root, decoded as ArchitectureFileV1);
         return { status: 'updated', ...res };
       }
 
       if (action === 'upsert_module') {
-        const mod = args['module'] as Partial<ModuleFileV1> | undefined;
-        if (
-          !mod
-          || typeof mod !== 'object'
-          || typeof mod.id !== 'string'
-          || typeof mod.name !== 'string'
-          || typeof mod.responsibility !== 'string'
-          || !Array.isArray(mod.paths)
-        ) {
-          return { status: 'rejected', reason: 'module.{id,name,responsibility,paths} are required' };
+        let rawPayload: unknown = args['module'];
+        if (typeof args['payload_json'] === 'string') {
+          try {
+            rawPayload = JSON.parse(args['payload_json']) as unknown;
+          } catch {
+            return { status: 'rejected', reason: 'payload_json is not valid JSON' };
+          }
         }
-        const normalized: ModuleFileV1 = {
-          id: mod.id,
-          name: mod.name,
-          responsibility: mod.responsibility,
-          paths: mod.paths.filter((p): p is string => typeof p === 'string'),
-          interfaces: Array.isArray(mod.interfaces) ? mod.interfaces : [],
-          ...(Array.isArray(mod.contains) ? { contains: mod.contains } : {}),
-          dependsOn: Array.isArray(mod.dependsOn) ? mod.dependsOn : [],
-        };
-        const res = await service.writeModule(root, normalized);
+        if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+          return { status: 'rejected', reason: 'full module object (payload_json or module) is required' };
+        }
+        const modRec = rawPayload as Record<string, unknown>;
+        if (typeof modRec['id'] !== 'string' || !modRec['id'].trim()) {
+          return { status: 'rejected', reason: 'module.id must be a non-empty string' };
+        }
+        const relPath = `.workbench/modules/${modRec['id']}.json`;
+        const bytes = new TextEncoder().encode(JSON.stringify(rawPayload));
+        const decoded = decodeModuleFile(relPath, bytes);
+        if (typeof decoded === 'string') {
+          return { status: 'rejected', reason: decoded };
+        }
+        const res = await service.writeModule(root, decoded as ModuleFileV1);
         return { status: 'updated', ...res };
       }
 

@@ -5,8 +5,13 @@ import type { NoteKindV1 } from './codec.js';
 /** 确定性脏度严重级别：从干净、建议提示、推荐拉起书记整理到必须修复。 */
 export type DriftSeverity = 'clean' | 'advisory' | 'recommended' | 'required';
 
-/** P2 碎片化模块的两类客观处置建议：同目录聚集只压缩笔记，跨子目录膨胀则提示切分子模块。 */
+/** P2 碎片化模块的两类客观处置建议：同目录聚集只压缩笔记，跨子目录且模块规模 >=10 时提示切分子模块。 */
 export type ModuleHygieneSuggestion = 'compress_notes' | 'consider_split_module';
+
+export interface DecodeErrorIssue {
+  readonly path: string;
+  readonly reason: string;
+}
 
 export interface BrokenAnchorIssue {
   readonly noteId: string;
@@ -19,6 +24,19 @@ export interface MissingBasisIssue {
   readonly noteId: string;
   readonly path: string;
   readonly missingPath: string;
+}
+
+export interface BasisAccessErrorIssue {
+  readonly noteId: string;
+  readonly path: string;
+  readonly basisPath: string;
+  readonly reason: 'too_large' | 'denied' | 'io_error';
+}
+
+export interface UnbaselinedBasisIssue {
+  readonly noteId: string;
+  readonly path: string;
+  readonly basisPaths: readonly string[];
 }
 
 export interface ChangedBasisIssue {
@@ -74,13 +92,18 @@ export interface KnowledgeLintOptions {
 export interface KnowledgeDriftReport {
   readonly anchor: WorkspaceAnchor;
   readonly totalNotes: number;
+  /** 标识源码文件图是否完成扫描；不可用时不掩盖 P0/P1 文本检查，仅标明源码覆盖缺口。 */
+  readonly codeCoverageStatus: 'ready' | 'unavailable';
   readonly p0Broken: {
     readonly catalogConflicts: number;
+    readonly decodeErrors: readonly DecodeErrorIssue[];
     readonly brokenAnchors: readonly BrokenAnchorIssue[];
     readonly missingBasisFiles: readonly MissingBasisIssue[];
   };
   readonly p1Drift: {
     readonly changedBasisNotes: readonly ChangedBasisIssue[];
+    readonly unbaselinedBasisNotes: readonly UnbaselinedBasisIssue[];
+    readonly basisAccessErrors: readonly BasisAccessErrorIssue[];
     readonly highPriorityStaleCount: number;
     readonly staleNoteRatio: number;
     readonly unownedSourceFiles: readonly string[];
@@ -99,10 +122,14 @@ export interface KnowledgeDriftReport {
 export interface EvaluateKnowledgeDriftInput {
   readonly anchor: WorkspaceAnchor;
   readonly totalNotes: number;
+  readonly codeCoverageStatus: 'ready' | 'unavailable';
   readonly catalogConflicts: number;
+  readonly decodeErrors: readonly DecodeErrorIssue[];
   readonly brokenAnchors: readonly BrokenAnchorIssue[];
   readonly missingBasisFiles: readonly MissingBasisIssue[];
   readonly changedBasisNotes: readonly ChangedBasisIssue[];
+  readonly unbaselinedBasisNotes: readonly UnbaselinedBasisIssue[];
+  readonly basisAccessErrors: readonly BasisAccessErrorIssue[];
   readonly unownedSourceFiles: readonly string[];
   readonly unownedSourceDirs: readonly string[];
   readonly oversizedNotes: readonly OversizedNoteIssue[];
@@ -114,53 +141,38 @@ export interface EvaluateKnowledgeDriftInput {
 
 const HIGH_PRIORITY_KINDS = new Set<NoteKindV1>(['decision', 'flow', 'link']);
 
+function pathBelongsToModule(relPath: string, modulePaths: readonly string[]): boolean {
+  const normalized = posix.normalize(relPath);
+  for (const rawPrefix of modulePaths) {
+    const prefix = posix.normalize(rawPrefix.replace(/\/+$/, ''));
+    if (prefix === '.' || normalized === prefix || normalized.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * 根据模块下笔记所绑定的 `basis_paths` 目录分布与模块源码规模，客观区分：
- * - 笔记集中在同一目录下：建议 `compress_notes`（只合并压缩草稿，不拆分模块）；
- * - 笔记跨 >= 2 个不同子目录且模块源码文件数 >= 10：建议 `consider_split_module`（树节点过粗）。
+ * 严格按“本模块归属源码子目录分布 >= 2 且模块源码文件数 >= 10”区分切分与压缩：
+ * 外部文档（如 `docs/PRD.md`）不计入模块内部子目录统计，防止小模块因引用外部文档而误报拆树。
  */
 export function classifyFragmentedModule(
   basisPathsByNote: readonly (readonly string[])[],
+  modulePaths: readonly string[],
   moduleSourceFileCount: number,
 ): { distinctSubdirs: number; suggestion: ModuleHygieneSuggestion } {
   const dirs = new Set<string>();
-  const noteDirClusters: Set<string>[] = [];
-
   for (const paths of basisPathsByNote) {
-    const cluster = new Set<string>();
     for (const rel of paths) {
       const normalized = posix.normalize(rel);
-      const dir = posix.dirname(normalized);
-      dirs.add(dir);
-      cluster.add(dir);
-    }
-    if (cluster.size > 0) {
-      noteDirClusters.push(cluster);
+      if (modulePaths.length > 0 && !pathBelongsToModule(normalized, modulePaths)) {
+        continue;
+      }
+      dirs.add(posix.dirname(normalized));
     }
   }
 
-  let hasDisjointClusters = false;
-  for (let i = 0; i < noteDirClusters.length && !hasDisjointClusters; i += 1) {
-    for (let j = i + 1; j < noteDirClusters.length; j += 1) {
-      const a = noteDirClusters[i]!;
-      const b = noteDirClusters[j]!;
-      let overlap = false;
-      for (const dir of a) {
-        if (b.has(dir)) {
-          overlap = true;
-          break;
-        }
-      }
-      if (!overlap) {
-        hasDisjointClusters = true;
-        break;
-      }
-    }
-  }
-
-  const shouldSplit =
-    dirs.size >= 2 && (moduleSourceFileCount >= 10 || hasDisjointClusters);
-
+  const shouldSplit = dirs.size >= 2 && moduleSourceFileCount >= 10;
   return {
     distinctSubdirs: dirs.size,
     suggestion: shouldSplit ? 'consider_split_module' : 'compress_notes',
@@ -168,7 +180,7 @@ export function classifyFragmentedModule(
 }
 
 /**
- * 纯布尔谓词归约器：严格按照 P0 > P1 > P2 优先级判定脏度级别，并明确列出触发规则名。
+ * 纯布尔谓词归约器：严格按照 P0 > P1 > P2 优先级判定脏度级别，并确保每项 `advisory`/`recommended`/`required` 均有对应规则名。
  */
 export function evaluateKnowledgeDrift(
   input: EvaluateKnowledgeDriftInput,
@@ -186,14 +198,15 @@ export function evaluateKnowledgeDrift(
 
   const triggeredRules: string[] = [];
 
-  // P0：事实硬损坏（冲突 / 断链锚点 / basis 文件丢失）。
+  // P0：事实硬损坏（目录冲突 / 笔记解码失败 / 断链锚点 / 依据文件丢失）。
   if (input.catalogConflicts > 0) triggeredRules.push('p0:catalog_conflicts');
+  if (input.decodeErrors.length > 0) triggeredRules.push('p0:decode_errors');
   if (input.brokenAnchors.length > 0) triggeredRules.push('p0:broken_anchors');
   if (input.missingBasisFiles.length > 0) triggeredRules.push('p0:basis_missing');
 
   const hasP0 = triggeredRules.length > 0;
 
-  // P1：依据漂移与未归属源码膨胀。
+  // P1：依据漂移、访问异常、缺失基线与未归属源码膨胀。
   let hasRecommendedP1 = false;
   if (highPriorityStaleCount >= 1) {
     triggeredRules.push('p1:high_priority_basis_changed');
@@ -211,13 +224,20 @@ export function evaluateKnowledgeDrift(
     triggeredRules.push('p1:unowned_source_files');
     hasRecommendedP1 = true;
   }
+  if (input.basisAccessErrors.length > 0) {
+    triggeredRules.push('p1:basis_access_error');
+    hasRecommendedP1 = true;
+  }
   if (!hasRecommendedP1 && input.changedBasisNotes.length > 0) {
     triggeredRules.push('p1:minor_basis_changed');
   }
+  if (input.unbaselinedBasisNotes.length > 0) {
+    triggeredRules.push('p1:basis_unbaselined');
+  }
 
-  // P2：上下文卫生阈值（防 lost-in-middle）。
+  // P2：上下文卫生（任意超长笔记统一记录 p2:oversized_notes，避免 advisory 空规则）。
   let hasP2 = false;
-  if (input.oversizedNotes.length >= 2) {
+  if (input.oversizedNotes.length > 0) {
     triggeredRules.push('p2:oversized_notes');
     hasP2 = true;
   }
@@ -235,7 +255,11 @@ export function evaluateKnowledgeDrift(
     severity = 'required';
   } else if (hasRecommendedP1) {
     severity = 'recommended';
-  } else if (hasP2 || input.changedBasisNotes.length > 0 || input.oversizedNotes.length > 0) {
+  } else if (
+    hasP2
+    || input.changedBasisNotes.length > 0
+    || input.unbaselinedBasisNotes.length > 0
+  ) {
     severity = 'advisory';
   } else {
     severity = 'clean';
@@ -244,13 +268,17 @@ export function evaluateKnowledgeDrift(
   return {
     anchor: input.anchor,
     totalNotes: input.totalNotes,
+    codeCoverageStatus: input.codeCoverageStatus,
     p0Broken: {
       catalogConflicts: input.catalogConflicts,
+      decodeErrors: input.decodeErrors,
       brokenAnchors: input.brokenAnchors,
       missingBasisFiles: input.missingBasisFiles,
     },
     p1Drift: {
       changedBasisNotes: input.changedBasisNotes,
+      unbaselinedBasisNotes: input.unbaselinedBasisNotes,
+      basisAccessErrors: input.basisAccessErrors,
       highPriorityStaleCount,
       staleNoteRatio,
       unownedSourceFiles: input.unownedSourceFiles,
