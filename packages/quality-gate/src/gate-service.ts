@@ -7,18 +7,24 @@ import {
   type CodeAnalysisService,
 } from '@dsh-workbench/code-analysis';
 import {
+  captureWorkspaceAnchor,
   createStandaloneSqlStore,
   ensureWorkbenchSchema,
   gitHeadHasPath,
+  parseStoredAnchor,
+  reconcileCaptureWindowAnchor,
   withinKnowledgeDirectory,
+  type KnowledgeProbeFn,
   type WorkbenchGraphService,
   type WorkbenchSqlStore,
+  type WorkspaceAnchor,
 } from '@dsh-workbench/workbench-graph';
 import {
   effectsOf,
   type K3Effects,
   type RunActivityFactsLike,
 } from './k3-effects.js';
+import type { CheckRunView, GraderOutcome } from './status-reducer.js';
 
 export type GateVerdict = 'pass' | 'retry' | 'escalated';
 export type GateCheckStatus = 'disabled' | 'not_applicable' | 'passed' | 'failed';
@@ -29,12 +35,62 @@ export interface GateCheckOutcome {
   reason?: string;
 }
 
+/** 失败升级救援层级：达到阈值时由 Tier1 人工纠偏，再次失败后升级为 Tier2 交接/重置。 */
+export type RescueTier = 'tier1_direction' | 'tier2_handoff';
+
+/** 可插拔不变量检查上下文。 */
+export interface InvariantCheckContext {
+  readonly ticketId: string;
+  readonly workspaceRoot: string;
+  readonly changedPaths: readonly string[];
+  readonly signal?: AbortSignal;
+}
+
+/** 单个可插拔不变量检查器的返回形态（可省略 key/tier，由服务层统一补齐为 invariants）。 */
+export type InvariantCheckerResult =
+  | GraderOutcome
+  | {
+      readonly status: GateCheckStatus;
+      readonly count: number;
+      readonly reason?: string;
+      readonly metrics?: Readonly<Record<string, number | string | boolean>>;
+    };
+
+/** 可插拔不变量检查器接口（例如架构约束、领域契约或回归脚本）。 */
+export interface InvariantChecker {
+  readonly key: string;
+  readonly description?: string;
+  run(ctx: InvariantCheckContext): Promise<InvariantCheckerResult> | InvariantCheckerResult;
+}
+
+/** 独立盲审裁判输入：仅接收过滤掉 `.workbench/` 等内部记忆路径后的变更文件列表。 */
+export interface ReviewerJudgeInput {
+  readonly ticketId: string;
+  readonly workspaceRoot: string;
+  readonly changedPaths: readonly string[];
+  readonly anchor: WorkspaceAnchor;
+  readonly deterministicPassed: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/** 独立盲审裁判结果。 */
+export interface ReviewerJudgeResult {
+  readonly verdict: 'pass' | 'fail';
+  readonly reviewerSessionId?: string | null;
+  readonly reason?: string;
+  readonly findingsCount?: number;
+}
+
+/** 独立盲审裁判端口。 */
+export type ReviewerJudgePort = (input: ReviewerJudgeInput) => Promise<ReviewerJudgeResult>;
+
 export interface EvaluatePrePrGateInput {
   ticketId: string;
   workspaceRoot: string;
   prNumber?: number | null;
   reviewerSessionId?: string | null;
   commands?: readonly string[];
+  changedPaths?: readonly string[];
   runFormalDiff?: boolean;
   runDuplicateCheck?: boolean;
   maxRetries?: number;
@@ -55,6 +111,10 @@ export interface GateEvaluationResult {
   duplicateCount: number;
   formalDiffCheck?: GateCheckOutcome;
   duplicateCheck?: GateCheckOutcome;
+  anchor?: WorkspaceAnchor;
+  outcomes?: readonly GraderOutcome[];
+  rescueTier?: RescueTier;
+  reviewerSessionId?: string | null;
 }
 
 export interface GateRunRecord {
@@ -73,6 +133,8 @@ export interface QualityGateServiceOptions {
   store?: WorkbenchSqlStore;
   resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
+  invokeReviewer?: ReviewerJudgePort;
+  probeFn?: KnowledgeProbeFn;
 }
 
 interface RawGateRunRow {
@@ -159,6 +221,38 @@ function hydrateGateRow(row: RawGateRunRow): GateRunRecord {
   };
 }
 
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function parseStoredOutcomes(raw: unknown): GraderOutcome[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: GraderOutcome[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec['key'] !== 'string'
+      || (rec['tier'] !== 'deterministic' && rec['tier'] !== 'invariants' && rec['tier'] !== 'model_judge')
+      || (rec['status'] !== 'disabled'
+        && rec['status'] !== 'not_applicable'
+        && rec['status'] !== 'passed'
+        && rec['status'] !== 'failed')
+      || typeof rec['count'] !== 'number'
+    ) {
+      continue;
+    }
+    parsed.push({
+      key: rec['key'],
+      tier: rec['tier'],
+      status: rec['status'],
+      count: rec['count'],
+      ...(typeof rec['reason'] === 'string' ? { reason: rec['reason'] } : {}),
+    });
+  }
+  return parsed;
+}
+
 /**
  * M3 pre-PR deterministic quality gate service backed by `workbench_gate_runs`.
  */
@@ -167,10 +261,16 @@ export class QualityGateService {
   private readonly closeOwnedStore: (() => void) | null;
   private readonly resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   private readonly resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
+  private readonly invokeReviewer?: ReviewerJudgePort;
+  private readonly probeFn?: KnowledgeProbeFn;
+  private readonly invariantCheckers = new Map<string, InvariantChecker>();
+  private readonly inFlightTickets = new Map<string, number>();
 
   constructor(options: QualityGateServiceOptions = {}) {
     this.resolveCodeAnalysis = options.resolveCodeAnalysis;
     this.resolveWorkbenchGraph = options.resolveWorkbenchGraph;
+    this.invokeReviewer = options.invokeReviewer;
+    this.probeFn = options.probeFn;
     if (options.store) {
       this.store = options.store;
       this.closeOwnedStore = null;
@@ -184,6 +284,35 @@ export class QualityGateService {
 
   getSqlStore(): WorkbenchSqlStore {
     return this.store;
+  }
+
+  /** 注册可插拔不变量检查器并返回注销函数；同一 key 重新注册会覆盖旧检查器。 */
+  registerInvariantChecker(checker: InvariantChecker): () => void {
+    const key = checker.key.trim();
+    if (!key) {
+      throw new Error('InvariantChecker.key must be a non-empty string');
+    }
+    const normalized: InvariantChecker = {
+      key,
+      ...(checker.description !== undefined ? { description: checker.description } : {}),
+      run: checker.run.bind(checker),
+    };
+    this.invariantCheckers.set(key, normalized);
+    return () => {
+      if (this.invariantCheckers.get(key) === normalized) {
+        this.invariantCheckers.delete(key);
+      }
+    };
+  }
+
+  /** 返回当前已注册的自定义不变量检查器列表。 */
+  listInvariantCheckers(): InvariantChecker[] {
+    return [...this.invariantCheckers.values()];
+  }
+
+  /** 查询指定 ticket 是否有正在执行中的门禁评估，供状态归约禁止回退到旧绿灯。 */
+  hasInFlightEvaluation(ticketId: string): boolean {
+    return (this.inFlightTickets.get(ticketId) ?? 0) > 0;
   }
 
   /**
@@ -242,11 +371,36 @@ export class QualityGateService {
     const ticketId = input.ticketId.trim();
     if (!ticketId) throw new Error('ticketId must be a non-empty string');
 
+    // 先标记该 ticket 正在评估中，确保并发期间 getLatestCheckRunView 绝不回退到旧的 pass 记录。
+    this.inFlightTickets.set(ticketId, (this.inFlightTickets.get(ticketId) ?? 0) + 1);
+    try {
+      return await this.runEvaluatePrePrGate(ticketId, input, signal);
+    } finally {
+      const nextCount = (this.inFlightTickets.get(ticketId) ?? 1) - 1;
+      if (nextCount <= 0) {
+        this.inFlightTickets.delete(ticketId);
+      } else {
+        this.inFlightTickets.set(ticketId, nextCount);
+      }
+    }
+  }
+
+  private async runEvaluatePrePrGate(
+    ticketId: string,
+    input: EvaluatePrePrGateInput,
+    signal?: AbortSignal,
+  ): Promise<GateEvaluationResult> {
+    const beforeAnchor = await captureWorkspaceAnchor(input.workspaceRoot, 'workspace', {
+      probeFn: this.probeFn,
+      signal,
+    });
+
+    const commands = [...(input.commands ?? [])];
     let failedCommand: string | undefined;
     let exitCode: number | undefined;
     let stderrTail: string | undefined;
 
-    for (const cmd of input.commands ?? []) {
+    for (const cmd of commands) {
       signal?.throwIfAborted();
       const res = await runShellCheckCommand(cmd, input.workspaceRoot, signal);
       if (res.exitCode !== 0) {
@@ -256,6 +410,30 @@ export class QualityGateService {
         break;
       }
     }
+
+    const commandOutcome: GraderOutcome =
+      commands.length === 0
+        ? {
+            key: 'cmd:checks',
+            tier: 'deterministic',
+            status: 'not_applicable',
+            count: 0,
+            reason: 'no commands configured',
+          }
+        : failedCommand !== undefined
+          ? {
+              key: 'cmd:checks',
+              tier: 'deterministic',
+              status: 'failed',
+              count: 1,
+              reason: `Command failed (${exitCode ?? 1}): ${failedCommand}`,
+            }
+          : {
+              key: 'cmd:checks',
+              tier: 'deterministic',
+              status: 'passed',
+              count: commands.length,
+            };
 
     let findingsCount = 0;
     const archFindings: Array<{ kind: string; moduleId: string | null; path: string | null; detail: string }> = [];
@@ -391,13 +569,125 @@ export class QualityGateService {
     }
 
     signal?.throwIfAborted();
+    // 执行所有已注册的自定义不变量检查器，抛出异常时 fail-closed 记为失败（取消信号除外）。
+    const changedPaths = [...(input.changedPaths ?? [])];
+    const invariantOutcomes: GraderOutcome[] = [];
+    for (const checker of this.invariantCheckers.values()) {
+      signal?.throwIfAborted();
+      try {
+        const res = await checker.run({
+          ticketId,
+          workspaceRoot: input.workspaceRoot,
+          changedPaths,
+          signal,
+        });
+        invariantOutcomes.push({
+          key: checker.key,
+          tier: 'invariants',
+          status: res.status,
+          count: res.count,
+          ...(res.reason !== undefined ? { reason: res.reason } : {}),
+          ...(res.metrics !== undefined ? { metrics: res.metrics } : {}),
+        });
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          throw error;
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        invariantOutcomes.push({
+          key: checker.key,
+          tier: 'invariants',
+          status: 'failed',
+          count: 1,
+          reason: `Invariant checker threw: ${msg}`,
+        });
+      }
+    }
+
+    const afterAnchor = await captureWorkspaceAnchor(input.workspaceRoot, 'workspace', {
+      probeFn: this.probeFn,
+      signal,
+    });
+    const anchor = reconcileCaptureWindowAnchor(beforeAnchor, afterAnchor);
+
     const k3Effects: K3Effects = input.k3Facts ? effectsOf(input.k3Facts) : 'none';
     const maxRetries = Math.max(1, input.maxRetries ?? 3);
 
-    const passed =
+    const deterministicPassed =
       failedCommand === undefined
       && formalDiffCheck.status !== 'failed'
       && duplicateCheck.status !== 'failed'
+      && invariantOutcomes.every(outcome => outcome.status !== 'failed');
+
+    // 独立盲审端口仅可见通过路径隔离的变更文件，且其通过 verdict 绝不可覆盖确定性检查失败。
+    let reviewerSessionId = input.reviewerSessionId ?? null;
+    let judgeOutcome: GraderOutcome = {
+      key: 'judge:reviewer',
+      tier: 'model_judge',
+      status: 'disabled',
+      count: 0,
+    };
+    if (this.invokeReviewer) {
+      signal?.throwIfAborted();
+      const safeReviewerPaths = changedPaths.filter(path => this.isReviewerPathAllowed(path));
+      try {
+        const judgeRes = await this.invokeReviewer({
+          ticketId,
+          workspaceRoot: input.workspaceRoot,
+          changedPaths: safeReviewerPaths,
+          anchor,
+          deterministicPassed,
+          signal,
+        });
+        if (typeof judgeRes.reviewerSessionId === 'string' && judgeRes.reviewerSessionId.trim().length > 0) {
+          reviewerSessionId = judgeRes.reviewerSessionId.trim();
+        }
+        const findings = judgeRes.findingsCount ?? (judgeRes.verdict === 'pass' ? 0 : 1);
+        judgeOutcome = {
+          key: 'judge:reviewer',
+          tier: 'model_judge',
+          status: judgeRes.verdict === 'pass' ? 'passed' : 'failed',
+          count: findings,
+          ...(judgeRes.reason !== undefined ? { reason: judgeRes.reason } : {}),
+        };
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          throw error;
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        judgeOutcome = {
+          key: 'judge:reviewer',
+          tier: 'model_judge',
+          status: 'failed',
+          count: 1,
+          reason: `Reviewer judge failed: ${msg}`,
+        };
+      }
+    }
+
+    const outcomes: GraderOutcome[] = [
+      commandOutcome,
+      {
+        key: 'arch:formal_diff',
+        tier: 'deterministic',
+        status: formalDiffCheck.status,
+        count: formalDiffCheck.count,
+        ...(formalDiffCheck.reason !== undefined ? { reason: formalDiffCheck.reason } : {}),
+      },
+      {
+        key: 'code:duplicates',
+        tier: 'deterministic',
+        status: duplicateCheck.status,
+        count: duplicateCheck.count,
+        ...(duplicateCheck.reason !== undefined ? { reason: duplicateCheck.reason } : {}),
+      },
+      ...invariantOutcomes,
+      judgeOutcome,
+    ];
+
+    const passed =
+      deterministicPassed
+      && judgeOutcome.status !== 'failed'
       && k3Effects === 'none';
 
     const id = `gate_${randomUUID()}`;
@@ -409,6 +699,13 @@ export class QualityGateService {
         .get(ticketId) as { max_attempt: number } | undefined;
       const attempt = (prevRow?.max_attempt ?? 0) + 1;
       const verdict: GateVerdict = passed ? 'pass' : attempt >= maxRetries ? 'escalated' : 'retry';
+      // 达到重试阈值当次（attempt <= maxRetries）触发 Tier1 方向纠偏；超阈值后（attempt > maxRetries）升级 Tier2 交接/重置。
+      const rescueTier: RescueTier | undefined =
+        verdict === 'escalated'
+          ? attempt <= maxRetries
+            ? 'tier1_direction'
+            : 'tier2_handoff'
+          : undefined;
 
       const reasons: string[] = [];
       if (failedCommand !== undefined) {
@@ -428,6 +725,14 @@ export class QualityGateService {
       if (duplicateCheck.status === 'failed') {
         reasons.push(duplicateCheck.reason ?? `Duplicate detector found ${duplicateCount} candidate(s).`);
       }
+      for (const inv of invariantOutcomes) {
+        if (inv.status === 'failed') {
+          reasons.push(inv.reason ?? `Invariant check "${inv.key}" failed (count=${inv.count}).`);
+        }
+      }
+      if (judgeOutcome.status === 'failed') {
+        reasons.push(judgeOutcome.reason ?? `Independent Reviewer rejected change (findings=${judgeOutcome.count}).`);
+      }
       if (k3Effects !== 'none') {
         reasons.push(`K3 side-effect check reported "${k3Effects}" unresolved/unverified effects.`);
       }
@@ -435,11 +740,11 @@ export class QualityGateService {
       const feedback = passed
         ? `Pre-PR quality gate passed (attempt ${attempt}).`
         : verdict === 'escalated'
-          ? `[ESCALATED: attempt ${attempt}/${maxRetries} reached]\n${reasons.join('\n')}`
+          ? `[ESCALATED(${rescueTier}): attempt ${attempt}/${maxRetries} reached]\n${reasons.join('\n')}`
           : `[RETRY: attempt ${attempt}/${maxRetries}]\n${reasons.join('\n')}`;
 
       const evidence = {
-        commands: [...(input.commands ?? [])],
+        commands,
         ...(failedCommand !== undefined ? { failedCommand, exitCode, stderrTail } : {}),
         findingsCount,
         archFindings,
@@ -447,6 +752,9 @@ export class QualityGateService {
         formalDiffCheck,
         duplicateCheck,
         k3Effects,
+        anchor,
+        outcomes,
+        ...(rescueTier !== undefined ? { rescueTier } : {}),
         feedback,
       };
 
@@ -462,12 +770,12 @@ export class QualityGateService {
           attempt,
           verdict,
           k3Effects,
-          input.reviewerSessionId ?? null,
+          reviewerSessionId,
           JSON.stringify(evidence),
           createdAt,
         );
 
-      return { attempt, verdict, feedback };
+      return { attempt, verdict, feedback, rescueTier };
     });
 
     return {
@@ -482,6 +790,10 @@ export class QualityGateService {
       duplicateCount,
       formalDiffCheck,
       duplicateCheck,
+      anchor,
+      outcomes,
+      ...(persisted.rescueTier !== undefined ? { rescueTier: persisted.rescueTier } : {}),
+      reviewerSessionId,
     };
   }
 
@@ -490,6 +802,42 @@ export class QualityGateService {
       .prepare('SELECT * FROM workbench_gate_runs WHERE ticket_id = ? ORDER BY attempt DESC LIMIT 1')
       .get(ticketId) as RawGateRunRow | undefined;
     return row ? hydrateGateRow(row) : null;
+  }
+
+  /**
+   * 构造供 `reduceVerification` 使用的 CheckRunView。
+   * 当该 ticket 存在在途门禁评估时，强制返回 `inFlight: true` 且禁止回退到历史 pass 记录。
+   */
+  getLatestCheckRunView(ticketId: string): CheckRunView | null {
+    if (this.hasInFlightEvaluation(ticketId)) {
+      const latest = this.getLatestGateRun(ticketId);
+      return {
+        runId: null,
+        ticketId,
+        attempt: (latest?.attempt ?? 0) + 1,
+        inFlight: true,
+        verdict: null,
+        k3Effects: 'unknown',
+        anchor: null,
+        outcomes: [],
+        createdAt: null,
+      };
+    }
+
+    const latest = this.getLatestGateRun(ticketId);
+    if (!latest) return null;
+
+    return {
+      runId: latest.id,
+      ticketId: latest.ticketId,
+      attempt: latest.attempt,
+      inFlight: false,
+      verdict: latest.verdict,
+      k3Effects: latest.k3Effects,
+      anchor: parseStoredAnchor(latest.evidence['anchor']),
+      outcomes: parseStoredOutcomes(latest.evidence['outcomes']),
+      createdAt: latest.createdAt,
+    };
   }
 
   listGateRuns(ticketId: string): GateRunRecord[] {

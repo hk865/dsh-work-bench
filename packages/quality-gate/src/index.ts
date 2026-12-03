@@ -8,6 +8,7 @@ import {
   type WorkbenchSqlStore,
 } from '@dsh-workbench/workbench-graph';
 import { QualityGateService } from './gate-service.js';
+import { createAgentK3Tracker } from './k3-effects.js';
 
 export const name = 'dsh-workbench-quality-gate';
 
@@ -42,6 +43,9 @@ declare module '@deepseek-ai/cordis' {
 }
 
 interface ToolExecutionLike {
+  id?: string;
+  callId?: string;
+  toolCallId?: string;
   name: string;
   arguments?: unknown;
   args?: unknown;
@@ -51,6 +55,29 @@ interface ToolExecutionLike {
     preset?: string;
     session?: { header?: { cwd?: string } };
   };
+}
+
+interface ToolResultLike {
+  isError?: boolean;
+  error?: unknown;
+}
+
+/** 独立盲审 Reviewer 禁止调用图谱与笔记写入工具，避免读取假设记忆造成先入为主偏见。 */
+const REVIEWER_FORBIDDEN_TOOLS = new Set(['graph_look', 'graph_find', 'note_record']);
+
+function extractToolCallId(exec: ToolExecutionLike): string | null {
+  for (const candidate of [exec.callId, exec.toolCallId, exec.id]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+function isErrorToolResult(result: unknown): boolean {
+  if (!result || typeof result !== 'object') return false;
+  const rec = result as ToolResultLike;
+  return rec.isError === true || (rec.error !== undefined && rec.error !== null);
 }
 
 type PreToolDecisionLike =
@@ -125,14 +152,41 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     return id.slice('worker-'.length) || id;
   };
 
+  const k3Tracker = createAgentK3Tracker();
   const activeEvaluations = new Set<Promise<unknown>>();
   let closing = false;
 
+  const offToolResult = (
+    ctxLike as unknown as {
+      on(event: string, listener: (exec: ToolExecutionLike, result?: unknown) => void): () => void;
+    }
+  ).on('tools/result', (rawExec, rawResult) => {
+    const agentId = rawExec?.agent?.id;
+    if (!agentId || typeof rawExec?.name !== 'string') return;
+    const args = rawExec.arguments ?? rawExec.args;
+    // Pre-PR 触发器本身的 result 不作为普通活动污染下一窗口。
+    if (service.isPrePrInterceptTarget(rawExec.name, args)) return;
+    k3Tracker.recordToolResult(agentId, rawExec.name, {
+      callId: extractToolCallId(rawExec),
+      isError: isErrorToolResult(rawResult),
+    });
+  });
+
   const offPreExecute = ctxLike.on('tools/pre-execute', async (exec, next) => {
     const ticketId = workerTicketId(exec);
+    const agentId = exec.agent?.id;
     const args = exec.arguments ?? exec.args;
     if (!ticketId || !service.isPrePrInterceptTarget(exec.name, args)) {
-      return next();
+      if (!agentId) {
+        return next();
+      }
+      // 记录非 Pre-PR 工具的调用开始，并在被拒绝或取消时回滚 pending 状态。
+      const callKey = k3Tracker.recordPreExecute(agentId, exec.name, extractToolCallId(exec));
+      const decision = await next();
+      if (decision.kind !== 'allow') {
+        k3Tracker.cancelPreExecute(agentId, callKey, exec.name);
+      }
+      return decision;
     }
     if (closing) {
       return {
@@ -149,6 +203,7 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
       args && typeof args === 'object' && typeof (args as { pr_number?: unknown }).pr_number === 'number'
         ? (args as { pr_number: number }).pr_number
         : null;
+    const k3Facts = agentId ? k3Tracker.snapshot(agentId) : undefined;
 
     const evalPromise = service.evaluatePrePrGate(
       {
@@ -159,6 +214,7 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
         runFormalDiff: config.runFormalDiff ?? false,
         runDuplicateCheck: config.runDuplicateCheck ?? false,
         maxRetries: config.maxRetries ?? 3,
+        ...(k3Facts !== undefined ? { k3Facts } : {}),
       },
       exec.signal,
     );
@@ -167,6 +223,10 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     let result;
     try {
       result = await evalPromise;
+      // 门禁正式落库后轮转该 Agent 的 K3 观测窗口，避免旧绿灯延续到下一轮重试。
+      if (agentId) {
+        k3Tracker.rotateWindow(agentId);
+      }
     } catch (error) {
       if (exec.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
         // 调用方取消时透传取消信号，不写入虚假通过或失败记录。
@@ -209,6 +269,12 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     const dispose = tools.guard(exec => {
       const args = exec.arguments ?? exec.args;
       if (exec.agent?.preset === 'dsh-workbench-reviewer' || exec.agent?.id?.startsWith('reviewer-')) {
+        if (REVIEWER_FORBIDDEN_TOOLS.has(exec.name)) {
+          return {
+            reason: `Reviewer access denied for memory/graph tool: ${exec.name}`,
+            info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
+          };
+        }
         const candidatePath = extractCandidatePath(args);
         if (candidatePath && !service.isReviewerPathAllowed(candidatePath)) {
           return {
@@ -248,13 +314,15 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     attachGuard(childCtx as unknown as { get?: (key: string) => unknown });
   });
 
-  // 严格停机顺序：阻断新拦截 -> 摘除监听与 guard -> 等待在途门禁落库后再关闭数据库。
+  // 严格停机顺序：阻断新拦截 -> 摘除监听与 guard -> 等待在途门禁落库后再清理窗口与关闭数据库。
   ctx.effect(() => async () => {
     closing = true;
-    try {
-      if (typeof offPreExecute === 'function') offPreExecute();
-    } catch {
-      // 忽略清理异常。
+    for (const off of [offPreExecute, offToolResult]) {
+      try {
+        if (typeof off === 'function') off();
+      } catch {
+        // 忽略清理异常。
+      }
     }
     for (const dispose of guardDisposers) {
       try {
@@ -266,10 +334,12 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     if (activeEvaluations.size > 0) {
       await Promise.allSettled([...activeEvaluations]);
     }
+    k3Tracker.clear();
     service.close();
     closeSql();
   });
 }
 
 export * from './k3-effects.js';
+export * from './status-reducer.js';
 export * from './gate-service.js';
