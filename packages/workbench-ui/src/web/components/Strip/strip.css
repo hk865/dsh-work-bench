@@ -1,0 +1,12 @@
+/* The icon strips on both sides (layout 121-176): one column of the kit's 28px icon buttons, each count in a small
+   corner tag — warm (the kit's 要决定 yellow) for what waits for you, grey for the rest. */
+.strip-sec { display: flex; flex-direction: column; align-items: center; gap: 0.25rem; }
+.strip-btn { position: relative; }
+.strip-btn.is-on { background: var(--active); color: var(--text-strong); }
+.strip-n {
+  position: absolute; top: -0.125rem; right: -0.3125rem; min-width: 0.875rem; height: 0.875rem; padding: 0 0.1875rem;
+  border-radius: 0.4375rem; background: var(--line-2); color: var(--text); font-size: 0.625rem; line-height: 0.875rem;
+  font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+/* dark text on the yellow in both themes (5.4:1 on the light theme's yellow, 11:1 on the dark one's) */
+.strip-n.is-warm { background: var(--yellow); color: #181818; }

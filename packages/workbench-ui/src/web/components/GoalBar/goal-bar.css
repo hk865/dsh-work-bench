@@ -1,0 +1,4 @@
+/* 接受现有结果、结束目标 makes the bar wrap instead of cutting its controls, and is faded while it cannot be used
+   (Main's board rules). */
+.goalbar:has(.accept-partial) { flex-wrap: wrap; height: auto; min-height: 2rem; row-gap: 2px; }
+.btn.accept-partial[aria-disabled="true"] { opacity: .45; }

@@ -1,0 +1,6 @@
+/* The empty conversation's two teaching lines and its examples (polish 121-178 “教用法放在空状态里”): quiet text in the
+   reading column, the examples as quiet buttons one under another. */
+:where([data-page="main"]) .thread-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 0.5rem; padding: 2rem 0 1rem; color: var(--text-2); }
+:where([data-page="main"]) .thread-empty .te-label { margin-top: 0.5rem; font-size: 0.75rem; color: var(--text-3); }
+:where([data-page="main"]) .thread-empty .te-ex { color: var(--text-2); text-align: left; white-space: normal; }
+:where([data-page="main"]) .thread-empty .te-ex:hover { color: var(--text); }

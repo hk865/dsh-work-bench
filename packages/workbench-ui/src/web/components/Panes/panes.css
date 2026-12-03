@@ -1,0 +1,24 @@
+/* The pane area (layout 121-176). The panel holds the panes' grid and, when a pane is folded, the right strip beside it;
+   one pane is laid out as the panel always was (a column: its tab strip, the open tab, the detail). */
+.panel:has(> .panes), .panel:has(> .pane-strip) { flex-direction: row; }
+.panes { flex: 1 1 auto; display: grid; min-width: 0; min-height: 0; }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; container: pane / inline-size; }
+.pane.has-l { border-left: 1px solid var(--line); }
+.pane.has-t { border-top: 1px solid var(--line); }
+/* a divider between panes is the shell's divider (kit.css §15.1) in its grid track; a horizontal one is turned
+   (SplitHandle/split-handle.css `.split-handle.is-h`) */
+.panes.is-dragging { user-select: none; cursor: col-resize; }
+.panes.is-dragging.is-h { cursor: row-resize; }
+/* several panes: the one a new tab opens in keeps the strong underline, the others' open tab is quieter */
+.panes.is-multi > .pane:not(.is-focus) .ptabs.aux .pt-list .tab.is-on {
+  color: var(--text-2); box-shadow: inset 0 -1px 0 var(--text-3), -0.625rem 0 0 var(--side), 0.625rem 0 0 var(--side);
+}
+/* a tab dragged from another pane is over this one */
+.pane.is-drop { box-shadow: inset 0 0 0 1px var(--text-3); }
+.pane-empty { padding: 0.75rem 1rem; }
+/* a detail page as a pane's tab (a node page, a decision card's 详情) reads at the reading column's width, not the
+   pane's: a wide window gives the pane room, not longer lines (polish 121-178 第 5 包) */
+.pane > .detail.is-page > * { max-width: var(--read-w, 40rem); }
+/* the right strip: the folded panes as icons with their counts (Strip/strip.css), like the left strip */
+.pane-strip { flex: none; width: 2.75rem; display: flex; flex-direction: column; align-items: center; padding: 0.75rem 0; border-left: 1px solid var(--line); }
+.pane-strip:first-child { width: 100%; border-left: 0; }

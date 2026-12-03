@@ -1,0 +1,92 @@
+/* The task map page's own rules (TaskMap.dc.html:14-84, moved as they were; ruling 14: every selector under
+   :where([data-page="tasks"])). The reason box .dc-field/.dc-input is styles/shared.css. */
+.tm:where([data-page="tasks"]) { height: 100vh; min-height: 35rem; display: flex; flex-direction: column; overflow: clip; background: var(--ground); }
+:where([data-page="tasks"]) .tm-bar { position: relative; flex: none; display: flex; align-items: center; gap: 0.875rem; min-height: 3rem; padding: 0 0.75rem 0 0.5rem; background: var(--side); border-bottom: 1px solid var(--line); min-width: 0; }
+:where([data-page="tasks"]) .tm-back { gap: 0.25rem; flex: none; }
+/* the bar's one thing that gives way is the Goal's name (polish 121-178 rule 1): 任务图 keeps its word */
+:where([data-page="tasks"]) .tm-bar > .head-title { flex: none; }
+:where([data-page="tasks"]) .tm-gname { flex: 0 1 auto; min-width: 0; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:where([data-page="tasks"]) .tm-goal { display: inline-flex; flex: none; align-items: center; gap: 0.5rem; font-size: 0.75rem; color: var(--text-2); white-space: nowrap; }
+:where([data-page="tasks"]) .tm-goal .why { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
+:where([data-page="tasks"]) .tm-body { flex: 1 1 auto; min-height: 0; display: flex; }
+:where([data-page="tasks"]) .tm-canvas { flex: 999 1 35rem; min-width: 0; overflow: auto; padding: 0.875rem 2rem 2.5rem; display: flex; flex-direction: column; gap: 0.75rem; }
+/* the DAG scrolls in its own box (`.dg-scroll`); the canvas around it and the track dock only clips */
+:where([data-page="tasks"]) .tm-canvas.is-dag { overflow: clip; padding: 0; gap: 0; }
+:where([data-page="tasks"]) .tm-canvas .tree.g-outline .tr { max-width: 37.5rem; }
+:where([data-page="tasks"]) .tm-canvas .tr.fold { --sqn: 0.5rem; }
+:where([data-page="tasks"]) .tm-side { flex: 0 0 clamp(15rem, var(--side-w), min(40rem, 50%)); min-width: 0; overflow-y: auto; display: flex; flex-direction: column; background: var(--side); border-left: 1px solid var(--line); }
+:where([data-page="tasks"]) .tm-side > .detail.is-page { flex: none; overflow: visible; }
+:where([data-page="tasks"]) .tm-empty { display: flex; flex-direction: column; gap: 0.625rem; padding: 1.125rem 1rem; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+:where([data-page="tasks"]) .tm-note { font-size: 0.75rem; color: var(--text-3); }
+:where([data-page="tasks"]) .tm-act { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 2rem; }
+:where([data-page="tasks"]) .tm-act-side { display: flex; flex-direction: column; gap: 0.375rem; padding-bottom: 1px; }
+:where([data-page="tasks"]) .tm-act-side .tl-sum { margin: 0; line-height: 1.125rem; }
+/* The DAG over its track (polish 121-178 package 3, review M11, occ-05): the DAG takes what the track leaves; the track
+   keeps its lanes' one height (the DAG above never shifts while groups fold) but at most 40% in a short window, its
+   lanes scrolling inside; dragged, the line's share; folded, its one line. */
+:where([data-page="tasks"]) .dg-split { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+:where([data-page="tasks"]) .dg-dock { flex: none; min-height: 0; max-height: 40%; display: flex; flex-direction: column; }
+:where([data-page="tasks"]) .dg-dock.is-set { height: var(--lower-h); max-height: none; }
+:where([data-page="tasks"]) .dg-dock > .wl-block.is-dock { flex: 1 1 auto; min-height: 0; }
+/* only the lanes give way: the tools row (it wraps in a narrow pane) and the selected line keep their lines */
+:where([data-page="tasks"]) .dg-dock > .wl-block > :not(.tl) { flex: none; }
+:where([data-page="tasks"]) .dg-dock .tl.wl { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+:where([data-page="tasks"]) .dg-dock .wl-scroll { flex: 0 1 14.75rem; min-height: 0; }
+:where([data-page="tasks"]) .dg-dock.is-set .wl-scroll { flex: 1 1 0; }
+:where([data-page="tasks"]) .dg-tools > .dg-now-btn { flex: none; }
+/* 查找 + 需要关注, on the DAG and the 大纲 */
+:where([data-page="tasks"]) .tm-tools { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1.75rem; min-height: 1.75rem; }
+:where([data-page="tasks"]) .tm-canvas.is-dag > .tm-tools { padding: 0.625rem 1.5rem 0; }
+:where([data-page="tasks"]) .tm-find { display: flex; align-items: center; gap: 0.25rem; flex: 0 1 18.75rem; min-width: 0; }
+:where([data-page="tasks"]) .tm-find .search .note { flex: none; max-width: none; }
+:where([data-page="tasks"]) .tm-find .search { flex: 1 1 auto; }
+:where([data-page="tasks"]) .tm-attn { min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1.25rem; min-height: 1.75rem; font-size: 0.75rem; color: var(--text-3); }
+:where([data-page="tasks"]) .tm-ai { display: inline-flex; align-items: center; gap: 0.375rem; height: 1.5rem; max-width: 100%; min-width: 0; border-radius: 0.25rem; color: var(--text-2); white-space: nowrap; }
+/* only the task's name gives way, with …; the square and the state word keep their room (polish 121-178 rule 1) */
+:where([data-page="tasks"]) .tm-ai > :not(.nm) { flex: none; }
+:where([data-page="tasks"]) .tm-ai > .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:where([data-page="tasks"]) .tm-ai:hover, :where([data-page="tasks"]) .tm-ai.is-on { color: var(--text-strong); }
+:where([data-page="tasks"]) .tm-ai .w { color: var(--text-3); font-variant-numeric: tabular-nums; }
+:where([data-page="tasks"]) .tm-canvas .qlist { padding: 0; margin-left: -0.5rem; max-width: 35rem; }
+:where([data-page="tasks"]) .tm-canvas.is-dag > .qlist { margin: 0.25rem 0 0 1rem; }
+/* decision 27: a task not yet in the plan at the cursor's time fades its name, never its square below --dim-sq */
+:where([data-page="tasks"]) .dg-node.is-faint { opacity: 1; }
+:where([data-page="tasks"]) .dg-node.is-faint .dg-name { opacity: .38; }
+:where([data-page="tasks"]) .dg-node.is-faint > .sq { opacity: var(--dim-sq); }
+:where([data-page="tasks"]) .dg.focus .dg-node.dim.is-faint { opacity: 1; }
+:where([data-page="tasks"]) .dg.focus .dg-node.dim.is-faint .dg-name { opacity: .2; }
+/* 需要关注 while the cursor replays another moment: it lists today's states, so it says 现在 and its names go quiet */
+:where([data-page="tasks"]) .tm-attn.is-now .tm-ai { color: var(--text-3); }
+:where([data-page="tasks"]) .tm-attn.is-now .tm-ai:hover, :where([data-page="tasks"]) .tm-attn.is-now .tm-ai.is-on { color: var(--text-strong); }
+/* 全部 longer than 14 days (decision 25): the year-style calendar, a column per week (Monday on top), a cell per day */
+:where([data-page="tasks"]) .cal.yr { grid-template-columns: 1.75rem; grid-auto-columns: 0.75rem; grid-template-rows: 1rem repeat(7, 0.75rem); grid-auto-flow: column; }
+:where([data-page="tasks"]) .cal.yr .yr-m { height: 1rem; line-height: 1rem; white-space: nowrap; overflow: visible; }
+:where([data-page="tasks"]) .cal.yr .hcard { max-width: none; }
+/* the legend's samples (`legend.tsx`): a ring as the DAG draws it at the cursor, the calendar's levels as squares */
+:where([data-page="tasks"]) .lp-ring > .sq { outline: 1px solid var(--lit); outline-offset: 2px; margin: 0 3px; }
+:where([data-page="tasks"]) .lp-sample > .cal-c { display: inline-block; width: 0.75rem; height: 0.75rem; cursor: default; }
+:where([data-page="tasks"]) .wl-crumbs { flex: none; }
+:where([data-page="tasks"]) .wl-crumbs .c { white-space: nowrap; }
+/* a day tick whose words gave way on a narrow axis keeps its line (lead ruling 12-01) */
+:where([data-page="tasks"]) .wl-axis .tl-tick.day:empty { height: 1rem; }
+@media (max-width: 960px) {
+  .tm:where([data-page="tasks"]) { height: auto; min-height: 100vh; overflow: visible; }
+  :where([data-page="tasks"]) .tm-bar { flex-wrap: wrap; padding: 0.5rem 0.75rem; row-gap: 0.25rem; }
+  :where([data-page="tasks"]) .tm-bar > .sp { flex: 1 0 100%; height: 0; }
+  :where([data-page="tasks"]) .tm-body { flex-wrap: wrap; }
+  :where([data-page="tasks"]) .tm-canvas, :where([data-page="tasks"]) .tm-canvas.is-dag { overflow: visible; }
+  :where([data-page="tasks"]) .tm-canvas.is-dag > .tm-tools { padding: 0.625rem 1rem 0; }
+  :where([data-page="tasks"]) .tm-find { flex: 1 1 100%; }
+  :where([data-page="tasks"]) .tm-side { flex: 1 1 100%; border-left: 0; border-top: 1px solid var(--line); }
+}
+/* a write in flight (停止, 撤销暂缓, …) greys its text button and takes no click */
+:where([data-page="tasks"]) .btn-text.is-off, :where([data-page="tasks"]) .btn-text[disabled] { opacity: .45; pointer-events: none; }
+/* the detail's 关系 key column takes the widest key: 正在跑, 派活请求 stay on one line */
+:where([data-page="tasks"]) .detail .d-rel { grid-template-columns: minmax(1.75rem, max-content) minmax(0, 1fr); }
+/* In a big pane narrower than the page's two columns (layout 121-176; the pane is the `big` container): the canvas's
+   margins give way (the side by `MapSide`'s narrower default); the Goal's state keeps its word and drops its reason
+   (the hover text). */
+@container big (max-width: 59rem) {
+  :where([data-page="tasks"]) .tm-canvas { padding-left: 1rem; padding-right: 1rem; }
+  :where([data-page="tasks"]) .tm-goal .why { display: none; }
+}

@@ -1,0 +1,1440 @@
+/* =====================================================================
+   kit.css — coding-platform 工作台, v2 ("black / grey, calm"), revision 4
+   Catalog: proto/v2/DESIGN.md. Reference board: Main.dc.html.
+   Root: class="kit app" (full-screen shell) or class="kit" (anything else);
+   light theme = add "t-light" to that same element.
+   Rules: neutral greys only (R=G=B); colour appears only where a state
+   exists (squares, 6px dots, state words, diff counts); lines only between
+   panes, around pop-overs and in the tree; weights 400/500; sizes 12/13/14/16.
+   ===================================================================== */
+
+sc-for, sc-if { display: contents; }
+
+/* the root font size (layout 121-176): every size in the workbench's CSS is rem with 1rem = 16px at the default
+   字号 13 (old px / 16: an exact binary fraction, so this root gives the old px exactly); the 字号 setting puts
+   16 × size / 13 px on <html> (prefs.ts useRootFontSize) and the whole page scales with it. Kept px: 1–2px borders,
+   hairlines, outlines, focus rings and the 1–2px nudges beside them (no half pixels when smaller), and the @media
+   breakpoints (the window's width). */
+:root:has(.kit) { font-size: 16px; }
+
+/* ---------------------------------------------------------------------
+   1. Tokens
+   --------------------------------------------------------------------- */
+.kit {
+  color-scheme: dark;
+  /* surfaces */
+  --side: #181818;        /* rail, right panel, header bars */
+  --ground: #1F1F1F;      /* conversation */
+  --surface: #262626;     /* in-flow surfaces: user bubble, plan, decision, composer */
+  --raised: #262626;      /* floating: pop-over, menu */
+  --hover: #2A2A2A;
+  --active: #2E2E2E;      /* selected row */
+  --line: #2B2B2B;        /* pane dividers, pop-over edge */
+  --line-2: #3A3A3A;      /* input / secondary button edge, quote hairline */
+  --tree: #4A4A4A;        /* tree connector lines (2.0:1 on --side) */
+  --lit: #CCCCCC;         /* lit path, selection ring */
+  --rel: #8F8F8F;         /* relation ring and connector */
+  /* text */
+  --text-strong: #E6E6E6; /* titles, selected, lit names */
+  --text: #CCCCCC;        /* body */
+  --text-2: #A3A3A3;      /* secondary */
+  --text-3: #8F8F8F;      /* meta, counts, labels (>= 4.5:1 on side/ground/raised) */
+  --text-4: #5C5C5C;      /* decoration only, never text */
+  /* accent = ink */
+  --ink: #E6E6E6; --ink-text: #181818;
+  /* states: full / half (45 % on --side; red 40 %) / faded (18 %) / text (>= 4.5:1).
+     Done green is the darkest full colour and failed red the lightest of the red/green pair,
+     so the two differ in lightness (dL 18) and stay apart under deutan/protan simulation. */
+  --green: #4A6F62;  --green-half: #2F3F39; --green-faded: #212825; --green-text: #85C2AC;
+  --blue: #6A9DD1;   --blue-half: #3D546B;  --blue-faded: #273039;  --blue-text: #88B6E6;
+  --yellow: #E8C275; --yellow-half: #766542; --yellow-faded: #3D3729; --yellow-text: #EDC980;
+  --red: #E27A6F;    --red-half: #693F3B;   --red-faded: #3C2A28;   --red-text: #EC8C82;
+  --grey: #5B5B5B;   --grey-half: #3A3A3A;  --grey-faded: #2C2C2C;  --grey-text: #8F8F8F;
+  /* group squares: share of 已满足 (GitHub-like steps of green) */
+  --done-2: #3C574D; --done-1: #30423C;
+  --empty: #1F1F1F; --empty-line: rgba(255, 255, 255, .08); /* architecture: untouched by this goal */
+  --add: #85C2AC; --del: #EC8C82;
+  --shadow-pop: 0 0.5rem 1.5rem rgba(0, 0, 0, .45);
+  /* type */
+  --font-ui: "IBM Plex Sans", "Noto Sans SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+  --dur: 120ms; --dur-2: 160ms; --ease: cubic-bezier(.2, .7, .2, 1);
+  /* the reading column's and the dock's side padding: the composer lines up with the text by it (1rem in one column, §14) */
+  --col-pad: 2rem;
+
+  font-family: var(--font-ui);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  color: var(--text);
+  background: var(--ground);
+  -webkit-font-smoothing: antialiased;
+}
+.kit.t-light {
+  color-scheme: light;
+  --side: #F7F7F7; --ground: #FFFFFF; --surface: #F4F4F4; --raised: #FFFFFF; --hover: #EFEFEF; --active: #E8E8E8;
+  --line: #E5E5E5; --line-2: #D4D4D4; --tree: #C0C0C0; --lit: #3B3B3B; --rel: #707070;
+  --text-strong: #1A1A1A; --text: #3B3B3B; --text-2: #5E5E5E; --text-3: #6B6B6B; --text-4: #B5B5B5;
+  --ink: #1F1F1F; --ink-text: #FFFFFF;
+  --green: #77AB95;  --green-half: #BDD5CB; --green-faded: #E0E9E5; --green-text: #2B7351;
+  --blue: #437AB6;   --blue-half: #A6BFDA;  --blue-faded: #D7E1EB;  --blue-text: #2E65A0;
+  --yellow: #B9842B; --yellow-half: #E3D2B6; --yellow-faded: #ECE2D2; --yellow-text: #8A5F18;
+  --red: #B0423B;    --red-half: #DDB6B3;   --red-faded: #EAD6D5;   --red-text: #A43B35;
+  --grey: #B7B7B7;   --grey-half: #D6D6D6;  --grey-faded: #E6E6E6;  --grey-text: #6B6B6B;
+  --done-2: #9BC0B0; --done-1: #BAD3C8;
+  --empty: #F2F2F2; --empty-line: rgba(0, 0, 0, .08);
+  --add: #2B7351; --del: #A43B35;
+  --shadow-pop: 0 0.5rem 1.5rem rgba(0, 0, 0, .10);
+}
+body:has(.kit.t-light) { background: #FFFFFF; }
+
+/* ---------------------------------------------------------------------
+   2. Base
+   --------------------------------------------------------------------- */
+/* resets use :where() so every component class below wins over them */
+:where(.kit), :where(.kit) *, :where(.kit) *::before, :where(.kit) *::after { box-sizing: border-box; }
+:where(.kit) button { font: inherit; color: inherit; background: none; border: 0; margin: 0; padding: 0; cursor: pointer; text-align: inherit; }
+:where(.kit) a { color: inherit; text-decoration: none; }
+:where(.kit) input, :where(.kit) textarea { font: inherit; color: var(--text); }
+:where(.kit) p { margin: 0; }
+.kit :focus { outline: none; }
+.kit :focus-visible { outline: 1px solid var(--text-strong); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); font-size: 0.75rem; }
+.num { font-variant-numeric: tabular-nums; }
+.sp { flex: 1 1 auto; }
+.t2 { color: var(--text-2); } .t3 { color: var(--text-3); } .strong { color: var(--text-strong); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* icons: inline stroke SVG, 16-unit viewBox, stroke = currentColor */
+.ico { width: 1rem; height: 1rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.ico.sm { width: 0.875rem; height: 0.875rem; }
+.ico.xs { width: 0.75rem; height: 0.75rem; }
+.ico .fill { fill: currentColor; stroke: none; }
+.chev { transition: transform var(--dur) var(--ease); }
+.is-open > .chev, .chev.is-open { transform: rotate(90deg); }
+
+/* ---------------------------------------------------------------------
+   3. Squares and dots — state = colour + fill level, never a glyph
+      full: s-satisfied s-running s-failed s-decide
+      half: s-verifying s-blocked s-waiting s-pending
+      outline: s-claimable s-future
+      faded: s-deferred s-cancelled; s-none = GitHub's empty cell
+      group squares only: s-done-2 s-done-1 (share of 已满足)
+   --------------------------------------------------------------------- */
+.sq { display: inline-block; flex: none; width: 0.75rem; height: 0.75rem; border-radius: 2px; background: var(--grey-half); }
+.sq.z16 { width: 1rem; height: 1rem; border-radius: 0.1875rem; }
+.sq.z14 { width: 0.875rem; height: 0.875rem; }
+.sq.z10 { width: 0.625rem; height: 0.625rem; }
+.sq.z8 { width: 0.5rem; height: 0.5rem; border-radius: 1.5px; }
+.dot { display: inline-block; flex: none; width: 0.375rem; height: 0.375rem; border-radius: 50%; background: var(--grey-half); }
+.s-satisfied { background: var(--green); }
+.s-done-2    { background: var(--done-2); }
+.s-done-1    { background: var(--done-1); }
+.s-running   { background: var(--blue); }
+.s-verifying { background: var(--blue-half); }
+.s-claimable { background: transparent; box-shadow: inset 0 0 0 1.5px var(--blue); }
+.s-failed    { background: var(--red); }
+.s-blocked   { background: var(--red-half); }
+.s-decide    { background: var(--yellow); }
+.s-waiting   { background: var(--yellow-half); }
+.s-pending   { background: var(--grey-half); }
+.s-future    { background: transparent; box-shadow: inset 0 0 0 1.5px var(--grey); }
+.s-deferred, .s-cancelled { background: var(--grey-faded); }
+.s-none      { background: var(--empty); box-shadow: inset 0 0 0 1px var(--empty-line); }
+.s-idle      { background: transparent; box-shadow: inset 0 0 0 1.5px var(--grey); } /* member dot: 待命 */
+/* state words (hover, detail, queue) */
+.tx-satisfied { color: var(--green-text); }
+.tx-running, .tx-verifying, .tx-claimable { color: var(--blue-text); }
+.tx-failed, .tx-blocked { color: var(--red-text); }
+.tx-decide, .tx-waiting { color: var(--yellow-text); }
+.tx-pending, .tx-future, .tx-deferred, .tx-cancelled, .tx-none, .tx-idle, .tx-plain { color: var(--text-3); }
+.add { color: var(--add); } .del { color: var(--del); }
+
+/* ---------------------------------------------------------------------
+   4. Buttons and small controls (no pills, no chips, no badges)
+   --------------------------------------------------------------------- */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 0.375rem; height: 1.75rem; padding: 0 0.625rem; border-radius: 0.375rem; color: var(--text-2); white-space: nowrap; }
+.btn:hover { background: var(--hover); color: var(--text); }
+.btn-sm { height: 1.5rem; padding: 0 0.5rem; font-size: 0.75rem; }
+.btn-icon { width: 1.75rem; padding: 0; }
+.btn-icon.btn-sm { width: 1.5rem; }
+.btn-icon.btn-xs { width: 1.25rem; height: 1.25rem; padding: 0; border-radius: 0.25rem; }
+.btn-line { box-shadow: inset 0 0 0 1px var(--line-2); color: var(--text); }
+.btn-primary { background: var(--ink); color: var(--ink-text); font-weight: 500; }
+.btn-primary:hover { background: var(--ink); color: var(--ink-text); opacity: .88; }
+/* a button's words never break inside it (polish 121-178 rule 1: no “展/开”); a sentence-long one says so itself */
+.btn-text { height: auto; padding: 0; border-radius: 0.1875rem; color: var(--text-3); white-space: nowrap; }
+.btn-text:hover { background: none; color: var(--text); }
+.btn[disabled], .btn.is-off { opacity: .45; pointer-events: none; }
+.btn.is-off[title="还没接通"] { pointer-events: auto; }
+.link { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--text-4); text-underline-offset: 0.1875rem; }
+.link:hover { color: var(--text-strong); }
+
+/* quiet text tabs (对话 / 轨迹, 任务图 / 架构图) */
+.tabs { display: flex; align-items: stretch; gap: 1.25rem; align-self: stretch; }
+.tab { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--text-3); box-shadow: inset 0 -1px 0 transparent; white-space: nowrap; flex: none; }
+.tab:hover { color: var(--text); }
+.tab.is-on { color: var(--text-strong); box-shadow: inset 0 -1px 0 var(--text-strong); }
+.tab .x { display: inline-flex; color: var(--text-4); border-radius: 0.1875rem; }
+.tab .x:hover { color: var(--text); }
+
+/* quiet text switch (树 / 大纲, density levels) */
+.seg { display: flex; align-items: center; gap: 0.875rem; flex: none; }
+.seg-btn { font-size: 0.75rem; color: var(--text-3); line-height: 1.5rem; white-space: nowrap; flex: none; }
+.seg-btn:hover { color: var(--text); }
+.seg-btn.is-on { color: var(--text-strong); }
+
+/* menu (density chooser, more actions) */
+.menu-wrap { position: relative; display: inline-flex; }
+.menu { position: absolute; z-index: 20; top: calc(100% + 0.25rem); right: 0; min-width: 8.25rem; padding: 0.25rem; border-radius: 0.5rem; background: var(--raised); box-shadow: var(--shadow-pop), 0 0 0 1px var(--line); display: flex; flex-direction: column; }
+.menu-item { display: flex; align-items: center; gap: 0.5rem; height: 1.75rem; padding: 0 0.5rem; border-radius: 0.3125rem; color: var(--text-2); white-space: nowrap; }
+.menu-item:hover { background: var(--hover); color: var(--text); }
+.menu-item.is-on { color: var(--text-strong); }
+.menu-item .ck { margin-left: auto; color: var(--text-2); }
+.menu-note { padding: 0.375rem 0.5rem 0.25rem; font-size: 0.75rem; color: var(--text-3); }
+
+/* search field: no box, one icon */
+.search { display: flex; align-items: center; gap: 0.375rem; min-width: 0; height: 1.75rem; color: var(--text-3); }
+.search input { all: unset; flex: 1 1 auto; min-width: 0; font-size: 0.75rem; color: var(--text); }
+.search input::placeholder { color: var(--text-3); }
+.search .note { font-size: 0.75rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 60%; }
+
+/* search results under the field (<= 6 rows): reach a hit inside a folded group in one step */
+.qlist { flex: none; display: flex; flex-direction: column; padding: 0 0.5rem 0.5rem; }
+.qrow { display: flex; align-items: center; gap: 0.5rem; height: 1.625rem; padding: 0 0.5rem; border-radius: 0.3125rem; font-size: 0.75rem; color: var(--text-2); width: 100%; text-align: left; }
+.qrow:hover { background: var(--hover); color: var(--text); }
+.qrow.is-plain { margin: 0; }
+.qrow.is-plain:hover { background: none; color: var(--text-2); }
+.qrow .qname { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qrow .qpath { margin-left: auto; min-width: 0; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qmore { padding: 2px 0.5rem 0; font-size: 0.75rem; color: var(--text-3); }
+
+/* ---------------------------------------------------------------------
+   5. App shell: rail | centre | panel
+   --------------------------------------------------------------------- */
+/* A frame that must not scroll clips (polish 121-178 rule 2): `hidden` still lets focus, scrollIntoView and find scroll it,
+   and nothing scrolls it back. The parts that scroll (the thread, the rail, a pane's body) have their own `auto`. */
+.app { height: 100vh; min-height: 35rem; display: grid; grid-template-columns: 14.5rem minmax(0, 1fr) 30rem; overflow: clip; }
+.app.no-panel { grid-template-columns: 14.5rem minmax(0, 1fr); }
+.app.no-panel .panel { display: none; }
+.rail { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; overflow-y: auto; padding: 0.75rem 0.5rem; gap: 1.25rem; }
+.main { background: var(--ground); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.panel { background: var(--side); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+
+/* ---------------------------------------------------------------------
+   6. Rail: project, queue, goals, members
+   --------------------------------------------------------------------- */
+.rail-sec { display: flex; flex-direction: column; gap: 1px; }
+.rail-label { display: flex; align-items: center; height: 1.5rem; padding: 0 0.5rem; font-size: 0.75rem; color: var(--text-3); }
+.proj { display: flex; align-items: center; gap: 0.375rem; height: 2rem; padding: 0 0.5rem; color: var(--text-strong); font-weight: 500; }
+
+/* generic list row: lead (square/dot/number) + name + right meta */
+.row { display: flex; align-items: center; gap: 0.625rem; min-height: 1.875rem; padding: 0.3125rem 0.5rem; border-radius: 0.375rem; color: var(--text); width: 100%; text-align: left; }
+.row:hover { background: var(--hover); }
+.row.is-on { background: var(--active); color: var(--text-strong); }
+.row.is-on .row-meta, .row.is-on .row-sub { color: var(--text-2); }
+.row.is-current { color: var(--text-strong); }
+.row-lead { width: 0.875rem; display: inline-flex; justify-content: center; flex: none; }
+.row-main { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-sub { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-meta { margin-left: auto; flex: none; font-size: 0.75rem; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.row-main + .row-meta { margin-left: 0; }
+/* a count of what waits for you is warm, the one colour kept for that (polish 121-178 第 5 包) */
+.row .row-meta.is-warm, .row.is-on .row-meta.is-warm { color: var(--yellow-text); }
+[data-sec="inbox"] .row-lead > .ico { color: var(--text-3); }
+[data-sec="inbox"] .row-lead > .ico.tx-decide { color: var(--yellow-text); }
+/* a rail section's name after the icon the strip shows for it */
+.rail-label .ico { margin-right: 0.375rem; vertical-align: -0.0625rem; }
+.row-ord { width: 0.875rem; flex: none; text-align: center; font-size: 0.75rem; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.row .hover-only { opacity: 0; }
+.row:hover .hover-only, .row:focus-visible .hover-only { opacity: 1; }
+
+/* inline expansion under a row (member detail) */
+.row-more { display: flex; flex-direction: column; gap: 0.625rem; margin: 2px 0 0.5rem 2rem; padding: 0 0.5rem 0 0; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); }
+.row-more .acts { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-left: -0.5rem; }
+.row-more .acts .btn { height: 1.625rem; font-size: 0.75rem; color: var(--text-2); }
+.row-more .acts .btn:hover { color: var(--text); }
+.kv { display: grid; grid-template-columns: 3.25rem minmax(0, 1fr); gap: 0.25rem 0.625rem; margin: 0; }
+.kv dt { color: var(--text-3); }
+.kv dd { margin: 0; color: var(--text-2); min-width: 0; }
+.kv.stack { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.kv.stack dd { margin-bottom: 0.375rem; }
+.live { color: var(--text-2); }
+.live .dot { margin-right: 0.375rem; vertical-align: 1px; animation: kit-breathe 2.4s ease-in-out infinite; }
+@keyframes kit-breathe { 50% { opacity: .35; } }
+.rail-foot { margin-top: auto; display: flex; align-items: center; gap: 2px; }
+.rail-note { padding: 0.25rem 0.5rem; font-size: 0.75rem; color: var(--text-3); }
+
+/* ---------------------------------------------------------------------
+   7. Centre header, density menu
+   --------------------------------------------------------------------- */
+.head { flex: none; height: 3rem; display: flex; align-items: center; gap: 0.75rem; padding: 0 1rem 0 1.5rem; border-bottom: 1px solid var(--line); background: var(--ground); }
+.head-title { color: var(--text-strong); font-size: 0.875rem; font-weight: 500; white-space: nowrap; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* only the title and the quiet words give way; buttons, menus and tabs keep their size (polish 121-178 rule 1) */
+.head > :where(:not(.head-title, .head-sub, .sp)) { flex: none; }
+.head-sub { color: var(--text-3); font-size: 0.75rem; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* a narrow centre squeezes the subs, never the tabs; the later (less important) sub gives way first */
+.head-sub + .head-sub { flex-shrink: 6; }
+.head .tabs { margin-left: 0.5rem; }
+
+/* ---------------------------------------------------------------------
+   8. Conversation (DSH style: one line per step, folded groups)
+   --------------------------------------------------------------------- */
+.thread { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.col { width: 100%; max-width: 40rem; margin: 0 auto; padding: 1.75rem var(--col-pad) 2rem; display: flex; flex-direction: column; gap: 1.375rem; }
+.col.narrow { gap: 1rem; }
+
+/* automatic action / system line: quiet, before what it caused */
+.sys-line { display: flex; align-items: center; gap: 0.5rem; font-size: 0.75rem; color: var(--text-3); }
+.sys-line .ico { color: var(--text-3); }
+.sys-line .t { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* your words: right, raised bubble */
+.msg-user { display: flex; flex-direction: column; align-items: flex-end; gap: 0.25rem; }
+.bubble { max-width: 86%; padding: 0.5625rem 0.875rem; border-radius: 0.625rem; background: var(--surface); color: var(--text-strong); font-size: 0.875rem; line-height: 1.5rem; white-space: pre-wrap; text-wrap: pretty; }
+.msg-time { font-size: 0.75rem; color: var(--text-3); opacity: 0; font-variant-numeric: tabular-nums; }
+.msg-user:hover .msg-time, .msg-agent:hover .msg-time { opacity: 1; }
+
+/* one execution folded to one line */
+.run { display: flex; align-items: center; gap: 0.375rem; height: 1.5rem; color: var(--text-3); font-size: 0.8125rem; width: 100%; }
+.run:hover { color: var(--text); }
+.run .ico { color: var(--text-3); }
+.run .t { margin-left: auto; font-size: 0.75rem; font-variant-numeric: tabular-nums; opacity: 0; }
+.run:hover .t { opacity: 1; }
+.run.is-live .live-tx { color: var(--text-2); }
+.steps { display: flex; flex-direction: column; margin: 0.25rem 0 0; padding-left: 1.25rem; }
+.step { display: flex; flex-wrap: wrap; align-items: center; column-gap: 0.375rem; min-height: 1.5rem; color: var(--text-2); font-size: 0.8125rem; }
+.step > .ico { color: var(--text-3); }
+.step-verb { color: var(--text-2); flex: none; }
+.step-dot { color: var(--text-4); flex: none; }
+/* a path or a command is in the mono face (`.mono`, put on by RunBlock's stepObjClassOf; polish 121-178 “文字件”) */
+.step-obj { color: var(--text-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.step-meta { margin-left: auto; padding-left: 0.75rem; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.step.is-fail .step-verb, .step.is-fail .step-obj { color: var(--red-text); }
+.step-detail { flex: 1 0 100%; margin: 2px 0 0.5rem 1.375rem; padding: 0.5rem 0.75rem; border-radius: 0.375rem; background: var(--surface); font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); white-space: pre-wrap; }
+.step-detail.is-prose { font-family: var(--font-ui); font-size: 0.8125rem; line-height: 1.375rem; }
+.attempt-sep { display: flex; align-items: center; gap: 0.75rem; font-size: 0.75rem; color: var(--text-3); }
+.attempt-sep::before, .attempt-sep::after { content: ""; flex: 1 1 auto; border-top: 1px solid var(--line); }
+
+/* the agent's answer: plain prose, never folded, no accented words */
+.msg-agent { display: flex; flex-direction: column; gap: 0.625rem; }
+.msg-from { display: flex; align-items: center; gap: 0.5rem; font-size: 0.75rem; color: var(--text-3); }
+.prose { font-size: 0.875rem; line-height: 1.5rem; color: var(--text); text-wrap: pretty; }
+/* code and ids are never filled chips (polish 121-178 “文字件”; DESIGN.md: no chips): the mono face alone; a code block
+   has a hairline (Text/text.css `.code-box`) */
+.prose code { font-family: var(--font-mono); font-size: 0.78125rem; color: var(--text); }
+.ref { display: inline-flex; align-items: center; gap: 0.3125rem; padding: 0 0.25rem; margin: 0 1px; border-radius: 0.25rem; color: var(--text-strong); text-decoration: underline; text-decoration-color: var(--text-4); text-underline-offset: 0.25rem; }
+.ref:hover { background: var(--hover); }
+.ref .sq { width: 0.5rem; height: 0.5rem; }
+
+/* message delivery (member page: 直接干预) */
+.deliv { display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.deliv .sep { color: var(--text-4); }
+.deliv .on { color: var(--text-2); }
+.deliv.is-rejected .on { color: var(--red-text); }
+
+/* trace ledger (轨迹): a column of grid rows (div, or button when a row opens its record), never a <table> —
+   the HTML parser moves <sc-for> / <sc-if> out of a table before the runtime sees them. Columns 时间 · 类型 · 编号 ·
+   摘要; only the 摘要 cell (.lg-w) wraps. A row is .lg-row (+ .is-on for the newest or selected one); the header
+   row is .lg-row.lg-th; a section title between rows is .lg-head. */
+.lg { display: flex; flex-direction: column; min-width: 0; }
+.lg-row { display: grid; grid-template-columns: 4.75rem 4.25rem 6.25rem minmax(0, 1fr); column-gap: 0.75rem; align-items: start; width: 100%; padding: 0.4375rem 0; border-bottom: 1px solid var(--line); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); text-align: left; }
+.lg-row.lg-th { padding: 0 0 0.5rem; color: var(--text-3); }
+.lg-c { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-c.mono { color: var(--text-3); }
+.lg-c.lg-w { overflow: visible; white-space: normal; overflow-wrap: break-word; }
+.lg-row.is-on, .lg-row.is-on .lg-c { color: var(--text-strong); }
+button.lg-row:hover { color: var(--text); }
+.lg-head { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); padding: 0.875rem 0 2px; }
+
+/* a rail row that only shows (a member page's own row, rows without an action on another board) */
+.row.is-static { cursor: default; }
+.row.is-static:not(.is-on):hover { background: none; }
+
+/* ---------------------------------------------------------------------
+   9. Plan card (Q1): options, iterate, adopt — also the goal-conflict choice
+   --------------------------------------------------------------------- */
+.plan { display: flex; flex-direction: column; border-radius: 0.625rem; background: var(--surface); padding: 0.875rem 1rem 0.75rem; gap: 0.75rem; }
+.plan-head { display: flex; align-items: baseline; gap: 0.625rem; }
+.plan-head .ttl { color: var(--text-strong); font-weight: 500; }
+.plan-head .scope { font-size: 0.75rem; color: var(--text-3); }
+.plan-head .st { margin-left: auto; font-size: 0.75rem; color: var(--text-3); }
+.plan-delta { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font-size: 0.8125rem; color: var(--text-2); }
+.plan-delta li { display: flex; gap: 0.625rem; padding: 0.1875rem 0.5rem; border-radius: 0.3125rem; animation: kit-tint 1.6s var(--ease) 1; }
+.plan-delta .dm { width: 0.625rem; flex: none; color: var(--text-3); font-family: var(--font-mono); }
+@keyframes kit-tint { from { background: var(--active); } to { background: transparent; } }
+.opts { display: flex; flex-direction: column; gap: 2px; }
+.opt { display: flex; flex-direction: column; border-radius: 0.5rem; padding: 2px 0; }
+.opt.is-on { background: var(--active); }
+.opt-top { display: flex; align-items: center; gap: 0.625rem; height: 2.125rem; padding: 0 0.625rem; border-radius: 0.5rem; width: 100%; text-align: left; color: var(--text); }
+.opt-top:hover { color: var(--text-strong); }
+.radio { width: 0.75rem; height: 0.75rem; flex: none; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--text-3); }
+.opt.is-on .radio { box-shadow: inset 0 0 0 0.21875rem var(--text-strong); }
+.opt-key { width: 0.75rem; flex: none; color: var(--text-3); }
+.opt-title { min-width: 0; flex: 0 1 auto; }
+.opt-rec { font-size: 0.75rem; color: var(--text-3); flex: none; }
+.opt.is-on .opt-title { color: var(--text-strong); }
+.opt-est { margin-left: auto; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; }
+.opt-body { display: flex; flex-direction: column; gap: 0.5rem; padding: 0 0.75rem 0.625rem 2.75rem; }
+.opts.no-key .opt-body { padding-left: 2rem; }
+.opt-how { font-size: 0.8125rem; line-height: 1.375rem; color: var(--text-2); }
+.opt-kv { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: 0.25rem 0.75rem; margin: 0; font-size: 0.75rem; line-height: 1.125rem; }
+.opt-kv dt { color: var(--text-3); }
+.opt-kv dd { margin: 0; color: var(--text-2); }
+.plan-foot { display: flex; align-items: center; gap: 0.5rem; padding-top: 2px; }
+.plan-foot .note { font-size: 0.75rem; color: var(--text-3); margin-right: auto; min-width: 0; }
+.plan-line { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8125rem; color: var(--text-3); }
+.plan-line .ico { color: var(--text-3); }
+.plan-line .btn-text { margin-left: auto; font-size: 0.75rem; }
+
+/* ---------------------------------------------------------------------
+   10. Dock: goal bar, composer, decision card (takes the composer's place)
+   --------------------------------------------------------------------- */
+.dock { flex: none; padding: 0 var(--col-pad) 1.125rem; }
+.dock-col { max-width: 36rem; margin: 0 auto; display: flex; flex-direction: column; gap: 0.5rem; }
+.goalbar { display: flex; align-items: center; gap: 0.875rem; height: 2rem; padding: 0 0.25rem 0 0.75rem; font-size: 0.75rem; color: var(--text-2); container: goalbar / inline-size; }
+.gb-state { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--text); min-width: 0; white-space: nowrap; }
+.gb-why { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
+.gb-item { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gb-decide { display: inline-flex; align-items: center; gap: 0.375rem; height: 1.5rem; padding: 0 0.375rem; margin: 0 -0.375rem; border-radius: 0.3125rem; color: var(--text); white-space: nowrap; }
+.gb-decide:hover { background: var(--hover); }
+.gb-acts { margin-left: auto; display: flex; gap: 2px; }
+/* a narrow bar drops the reason whole (its words are the state's hover text) rather than leave half a character of it;
+   the state word keeps its room (polish 121-178 rule 1) */
+@container goalbar (max-width: 30rem) {
+  .gb-why { display: none; }
+  .gb-state { flex: none; }
+}
+
+.composer { display: flex; flex-direction: column; gap: 0.375rem; padding: 0.625rem 0.625rem 0.5rem 0.875rem; border-radius: 0.625rem; background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
+.composer textarea { all: unset; display: block; width: 100%; min-height: 2.75rem; font-size: 0.875rem; line-height: 1.375rem; color: var(--text-strong); white-space: pre-wrap; }
+.composer textarea::placeholder { color: var(--text-3); }
+/* quoted node: plain quiet text with one hairline on the left, no fill */
+.composer-ref { display: flex; align-items: center; gap: 0.375rem; max-width: 100%; min-height: 1.25rem; padding-left: 0.5rem; box-shadow: inset 1px 0 0 var(--line-2); font-size: 0.75rem; color: var(--text-3); }
+.composer-to { display: flex; align-items: center; gap: 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.composer-foot { display: flex; align-items: center; gap: 0.375rem; min-height: 1.75rem; }
+.composer-foot .to { font-size: 0.75rem; color: var(--text-3); }
+.send { display: inline-flex; align-items: center; justify-content: center; width: 1.75rem; height: 1.75rem; border-radius: 50%; background: var(--ink); color: var(--ink-text); margin-left: auto; }
+.send:hover { opacity: .88; }
+.send.is-off { opacity: .35; }
+
+.decision { display: flex; flex-direction: column; gap: 0.625rem; padding: 0.75rem 0.875rem 0.75rem 1rem; border-radius: 0.625rem; background: var(--surface); box-shadow: 0 0 0 1px var(--line); animation: kit-fade var(--dur-2) var(--ease) 1; }
+@keyframes kit-fade { from { opacity: 0; } to { opacity: 1; } }
+.dc-head { display: flex; align-items: center; gap: 0.5rem; font-size: 0.75rem; color: var(--text-3); min-height: 1.5rem; }
+/* only the path gives way (polish 121-178 rule 1): 要决定 / 请知悉, 1 / 4, 全部 and the buttons keep one line */
+.dc-head > :not(.ellipsis) { flex: none; white-space: nowrap; }
+.dc-head .lvl { color: var(--text-2); }
+.dc-head .pos { margin-left: auto; font-variant-numeric: tabular-nums; }
+.dc-title { font-size: 0.875rem; line-height: 1.375rem; color: var(--text-strong); }
+.dc-line { font-size: 0.8125rem; line-height: 1.375rem; color: var(--text-2); }
+/* the label column is as wide as its longest label, up to 8rem: 会装上的检查 keeps one line (polish 121-178 第 4 包) */
+.dc-facts { display: grid; grid-template-columns: fit-content(8rem) minmax(0, 1fr); gap: 0.25rem 0.75rem; margin: 0; font-size: 0.75rem; line-height: 1.125rem; }
+.dc-facts dt { color: var(--text-3); }
+.dc-facts dd { margin: 0; color: var(--text-2); }
+.dc-foot { display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; }
+.dc-foot .first { margin-right: auto; }
+.dc-more { align-self: flex-start; font-size: 0.75rem; }
+.dc-body { display: flex; flex-direction: column; gap: 0.625rem; }
+/* A dock with a decision card open has a limit (polish 121-178 rule 3; `Dock`): 55% of the column, or the height its
+   line was dragged to, and never more than leaves the head and three rows of the conversation or the queue
+   (`--dock-keep`, which `Dock` sets: 19rem, or what the page measured)
+   above it. The card's head and foot stay, only its body scrolls, so the buttons stay on screen. */
+.dock.is-limited { flex: none; min-height: 0; max-height: min(var(--dock-h, 55%), calc(100% - var(--dock-keep))); display: flex; flex-direction: column; }
+.dock.is-limited > .dock-col { flex: 0 1 auto; min-height: 0; width: 100%; }
+.dock.is-limited .decision { flex: 0 1 auto; min-height: 0; }
+.dock.is-limited .dc-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
+
+/* ---------------------------------------------------------------------
+   11. Right panel: tabs, tools, crumbs, body, detail, legend
+   --------------------------------------------------------------------- */
+.ptabs { flex: none; height: 3rem; display: flex; align-items: stretch; gap: 1.25rem; padding: 0 1rem; border-bottom: 1px solid var(--line); }
+.ptools { position: relative; flex: none; display: flex; align-items: center; gap: 0.875rem; height: 2.5rem; padding: 0 1rem; }
+.ptools .search { flex: 1 1 auto; min-width: 6rem; }
+/* a narrow pane (polish 121-178 rule 4, the pane is the query container): 语义联系, 图例 and 在大窗格里打开 fold into … */
+.ptools > .pt-2nd { display: contents; }
+.ptools > .pt-more { display: none; }
+@container pane (max-width: 26rem) {
+  .ptools > .pt-2nd { display: none; }
+  .ptools > .pt-more { display: inline-flex; }
+}
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.crumbs .sep { color: var(--text-4); }
+.crumbs .c { color: var(--text-3); border-radius: 0.1875rem; }
+.crumbs .c:hover { color: var(--text); }
+.crumbs .c.is-on { color: var(--text-strong); }
+.pbody { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0.5rem 1rem 1.5rem; display: flex; flex-direction: column; gap: 0.75rem; }
+.pnote { font-size: 0.75rem; color: var(--text-3); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 0.375rem 0.875rem; font-size: 0.75rem; color: var(--text-3); padding-top: 0.5rem; }
+.legend span { display: inline-flex; align-items: center; gap: 0.375rem; }
+
+/* click detail: quiet, one hairline on top; summary first (polish 121-178 package 3): the whole title, the state, who
+   and how many, the short path, the long fields two lines, then the parts that fold */
+.detail { flex: none; max-height: 48%; overflow-y: auto; border-top: 1px solid var(--line); padding: 0.875rem 1rem 1rem; display: flex; flex-direction: column; gap: 0.75rem; background: var(--side); container: detail / inline-size; }
+.detail.is-page { max-height: none; flex: 1 1 auto; border-top: 0; padding-top: 1.125rem; }
+.d-pins { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; font-size: 0.75rem; color: var(--text-3); margin-bottom: -2px; }
+.d-head { display: flex; align-items: flex-start; gap: 0.5rem; }
+.d-head > .sq { margin-top: 0.1875rem; }
+.d-title { color: var(--text-strong); font-size: 0.875rem; font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.d-facts { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); margin-top: -0.375rem; overflow-wrap: anywhere; }
+/* a long field (`Fold`) in a node detail: its Markdown blocks without the gap between them */
+.d-dl .md > * { margin: 0; }
+.d-part > summary { display: flex; align-items: center; gap: 0.375rem; list-style: none; cursor: pointer; font-size: 0.75rem; color: var(--text-3); }
+.d-part > summary::-webkit-details-marker { display: none; }
+.d-part > summary:hover { color: var(--text-strong); }
+.d-part > summary .num { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.d-part:not([open]) > summary .ico { transform: rotate(-90deg); }
+.d-part[open] > summary { margin-bottom: 0.5rem; }
+.d-pinned { font-size: 0.75rem; color: var(--text-3); flex: none; }
+.d-head .btn { margin-left: auto; }
+.d-state { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); margin-top: -0.375rem; }
+.d-dl { display: grid; grid-template-columns: 4.75rem minmax(0, 1fr); gap: 0.625rem 0.75rem; margin: 0; font-size: 0.75rem; line-height: 1.125rem; }
+.d-dl dt { color: var(--text-3); }
+.d-dl dd { margin: 0; color: var(--text-2); min-width: 0; }
+.d-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.375rem; }
+.d-crumbs .sep { color: var(--text-4); }
+.d-crumbs .c { color: var(--text-2); text-align: left; overflow-wrap: anywhere; }
+.d-crumbs .c:hover { color: var(--text-strong); }
+.d-crumbs .c.is-on { color: var(--text-strong); }
+.d-rel { display: grid; grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0.375rem 0.5rem; }
+.d-rel .k { color: var(--text-3); }
+.d-items { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; min-width: 0; }
+.d-item { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--text-2); border-radius: 0.1875rem; }
+.d-item:hover, .d-item:focus-visible { color: var(--text-strong); }
+.d-line { flex-basis: 100%; color: var(--text-2); }
+/* a path wraps only after a "/" (each segment is one flex item) */
+.d-file { display: inline-flex; flex-wrap: wrap; min-width: 0; font-family: var(--font-mono); font-size: 0.71875rem; color: var(--text-2); }
+.d-file > span { white-space: nowrap; }
+.d-acts { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; font-size: 0.75rem; }
+.d-acts .btn-text:first-child { color: var(--text-2); }
+/* a narrow side: each label over its value */
+@container detail (max-width: 22rem) {
+  .d-dl, .d-rel { grid-template-columns: minmax(0, 1fr); }
+  .d-dl dd + dt, .d-rel .d-items + .k { margin-top: 0.25rem; }
+  .d-dl { row-gap: 0.125rem; }
+}
+
+/* hover info card (every node of both maps, 树 and 大纲, and ArchOverview): name; state word + reason
+   (or the count line of a group); 归属 (short crumb); 负责 (agent + status); 语义 (one sentence, two lines
+   at most); for a file the tasks that change it; one quiet hint line. Raised, ringed, never over the
+   hovered square: Floating UI places it (`FloatingCard`, fixed, inside its pane or canvas, its height capped to the
+   room there; it takes no pointer, so what does not fit is cut, never scrolled), the track's and calendar's at the
+   hovered bar or cell.
+   It appears after a short delay (animation delay, not a timer) and on keyboard focus; never takes the pointer. */
+.hcard { position: absolute; z-index: 10; width: 17rem; max-width: 100%; display: flex; flex-direction: column; gap: 0.375rem; padding: 0.625rem 0.75rem; border-radius: 0.5rem; background: var(--raised); box-shadow: var(--shadow-pop), 0 0 0 1px var(--line); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); pointer-events: none; overflow: hidden; animation: kit-fade var(--dur-2) var(--ease) 280ms both; }
+/* where the hovered thing is, in the card's own box: what Floating UI places the card against */
+.hc-at { position: absolute; visibility: hidden; pointer-events: none; }
+.hc-head { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.hc-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-strong); font-size: 0.8125rem; font-weight: 500; }
+.hc-state { color: var(--text-3); margin-top: -0.1875rem; text-wrap: pretty; }
+.hc-dl { display: grid; grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0.1875rem 0.625rem; margin: 0; }
+.hc-dl dt { color: var(--text-3); }
+.hc-dl dd { margin: 0; min-width: 0; color: var(--text-2); }
+.hc-sem { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hc-items { display: flex; flex-direction: column; min-width: 0; }
+.hc-item { display: flex; align-items: center; gap: 0.375rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hc-more { color: var(--text-3); }
+.hc-hint { color: var(--text-3); }
+
+/* 架构图 scope line: 当前工作 / 全部 (quiet switch) · what is shown · 完整架构图 (a link to the overview board) */
+.pscope { flex: none; display: flex; align-items: center; gap: 0.875rem; height: 1.75rem; padding: 0 1rem; margin-top: -0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.pscope .note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plink { margin-left: auto; display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.75rem; white-space: nowrap; }
+
+/* ---------------------------------------------------------------------
+   12. Tree of squares — goal → stage → (batch) → task,
+       system → module → submodule → folder → file
+       树: every group is one row; its children hang from a horizontal
+       branch as squares on ticks (a comb); an opened group's children are
+       rows below it. 大纲: every node is a named row.
+       Every line segment is a border on its own box, so lighting a path is
+       classes computed in renderVals(). Numbers must equal geo() in Main.
+   --------------------------------------------------------------------- */
+.tree { position: relative; width: 100%; --r: 0.1875rem; }
+.tree.g-tree    { --ind: 1.375rem; --cx: 0.625rem; --pitch: 1.125rem; --pcx: 0.5625rem; --tick: 0.25rem; --gap: 2px; }
+.tree.g-outline { --ind: 1.375rem; --cx: 0.625rem; --gap: 2px; }
+.tr { position: relative; display: flex; align-items: stretch; }
+.g-tree .tr         { height: 1.875rem; --mid: 0.9375rem; --sqn: 0.875rem; }
+.g-tree .tr.root    { height: 2.125rem; --mid: 1.0625rem; --sqn: 1rem; }
+.g-tree .tr.comb    { height: 2.25rem; --mid: 0.6875rem; }
+.g-tree .tr.ln      { height: 1.75rem; --mid: 0.875rem; }
+.g-outline .tr      { height: 1.75rem; --mid: 0.875rem; --sqn: 0.75rem; }
+.g-outline .tr.root { height: 2.125rem; --mid: 1.0625rem; --sqn: 0.875rem; }
+
+/* gutter: an ancestor's sibling line passing through this row */
+.g, .e { position: relative; flex: none; width: var(--ind); }
+.g.v::before { content: ""; position: absolute; left: var(--cx); top: 0; bottom: 0; border-left: 1px solid var(--tree); }
+.g.v.lit::before { border-color: var(--lit); }
+/* elbow: ::before above the joint, <i> rounded joint reaching the square, ::after below (.mid) */
+.e::before { content: ""; position: absolute; left: var(--cx); top: 0; height: calc(var(--mid) - var(--r)); border-left: 1px solid var(--tree); }
+.e > i { position: absolute; left: var(--cx); top: calc(var(--mid) - var(--r)); height: var(--r);
+  width: calc(var(--ind) + (var(--ind) - var(--sqn)) / 2 - var(--gap) - var(--cx) - 1px);
+  border-left: 1px solid var(--tree); border-bottom: 1px solid var(--tree); border-bottom-left-radius: var(--r); }
+.e.mid::after { content: ""; position: absolute; left: var(--cx); top: calc(var(--mid) - var(--r)); bottom: 0; border-left: 1px solid var(--tree); }
+.e.in::before, .e.in > i { border-color: var(--lit); }
+.e.thru::before, .e.thru::after { border-color: var(--lit); }
+.e.none { display: none; }
+
+/* square cell (a button in 树, a span inside the row button in 大纲) */
+.nc { position: relative; flex: none; width: var(--ind); align-self: stretch; display: block; }
+.nc > .sq { position: absolute; left: calc((var(--ind) - var(--sqn)) / 2); top: calc(var(--mid) - var(--sqn) / 2); width: var(--sqn); height: var(--sqn); }
+.tr.root .nc > .sq { border-radius: 0.1875rem; }
+.nc.stem::after { content: ""; position: absolute; left: var(--cx); top: calc(var(--mid) + var(--sqn) / 2 + var(--gap)); bottom: 0; border-left: 1px solid var(--tree); }
+.nc.stem.lit::after { border-color: var(--lit); }
+/* 树: stub from the group square to its comb */
+.nc.branch::before { content: ""; position: absolute; left: calc((var(--ind) + var(--sqn)) / 2 + var(--gap)); right: 0; top: var(--mid); border-top: 1px solid var(--tree); }
+.nc.branch.blit::before { border-color: var(--lit); }
+
+/* comb: each child hangs from the branch on its own tick */
+.comb { display: flex; align-self: stretch; flex: none; }
+.cc { position: relative; flex: none; width: var(--pitch); display: block; }
+.cc::before { content: ""; position: absolute; left: 0; width: var(--pcx); top: var(--mid); border-top: 1px solid var(--tree); }
+.cc::after { content: ""; position: absolute; left: var(--pcx); right: 0; top: var(--mid); border-top: 1px solid var(--tree); }
+.cc.last::after { display: none; }
+.cc > i { position: absolute; left: var(--pcx); top: var(--mid); height: var(--tick); border-left: 1px solid var(--tree); }
+.cc > .sq { position: absolute; width: var(--sqn); height: var(--sqn); left: calc((var(--pitch) - var(--sqn)) / 2); top: calc(var(--mid) + var(--tick) + var(--gap)); }
+.cc.on::before, .cc.on > i { border-color: var(--lit); }
+.cc.thru::before, .cc.thru::after { border-color: var(--lit); }
+/* 当前工作 (focused architecture view): the rest of a group's children as compact squares on its branch, no names */
+.comb.mini { --pitch: 0.75rem; --pcx: 0.375rem; --sqn: 0.5rem; }
+.comb.mini .cc > .sq { border-radius: 1.5px; }
+
+/* 树 label: name + count trail the branch, quiet */
+.tr-lb { display: inline-flex; align-items: center; gap: 0.5rem; align-self: flex-start; height: calc(var(--mid) * 2); margin-left: 0.25rem; padding: 0 0.375rem; border-radius: 0.25rem; font-size: 0.75rem; color: var(--text-2); min-width: 0; white-space: nowrap; }
+.tr-lb:hover { background: var(--hover); color: var(--text); }
+.tr.comb .tr-lb { margin-left: 0.375rem; }
+.tr-lb .tr-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tr-n { color: var(--text-3); font-variant-numeric: tabular-nums; flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* the count gives way before the name */
+.tr.root .tr-lb { font-size: 0.8125rem; }
+.tr.root .tr-name { color: var(--text-strong); font-weight: 500; }
+.tr.on .tr-name, .tr.is-sel .tr-name { color: var(--text-strong); }
+.tr-chev { opacity: 0; color: var(--text-3); transition: transform var(--dur) var(--ease); }
+.tr:hover .tr-chev, .tr-lb:focus-visible .tr-chev, .nb:focus-visible .tr-chev { opacity: 1; }
+.is-open > .tr-chev { transform: rotate(90deg); }
+
+/* named row (大纲, folders' files, folded runs): one button = square cell + name */
+.nb { display: flex; align-items: center; align-self: stretch; gap: 0.375rem; padding: 0 0.5rem 0 0; border-radius: 0.25rem; color: var(--text-2); text-align: left; min-width: 0; flex: 1 1 auto; }
+.nb:hover { background: var(--hover); color: var(--text); }
+.nb .tr-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.g-tree .tr.ln .nb { flex: 0 1 auto; padding-right: 0.625rem; }
+.g-outline .tr.root .nb .tr-name { color: var(--text-strong); font-weight: 500; }
+.g-outline .tr.is-sel .nb { background: var(--active); }
+.tr-why { color: var(--text-3); font-size: 0.75rem; margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1000 auto; } /* the reason gives way before the name */
+.tr-sum { flex: none; display: flex; align-items: center; gap: 0.625rem; padding: 0 0.25rem 0 0.625rem; white-space: nowrap; color: var(--text-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+.tr-sum .tr-a { min-width: 2.125rem; text-align: right; }
+.strip { display: flex; gap: 2px; align-items: center; }
+.tr.fold .nb { color: var(--text-3); font-size: 0.75rem; }
+.tr.fold .nc > .sq { width: 0.5rem; height: 0.5rem; left: calc((var(--ind) - 0.5rem) / 2); top: calc(var(--mid) - 0.25rem); }
+
+/* focus: the selection's path and subtree, related squares and search hits stay; the rest fades */
+.tree.focus .tr.dim > .nc > .sq, .tree.focus .tr.dim > .tr-lb, .tree.focus .tr.dim .nb, .tree.focus .tr.dim .tr-sum { opacity: .3; }
+.tree.focus .cc.dim > .sq { opacity: .22; }
+.nc.is-sel > .sq, .cc.is-sel > .sq, .nb.is-sel .nc > .sq { outline: 1px solid var(--lit); outline-offset: 2px; }
+
+/* relation connector: drawn only while a 依赖 / 后续 item in the detail is hovered or focused */
+.deps { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.deps .dl { fill: none; stroke: var(--rel); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---------------------------------------------------------------------
+   13. Other boards: member header, mode chooser, goal order, phone root
+   --------------------------------------------------------------------- */
+.member-head { display: flex; align-items: center; gap: 0.625rem; }
+.member-head .acts { margin-left: auto; display: flex; gap: 2px; }
+.mode { display: flex; gap: 2px; padding: 2px; border-radius: 0.5rem; background: var(--side); align-self: flex-start; }
+.mode-btn { height: 1.625rem; padding: 0 0.625rem; border-radius: 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.mode-btn:hover { color: var(--text); }
+.mode-btn.is-on { background: var(--active); color: var(--text-strong); }
+.mode-note { font-size: 0.75rem; color: var(--text-3); }
+.order-acts { display: inline-flex; gap: 0; opacity: 0; }
+.row:hover .order-acts, .order-acts:focus-within { opacity: 1; }
+.empty { font-size: 0.8125rem; color: var(--text-3); padding: 1.5rem 0; }
+.phone { width: 24.375rem; height: 52.75rem; overflow: hidden; display: flex; flex-direction: column; background: var(--ground); }
+
+/* ---------------------------------------------------------------------
+   14. Motion and responsive
+   --------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .kit *, .kit *::before, .kit *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important; }
+}
+@media (max-width: 1240px) {
+  .app { grid-template-columns: 13rem minmax(0, 1fr) 26.25rem; }
+  .app.no-panel { grid-template-columns: 13rem minmax(0, 1fr); }
+}
+@media (max-width: 960px) {
+  /* one column: the page scrolls down, never sideways */
+  .app, .app.no-panel { height: auto; min-height: 100vh; grid-template-columns: minmax(0, 1fr); overflow: clip visible; }
+  .rail { order: 3; border-right: 0; border-top: 1px solid var(--line); overflow: visible; }
+  .main { order: 1; min-height: 100vh; }
+  .panel { order: 2; border-left: 0; border-top: 1px solid var(--line); min-height: 40rem; }
+  .kit { --col-pad: 1rem; }
+  .col { padding: 1.25rem var(--col-pad) 1.5rem; }
+  .dock { padding: 0 var(--col-pad) 1rem; }
+  .head { padding: 0 0.75rem 0 1rem; }
+  .head-sub { display: none; }
+}
+
+/* ---------------------------------------------------------------------
+   15. Gap pass after approval (2026-10-05) — additions only; nothing above changes.
+       Catalog: DESIGN.md §18. Data and logic: proto/v2/data/ (timeline.js, auxtabs.snippet.*, arch-semantic.js).
+   --------------------------------------------------------------------- */
+
+/* 15.1 split shell (G2): rail | divider | centre | divider | panel. The widths are state, set on the root as
+   style="--rail-w: …px; --panel-w: …px;". The panel has no fixed cap: it may take all but 360px of the centre.
+   Before a drag the centre is at most the reading column and its margins (--read-w + 5.5rem, polish 121-178 第 5 包):
+   a wider window gives the rest to the panel, a narrower one leaves the panel its width (--panel-w). */
+.app.is-split { grid-template-columns: var(--rail-w, 14.5rem) 0 minmax(0, 1fr) 0 min(max(var(--panel-w, 30rem), calc(100% - var(--rail-w, 14.5rem) - var(--read-w, 40rem) - 5.5rem)), calc(100% - var(--rail-w, 14.5rem) - 22.5rem)); }
+.app.is-split > .rail { grid-column: 1; grid-row: 1; }
+.app.is-split > .split-handle.for-rail { grid-column: 2; grid-row: 1; }
+.app.is-split > .main { grid-column: 3; grid-row: 1; }
+.app.is-split > .split-handle.for-panel { grid-column: 4; grid-row: 1; }
+.app.is-split > .panel { grid-column: 5; grid-row: 1; }
+.app.is-split.no-panel { grid-template-columns: var(--rail-w, 14.5rem) 0 minmax(0, 1fr) 0 0; }
+.app.is-split.no-panel > .split-handle.for-panel { display: none; }
+.app.is-split.panel-max { grid-template-columns: var(--rail-w, 14.5rem) 0 0 0 minmax(0, 1fr); }
+.app.is-split.panel-max > .main, .app.is-split.panel-max > .split-handle.for-panel { display: none; }
+/* the divider: no box of its own; an 8px grab area over the pane edge, a 2px line on hover / focus / drag */
+.split-handle { position: relative; z-index: 6; width: 0; min-width: 0; min-height: 0; touch-action: none; cursor: col-resize; }
+.split-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: -0.25rem; width: 0.5rem; }
+.split-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: transparent; }
+.split-handle:hover::after { background: var(--line-2); }
+.kit .split-handle:focus-visible { outline: none; }
+.split-handle:focus-visible::after { background: var(--text-3); }
+.split-handle.is-drag::after { background: var(--text-2); }
+.app.is-dragging { cursor: col-resize; user-select: none; }
+
+/* 15.2 auxiliary tab strip (G2): tabs scroll sideways when many; + / 放大 / 隐藏 sit at the right */
+.ptabs.aux { gap: 0.5rem; padding: 0 0.5rem 0 1rem; }
+.pt-list { display: flex; align-items: stretch; gap: 0.875rem; flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.pt-list::-webkit-scrollbar { display: none; }
+.pt-list .tab .nm { display: inline-block; max-width: 10.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-list .tab.is-file .nm { font-family: var(--font-mono); font-size: 0.75rem; }
+.tab .dirty { width: 0.375rem; height: 0.375rem; flex: none; border-radius: 50%; background: var(--text-2); }
+.pt-acts { display: flex; align-items: center; gap: 2px; flex: none; }
+.pt-acts .menu { min-width: 9.25rem; }
+
+/* 15.3 file tree (文件): one quiet row per entry; 14px per level; changed files show their diff counts */
+.fnote { flex: none; padding: 0.625rem 1rem 2px; }
+.ftree { display: flex; flex-direction: column; margin: 0 -0.5rem; }
+.frow { display: flex; align-items: center; gap: 0.375rem; width: 100%; height: 1.625rem; padding: 0 0.5rem; border-radius: 0.3125rem; font-size: 0.75rem; color: var(--text-2); text-align: left; white-space: nowrap; }
+.frow:hover { background: var(--hover); color: var(--text); }
+.frow.is-on { background: var(--active); color: var(--text-strong); }
+.frow .ico { color: var(--text-3); }
+.frow .fsp { width: 0.75rem; flex: none; }
+.frow .fname { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.frow .fdir { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-family: var(--font-mono); font-size: 0.71875rem; }
+.frow .fmeta { margin-left: auto; padding-left: 0.5rem; flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.frow.is-more { color: var(--text-3); }
+.frow.d1 { padding-left: 1.375rem; } .frow.d2 { padding-left: 2.25rem; } .frow.d3 { padding-left: 3.125rem; } .frow.d4 { padding-left: 4rem; } .frow.d5 { padding-left: 4.875rem; }
+.frow.d6 { padding-left: 5.75rem; } .frow.d7 { padding-left: 6.625rem; } .frow.d8 { padding-left: 7.5rem; } .frow.d9 { padding-left: 8.375rem; }
+
+/* 15.4 file page: path, state, 编辑 / 保存; the conflict notice is a surface you act on; a line gutter that selects */
+.fpage { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.fp-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.625rem; min-height: 2.5rem; padding: 0.375rem 1rem; }
+.fp-path { display: inline-flex; flex-wrap: wrap; min-width: 0; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-2); }
+.fp-path > span { white-space: nowrap; }
+.fp-state { font-size: 0.75rem; color: var(--text-3); white-space: nowrap; }
+.fp-acts { margin-left: auto; display: flex; gap: 0.25rem; }
+.fp-note { flex: none; display: flex; flex-direction: column; gap: 0.5rem; margin: 0 1rem 0.5rem; padding: 0.625rem 0.75rem; border-radius: 0.5rem; background: var(--surface); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); }
+.fp-note .acts { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.fcode { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0.25rem 0 0.75rem; font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.25rem; }
+.fl { display: grid; grid-template-columns: 3.25rem minmax(0, 1fr); }
+.fl-n { padding: 0 0.75rem 0 0; text-align: right; color: var(--text-3); font-variant-numeric: tabular-nums; border-radius: 0; }
+.fl-n:hover { color: var(--text); }
+.fl-t { white-space: pre; color: var(--text-2); padding-right: 1rem; }
+.fl.is-sel { background: var(--active); }
+.fl.is-sel .fl-n, .fl.is-sel .fl-t { color: var(--text-strong); }
+.fl.is-fold .fl-t { grid-column: 2; font-family: var(--font-ui); font-size: 0.75rem; color: var(--text-3); }
+.fcode.is-edit { display: flex; padding: 0.25rem 0 0; }
+.fedit { all: unset; display: block; flex: 1 1 auto; min-height: 100%; padding: 0 1rem 0.75rem 3.25rem; font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.25rem; color: var(--text-strong); white-space: pre; overflow: auto; tab-size: 2; }
+.fp-bar { flex: none; display: flex; align-items: center; gap: 0.5rem; min-height: 2.5rem; padding: 0 1rem; border-top: 1px solid var(--line); font-size: 0.75rem; color: var(--text-3); }
+.fp-bar .t { margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 15.5 a quote in the composer (引用到草稿): plain quiet text on one hairline, like .composer-ref — never a filled chip */
+.composer-quote { display: grid; grid-template-columns: 0.75rem minmax(0, 1fr) 1.25rem; column-gap: 0.375rem; align-items: center; padding-left: 0.5rem; box-shadow: inset 1px 0 0 var(--line-2); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+.composer-quote .ico { color: var(--text-3); }
+.cq-main { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
+.cq-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 0.71875rem; color: var(--text-2); }
+.cq-lines { flex: none; white-space: nowrap; }
+.cq-snap { flex: none; color: var(--yellow-text); white-space: nowrap; }
+.cq-snip { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 0.71875rem; color: var(--text-3); }
+
+/* 15.6 commands (命令): run / cancel; output folds away and is kept */
+.cmds { display: flex; flex-direction: column; }
+.cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 0.75rem; padding: 0.625rem 0; border-bottom: 1px solid var(--line); }
+.cmd-name { color: var(--text); }
+.cmd-line { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-3); }
+.cmd-st { grid-column: 1; display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.cmd-acts { grid-column: 2; grid-row: 1 / span 3; display: flex; align-items: center; gap: 0.25rem; }
+.cmd-out { grid-column: 1 / -1; margin-top: 0.375rem; padding: 0.5rem 0.75rem; max-height: 13.75rem; overflow: auto; border-radius: 0.375rem; background: var(--surface); font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); white-space: pre-wrap; }
+.cmd-kept { grid-column: 1 / -1; font-size: 0.75rem; color: var(--text-3); }
+
+/* 15.7 diff (Git ↔ working tree, or disk ↔ your draft): line level; added / removed rows on the faded state grounds */
+.dfiles { flex: none; display: flex; flex-direction: column; padding: 0.5rem 0.5rem 0.25rem; max-height: 40%; overflow-y: auto; }
+.dfiles .frow { gap: 0.5rem; }
+.diff-head { flex: none; display: flex; align-items: center; gap: 0.75rem; min-height: 2rem; padding: 0 1rem; border-top: 1px solid var(--line); font-size: 0.75rem; color: var(--text-3); }
+.diff-head .btn-text { margin-left: auto; font-size: 0.75rem; white-space: nowrap; }
+.diff-body { padding: 0.25rem 0 1.5rem; gap: 0; }
+.diff { font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.25rem; min-width: 0; overflow-x: auto; }
+.dl-row { display: grid; grid-template-columns: 2.5rem 2.5rem 1.125rem minmax(0, 1fr); }
+.dl-row .n { padding-right: 0.5rem; text-align: right; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.dl-row .s { text-align: center; color: var(--text-3); }
+.dl-row .t { white-space: pre; color: var(--text-2); padding-right: 1rem; }
+.dl-row.is-add { background: var(--green-faded); }
+.dl-row.is-add .s { color: var(--add); }
+.dl-row.is-del { background: var(--red-faded); }
+.dl-row.is-del .s { color: var(--del); }
+.dl-row.is-add .t, .dl-row.is-del .t { color: var(--text); }
+.dl-hunk { padding: 0.5rem 1rem 2px 6.125rem; color: var(--text-3); }
+
+/* 15.8 轨道 (G1): one lane per member or stage; time left → right; each run a bar in its result colour
+   (runs 10px, check rounds 4px, read-only consultations and conversation turns an outline); attempts of one
+   task joined by a thin link; a stop (pause, interruption, needs you) is a 2px mark; Host restarts a dashed
+   line; the now line. Rows inside a lane: w0 / w1 / w2 (16px apart); a lane is r1 / r2 / r3 rows high. */
+.tl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1.125rem; min-height: 1.75rem; }
+.tl-cell { display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.75rem; color: var(--text-2); white-space: nowrap; }
+.tl { position: relative; --lane-w: 7rem; padding-bottom: 1.25rem; font-size: 0.75rem; }
+.tl.full { --lane-w: 10.5rem; }
+.tl-axis { position: relative; height: 1.375rem; margin-left: var(--lane-w); }
+.tl-tick { position: absolute; top: 2px; transform: translateX(-50%); color: var(--text-3); white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1rem; }
+.tl-tick.last { transform: translateX(-100%); }
+.tl-tick.day { transform: none; padding-left: 0.25rem; box-shadow: inset 1px 0 0 var(--line); }
+.tl-tick.day.is-today { color: var(--text-2); }
+.lane { position: relative; display: flex; }
+.lane.r1 { height: 1.75rem; } .lane.r2 { height: 2.75rem; } .lane.r3 { height: 3.75rem; }
+.lane-name { width: var(--lane-w); flex: none; padding: 0.375rem 0.75rem 0 0; line-height: 1rem; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane-track { position: relative; flex: 1 1 auto; min-width: 0; }
+.lane + .lane .lane-track { box-shadow: inset 0 1px 0 var(--line); }
+.lane-sub { position: absolute; left: 0.25rem; top: 0.375rem; line-height: 1rem; color: var(--text-3); white-space: nowrap; }
+.tl-b { position: absolute; height: 0.625rem; min-width: 0.1875rem; padding: 0; border-radius: 2px; }
+.tl-b.w0 { top: 0.5625rem; } .tl-b.w1 { top: 1.5625rem; } .tl-b.w2 { top: 2.5625rem; }
+.tl-b.k-check { height: 0.25rem; border-radius: 1px; }
+.tl-b.k-check.w0 { top: 0.75rem; } .tl-b.k-check.w1 { top: 1.75rem; } .tl-b.k-check.w2 { top: 2.75rem; }
+.r-ok { background: var(--grey); }
+.r-q { background: transparent; box-shadow: inset 0 0 0 1px var(--text-3); }
+.tl-b:hover, .tl-b:focus-visible { outline: 1px solid var(--lit); outline-offset: 1px; }
+.tl.focus .tl-b:not(.on) { opacity: .3; }
+.tl.focus .tl-link, .tl.focus .tl-mark { opacity: .3; }
+.tl-link { position: absolute; height: 0; border-top: 1px solid var(--tree); pointer-events: none; }
+.tl-link.w0 { top: 0.875rem; } .tl-link.w1 { top: 1.875rem; } .tl-link.w2 { top: 2.875rem; }
+.tl-link.wait { border-top-style: dotted; border-top-color: var(--text-3); }
+.tl-mark { position: absolute; width: 2px; height: 0.875rem; margin-left: -1px; border-radius: 1px; }
+.tl-mark.w0 { top: 0.4375rem; } .tl-mark.w1 { top: 1.4375rem; } .tl-mark.w2 { top: 2.4375rem; }
+.tl-over { position: absolute; left: var(--lane-w); right: 0; top: 0; bottom: 0; pointer-events: none; }
+.tl-now { position: absolute; top: 1.125rem; bottom: 1rem; border-left: 1px solid var(--lit); }
+.tl-now-l { position: absolute; top: -1.125rem; transform: translateX(-50%); padding: 0 0.25rem; border-radius: 0.1875rem; background: var(--side); color: var(--text-strong); white-space: nowrap; line-height: 1rem; }
+.tl-now.at-end .tl-now-l { transform: translateX(-100%); }
+.tl-ev { position: absolute; top: 1.375rem; bottom: 1rem; border-left: 1px dashed var(--text-4); }
+.tl-ev-l { position: absolute; bottom: -1.125rem; left: 0; transform: translateX(-50%); color: var(--text-3); white-space: nowrap; line-height: 1rem; }
+.tl-sum { font-size: 0.75rem; color: var(--text-3); }
+.tl-sum .sep { color: var(--text-4); }
+/* the lit task (hovered or selected) keeps its attempt links, stop marks and wait line at full strength */
+.tl.focus .tl-link.on, .tl.focus .tl-mark.on { opacity: 1; }
+/* 本周 / 全部 (timeView adds .now-row): the now label has its own row above the day ticks, so it never covers today's
+   date; the axis is 40px instead of 22 and the now line starts under the ticks */
+.tl.now-row .tl-axis { height: 2.5rem; }
+.tl.now-row .tl-tick { top: 1.25rem; }
+.tl.now-row .tl-now { top: 2.375rem; }
+.tl.now-row .tl-now-l { top: -2.375rem; }
+.tl.now-row .tl-ev { top: 2.5rem; }
+
+/* 15.9 活动日历 (G1): day × hour squares (GitHub-like), intensity on the neutral ramp; a picked hour is ringed */
+.cal { position: relative; display: grid; grid-template-columns: var(--cal-label, 4.5rem) repeat(24, 0.75rem); gap: 2px; align-items: center; font-size: 0.75rem; color: var(--text-3); }
+.cal.full { --cal-label: 5.5rem; }
+.cal-h { height: 1rem; line-height: 1rem; white-space: nowrap; overflow: visible; font-variant-numeric: tabular-nums; }
+.cal-d { line-height: 0.75rem; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
+.cal-c { width: 0.75rem; height: 0.75rem; padding: 0; border-radius: 2px; }
+.cal-l0 { background: var(--empty); box-shadow: inset 0 0 0 1px var(--empty-line); }
+.cal-l1 { background: var(--grey-faded); }
+.cal-l2 { background: var(--grey-half); }
+.cal-l3 { background: var(--grey); }
+.cal-l4 { background: var(--rel); }
+.cal-c.is-future { background: transparent; box-shadow: none; cursor: default; }
+.cal-c:hover, .cal-c:focus-visible { outline: 1px solid var(--text-3); outline-offset: 1px; }
+.cal-c.is-on { outline: 1px solid var(--lit); outline-offset: 1px; }
+.cal-legend { display: inline-flex; align-items: center; gap: 0.1875rem; font-size: 0.75rem; color: var(--text-3); }
+.cal-legend .cal-c { display: inline-block; cursor: default; }
+
+@media (max-width: 960px) {
+  .app.is-split, .app.is-split.no-panel, .app.is-split.panel-max { grid-template-columns: minmax(0, 1fr); }
+  .app.is-split > .rail, .app.is-split > .main, .app.is-split > .panel { grid-column: auto; grid-row: auto; }
+  .app.is-split.panel-max > .main { display: flex; }
+  .split-handle { display: none; }
+}
+
+/* 15.10 consistency pass (2026-10-05): one tab strip, one Diff note, one quote line on every board with the auxiliary
+   area (Main, Plan, Goals, Decide, Done). These replace the boards' own copies (Main / Decide 12px · 88px, Done's
+   shrink-and-stick rule and its Diff-note padding, Main's .pt-q). */
+/* the strip: 12px between tabs; a file page's name ends in "…" at 88px (its full path is the tab's title and heads the
+   page). When the tabs still do not fit, inactive tabs give up width first, down to an ellipsis, and the active tab never
+   shrinks; with even more tabs the active tab sticks to the strip's edge over its neighbour, so it and its × stay in view
+   (it is never listed under …n; wider than the strip, its name gives way and the × stays, review R-1).
+   Its two side shadows sit in the gaps (unseen until it overlaps) and keep a covered neighbour's letters off its name. */
+.ptabs.aux .pt-list { gap: 0.75rem; }
+/* tabs keep their names (no “任…”, “D”); the ones the strip cannot show whole are listed under …n */
+.ptabs.aux .pt-list .tab { flex: none; }
+.ptabs.aux .pt-list .tab .nm { min-width: 0; }
+/* a tab is its icon and its name (polish 121-178 第 5 包; the icon is the one the right strip shows for it); a pane
+   narrower than one at its 480 (the 420 of a window up to 1240, two or three side by side) keeps only the icons of the
+   tabs not open, so the usual five still fit (their names stay for screen readers and in the hint) */
+.ptabs.aux .pt-list .tab .nm > .ico { margin-right: 0.375rem; vertical-align: -0.0625rem; }
+@container pane (max-width: 28rem) {
+  .ptabs.aux .pt-list .tab:not(.is-on) .tab-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .ptabs.aux .pt-list .tab:not(.is-on) .nm > .ico { margin-right: 0; }
+}
+.ptabs.aux .pt-list .tab.is-file .nm { max-width: 6.625rem; }
+.ptabs.aux .pt-list .tab.is-on { flex: none; max-width: 100%; position: sticky; left: 0; right: 0; z-index: 1; background: var(--side);
+  box-shadow: inset 0 -1px 0 var(--text-strong), -0.625rem 0 0 var(--side), 0.625rem 0 0 var(--side); }
+/* a tab listed under …n is not drawn half: it keeps its box (the measure stays put), nothing of it shows or takes Tab */
+.ptabs.aux .pt-list .tab[data-hidden='true'] { visibility: hidden; }
+/* while 放大 hides the composer, the quotes waiting there are counted beside the strip's buttons (a click restores) */
+.pt-acts .pt-q { margin-right: 0.375rem; font-size: 0.75rem; white-space: nowrap; }
+/* Diff: .diff-body runs its rows edge to edge, so a note under them ("逐行内容在原型里没有收录") gets the side padding back */
+.diff-body > .pnote { padding: 0 1rem; }
+/* a file page's read-failure note sits in .fcode, which also runs edge to edge */
+.fcode > .pnote { padding: 0 1rem; }
+/* the split shell keeps the approved ≤ 1240px widths (rail 208, panel 420) until a divider moves: the boards leave the two
+   widths unset ("initial", so var() falls back) until then; the ≤ 960px one-column rule of §15 is untouched */
+@media (min-width: 961px) and (max-width: 1240px) {
+  .kit.app.is-split { grid-template-columns: var(--rail-w, 13rem) 0 minmax(0, 1fr) 0 min(max(var(--panel-w, 26.25rem), calc(100% - var(--rail-w, 13rem) - var(--read-w, 40rem) - 5.5rem)), calc(100% - var(--rail-w, 13rem) - 22.5rem)); }
+  .kit.app.is-split.no-panel { grid-template-columns: var(--rail-w, 13rem) 0 minmax(0, 1fr) 0 0; }
+  .kit.app.is-split.panel-max { grid-template-columns: var(--rail-w, 13rem) 0 0 0 minmax(0, 1fr); }
+}
+/* a path in a map's detail (文件, 路径) and on node pages opens its file page (a folder: 文件 opened at it); a changed file
+   also offers 看 Diff (auxtabs snippet axFileItem). Main's conversation paths (.step-obj.is-link) look the same */
+.d-file.is-link, .step-obj.is-link { border-radius: 0.1875rem; text-align: left; }
+.d-file.is-link:hover, .d-file.is-link:focus-visible, .step-obj.is-link:hover, .step-obj.is-link:focus-visible { color: var(--text-strong); text-decoration: underline; text-decoration-color: var(--text-4); text-underline-offset: 0.1875rem; }
+.d-fline { flex: 1 1 100%; display: flex; align-items: baseline; gap: 0.625rem; min-width: 0; }
+.d-fline .d-file { flex: 0 1 auto; }
+.d-fline .btn-text { margin-left: auto; font-size: 0.75rem; white-space: nowrap; }
+
+/* ---------------------------------------------------------------------
+   17. Task DAG draft (TaskDAG.dc.html, DESIGN §20; 2026-10-05 night, a direction for the user to judge — nothing
+       approved uses these classes). The DAG of a goal's tasks (top = the start tasks, bottom = the goal's acceptance),
+       its lines, the critical-path light, the 未排定 band, 600-task stage boxes; 轨道 as work lines (one Session + the
+       Sessions that continued it) in groups with packed rows and a concurrency row; the draggable time cursor; the right
+       column's list of the tasks active at the cursor's time; the detail's architecture and lines rows.
+   --------------------------------------------------------------------- */
+/* 17.1 DAG: nodes and lines are placed elements (left / top from renderVals); one <svg> per line, sized to its box */
+.dg-tools { flex: none; display: flex; align-items: center; gap: 1rem; min-height: 2.5rem; padding: 0.375rem 1.5rem 0; font-size: 0.75rem; min-width: 0; }
+.dg-hint { color: var(--text-3); min-width: 0; }
+.dg-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0.875rem 1.5rem 1.5rem; display: flex; flex-direction: column; gap: 1.375rem; }
+.dg { position: relative; flex: none; }
+/* the DAG sits in the middle of a canvas wider than it (its names already as wide as the page lets them, M13) */
+.dg.is-main { margin: 0 auto; }
+.dg-node { position: absolute; z-index: 1; display: inline-flex; align-items: center; gap: 0.375rem; height: 1.25rem; padding: 0 0.5rem 0 0.1875rem; border-radius: 0.25rem; font-size: 0.75rem; line-height: 1.25rem; color: var(--text-2); white-space: nowrap; }
+.dg-node > .sq { width: 0.875rem; height: 0.875rem; }
+.dg-node:hover, .dg-node:focus-visible { background: var(--hover); color: var(--text); }
+.dg-name { max-width: var(--dg-name, 7rem); overflow: hidden; text-overflow: ellipsis; }
+.dg-node.is-gate { color: var(--text-strong); }
+.dg-node.is-gate .dg-name { font-weight: 500; }
+/* active at the cursor's time (running, checking, paused, waiting for you): a lit ring, the name strong */
+.dg-node.is-act, .dg-node.is-crit { color: var(--text-strong); }
+.dg-node.is-act > .sq, .dg-ct.is-act > .sq, .dg-clu.is-act .dg-clu-head > .sq { outline: 1px solid var(--lit); outline-offset: 2px; }
+.dg-node.is-sel { background: var(--active); color: var(--text-strong); }
+/* not yet in the plan at that time */
+.dg-node.is-faint, .dg-ct.is-faint { opacity: .38; }
+.dg-edge { position: absolute; overflow: visible; pointer-events: none; }
+.dg-edge .ln { fill: none; stroke: var(--tree); stroke-width: 1; }
+.dg-edge .hit { fill: none; stroke: transparent; stroke-width: 10; pointer-events: stroke; }
+.dg-edge.is-on .ln { stroke: var(--rel); }
+/* the critical path and the hovered line: --lit, a little heavier */
+.dg-edge.is-crit .ln, .dg-edge.is-hov .ln { stroke: var(--lit); stroke-width: 1.5; }
+.dg-edge.is-faint { opacity: .4; }
+.dg.focus .dg-node.dim, .dg.focus .dg-clu.dim, .dg.focus .dg-count.dim { opacity: .3; }
+.dg.focus .dg-edge.dim { opacity: .22; }
+
+/* 17.2 the 未排定 band (future intents without dependencies or acceptance) and the dropped count */
+.dg-band { flex: none; border-top: 1px solid var(--line); padding-top: 0.75rem; }
+.dg-band-h { font-size: 0.75rem; color: var(--text-3); margin-bottom: 0.625rem; }
+.dg-band-area { position: relative; }
+.dg-drop { flex: none; display: flex; flex-direction: column; gap: 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.dg-drop-btn { align-self: flex-start; font-size: 0.75rem; white-space: normal; text-align: left; }
+.dg-drop-row { display: flex; align-items: center; gap: 0.5rem; color: var(--text-2); }
+.dg-drop-why { color: var(--text-3); }
+
+/* 17.3 600 tasks: one box per stage (a surface you act on); the lines between boxes carry a count of the task lines they
+   stand for; an opened box shows its batches as rows of task squares joined in dependency order */
+.dg-clu { position: absolute; z-index: 1; display: flex; flex-direction: column; gap: 0.25rem; padding: 0.5rem 0.625rem; border-radius: 0.625rem; background: var(--surface); }
+.dg-clu.is-sel, .dg-clu.is-crit { box-shadow: 0 0 0 1px var(--lit); }
+.dg-clu.is-faint { opacity: .62; }
+.dg-clu-head { display: flex; align-items: center; gap: 0.5rem; height: 1.5rem; margin: 0 -0.25rem; padding: 0 0.25rem; border-radius: 0.25rem; font-size: 0.8125rem; color: var(--text); white-space: nowrap; min-width: 0; text-align: left; }
+.dg-clu-head:hover, .dg-clu-head:focus-visible { background: var(--hover); }
+.dg-clu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dg-clu-n { color: var(--text-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+.dg-clu-chev { margin-left: auto; color: var(--text-3); }
+.dg-clu-count { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dg-strip { display: flex; align-items: center; gap: 0.25rem; height: 0.875rem; }
+.dg-sqb { display: block; width: 0.625rem; height: 0.625rem; border-radius: 2px; }
+.dg-sqb > .sq, .dg-ct > .sq { display: block; }
+.dg-sqb.is-sel > .sq, .dg-ct.is-sel > .sq { outline: 1px solid var(--lit); outline-offset: 2px; }
+.dg-brow { display: flex; align-items: center; gap: 0.5rem; height: 1.375rem; }
+.dg-bname { width: 4rem; flex: none; font-size: 0.75rem; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; border-radius: 0.1875rem; }
+.dg-bname:hover, .dg-bname:focus-visible, .dg-bname.is-sel { color: var(--text-strong); }
+.dg-chain { position: relative; display: flex; align-items: center; gap: 0.25rem; }
+.dg-chain::before { content: ""; position: absolute; left: 0.375rem; right: 0.375rem; top: 50%; border-top: 1px solid var(--tree); }
+.dg-ct { position: relative; display: block; width: 0.75rem; height: 0.75rem; }
+.dg-count { position: absolute; z-index: 2; transform: translate(-50%, -50%); min-width: 1.125rem; padding: 0 0.25rem; border-radius: 0.1875rem; background: var(--ground); font-size: 0.75rem; line-height: 1rem; color: var(--text-3); font-variant-numeric: tabular-nums; text-align: center; }
+.dg-count:hover, .dg-count:focus-visible, .dg-count.is-crit { color: var(--text-strong); }
+
+/* 17.4 轨道 as work lines: the approved .tl lanes (§15.8) inside a scrolling body under a sticky axis */
+.wl-block { --lane-w: 12.5rem; position: relative; display: flex; flex-direction: column; gap: 0.625rem; min-width: 0; }
+.wl-block.is-dock { flex: none; gap: 0.375rem; padding: 0.625rem 1.5rem 0.5rem; border-top: 1px solid var(--line); background: var(--ground); }
+.wl-block.is-full { gap: 0.875rem; }
+.wl-tools { gap: 0.25rem 1.125rem; }
+.wl-at { font-size: 0.75rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.wl-stale { font-size: 0.75rem; color: var(--text-2); }
+.tl.full.wl { --lane-w: 12.5rem; padding-bottom: 0; }
+.wl-scroll { position: relative; overflow-x: hidden; overflow-y: auto; }
+.is-full .wl-scroll { max-height: max(17.5rem, calc(100vh - 25rem)); }
+.wl-axrow { position: sticky; top: 0; z-index: 4; display: flex; height: 2.5rem; background: var(--ground); }
+.wl-axname { width: var(--lane-w); flex: none; padding-top: 1.25rem; font-size: 0.75rem; line-height: 1rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wl-axis { position: relative; flex: 1 1 auto; min-width: 0; cursor: ew-resize; touch-action: none; }
+.wl-axis .tl-tick { top: 1.25rem; }
+.wl-body { position: relative; padding-bottom: 1.375rem; }
+/* the cursor: a value label on its own row above the ticks, a 2px stem; drag anywhere on the axis, or focus it and use the keys */
+.wl-cur { position: absolute; top: 0; bottom: 0; width: 0; z-index: 2; }
+.wl-cur-l { position: absolute; top: 0; left: 0; transform: translateX(-50%); padding: 0 0.375rem; border-radius: 0.25rem; background: var(--raised); box-shadow: 0 0 0 1px var(--lit); color: var(--text-strong); font-size: 0.75rem; line-height: 1.125rem; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: grab; }
+.wl-cur.at-end .wl-cur-l { transform: translateX(-100%); }
+.wl-cur.at-start .wl-cur-l { transform: none; }
+.wl-cur::after { content: ""; position: absolute; left: -1px; top: 1.125rem; bottom: 0; border-left: 2px solid var(--lit); }
+.wl-cur:focus-visible { outline: none; }
+.wl-cur:focus-visible .wl-cur-l { box-shadow: 0 0 0 2px var(--text-strong); }
+.wl-curline { position: absolute; top: 0; bottom: 1.125rem; margin-left: -1px; border-left: 2px solid var(--lit); pointer-events: none; z-index: 1; }
+/* while replaying, where now is (quiet) */
+.wl-now-l { position: absolute; top: 1px; transform: translateX(-100%); padding-right: 0.25rem; color: var(--text-3); font-size: 0.75rem; line-height: 1rem; white-space: nowrap; }
+.wl-nowline { position: absolute; top: 0; bottom: 1.125rem; border-left: 1px solid var(--line-2); }
+.wl-ev { position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--text-4); }
+.wl-ev-l { position: absolute; bottom: 2px; left: 0.25rem; color: var(--text-3); white-space: nowrap; line-height: 1rem; }
+/* a group: one header row; closed, it is one row of how many of its lines were alive at each moment (neutral ramp) */
+.lane.wl-grp { height: 1.625rem; }
+.lane.wl-grp.is-closed { height: 2.5rem; }
+.wl-gname { display: flex; align-items: flex-start; gap: 0.25rem; padding: 0.3125rem 0.75rem 0 0; color: var(--text); text-align: left; }
+.wl-gname .ico { margin-top: 2px; color: var(--text-3); }
+.wl-gname:hover .ico, .wl-gname:focus-visible .ico { color: var(--text); }
+.wl-gtext { display: flex; flex-direction: column; min-width: 0; }
+.wl-gn { font-weight: 500; }
+.wl-gs { color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wl-grp .lane-sub { top: 0.3125rem; }
+.lane.wl-grp + .lane .lane-track { box-shadow: none; }
+.wl-c { position: absolute; top: 0.875rem; height: 0.75rem; border-radius: 2px; }
+.wl-c1 { background: var(--grey-faded); } .wl-c2 { background: var(--grey-half); } .wl-c3 { background: var(--grey); } .wl-c4 { background: var(--rel); }
+.wl-key-c { display: inline-block; width: 0.625rem; height: 0.625rem; border-radius: 2px; }
+.tl-b-key { display: inline-block; width: 1.125rem; height: 0.625rem; border-radius: 2px; }
+.tl-b-key.k-check { height: 0.25rem; }
+/* a line row (a long-lived role line, or a packed row of short-lived lines that never overlap) */
+.wl-lname { display: flex; align-items: flex-start; gap: 2px; }
+.wl-ln { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wl-row.is-act .wl-ln, .wl-row.is-lit .wl-ln { color: var(--text-strong); }
+.wl-row.is-arch .wl-ln { color: var(--text-3); }
+.wl-pin { margin-top: -2px; color: var(--text-3); opacity: 0; }
+.lane:hover .wl-pin, .wl-pin:focus-visible, .wl-pin.is-on { opacity: 1; }
+.wl-pin.is-on { color: var(--text-strong); }
+.wl .tl-b.is-sel { outline: 1px solid var(--lit); outline-offset: 1px; }
+.lane.wl-fold { height: 1.625rem; }
+.wl-fname { width: auto; padding-top: 0.3125rem; color: var(--text-3); }
+.lane.wl-archrow { height: 1.75rem; }
+.wl-arch { width: auto; padding-top: 0.375rem; color: var(--text-3); text-align: left; }
+.wl-arch:hover, .wl-arch:focus-visible { color: var(--text); }
+.wl-selbar { display: flex; align-items: center; gap: 0.5rem; min-height: 1.5rem; font-size: 0.75rem; }
+.wl-selname { color: var(--text-strong); }
+/* a hairline where each work line begins in a row that several lines share */
+.wl-start { position: absolute; top: 0.3125rem; height: 1.125rem; margin-left: -0.1875rem; border-left: 1px solid var(--text-4); }
+.wl-axis .tl-tick.is-under { opacity: .25; }
+/* bar cards live outside the lanes' scroll: in the dock above the dock, on the full page under the bar's row */
+.wl-note { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+.hc-dl.k3 { grid-template-columns: 2.5rem minmax(0, 1fr); }
+
+/* 17.5 the right column: the tasks active at the cursor's time (name, state word at t, one line), then what is held */
+.dg-now { flex: none; display: flex; flex-direction: column; gap: 2px; padding: 0.875rem 1rem 0.75rem; border-bottom: 1px solid var(--line); }
+.dg-now-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.625rem; margin-bottom: 0.375rem; font-size: 0.75rem; color: var(--text-3); }
+.dg-now-t { color: var(--text-strong); font-size: 0.8125rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.dg-now-row { display: grid; grid-template-columns: 0.625rem minmax(0, 1fr) auto; column-gap: 0.5rem; row-gap: 1px; align-items: center; padding: 0.3125rem 0.5rem; margin: 0 -0.5rem; border-radius: 0.3125rem; text-align: left; }
+.dg-now-row:hover { background: var(--hover); }
+.dg-now-row.is-on { background: var(--active); }
+.dg-now-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.dg-now-w { font-size: 0.75rem; white-space: nowrap; }
+.dg-now-sum { grid-column: 2 / 4; font-size: 0.75rem; line-height: 1rem; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-now-note { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); padding: 2px 0; }
+.dg-now-sub { font-size: 0.75rem; color: var(--text-3); margin: 0.5rem 0 2px; }
+
+/* 17.6 the detail on this draft: the state at the cursor's time, 架构 (计划要改 / 实际改过 by semantic crumb), 参与 */
+.dg-at { margin-top: -0.5rem; }
+.d-arch { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.d-arch-sum { color: var(--text-3); margin-bottom: 2px; }
+.d-arch-crumb { color: var(--text-3); margin-top: 0.25rem; }
+.d-arch-file { display: grid; grid-template-columns: 0.5rem minmax(0, 1fr); column-gap: 0.5rem; align-items: center; padding-left: 0.625rem; min-width: 0; }
+.d-arch-file .nm { font-family: var(--font-mono); font-size: 0.71875rem; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.d-arch-file .tag { grid-column: 2; color: var(--text-3); line-height: 1rem; }
+.d-arch-file .tag.is-act { color: var(--text-2); }
+.d-lines { display: flex; flex-direction: column; gap: 0.375rem; min-width: 0; }
+.d-lrow { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.d-ltext { color: var(--text-3); }
+
+/* 17.7 review pass (2026-10-05 night, DESIGN §20.10) */
+/* 待执行 on this draft: hollow like every not-started task (U5a), a dashed outline (an empty slot in the plan); 未来意图
+   keeps its solid 1.5px --grey ring and 可领取 its blue one. Only this board uses it (approved boards keep the
+   half-filled 待执行). */
+.s-notyet { background: transparent; box-shadow: none; border: 1px dashed var(--grey-text); }
+/* the right column folds to its head line while a node is selected, so the detail is in view */
+.dg-now.is-folded { padding-top: 0.75rem; padding-bottom: 0.625rem; }
+.dg-now.is-folded .dg-now-head { margin-bottom: 0; }
+/* the cursor can be grabbed on its stem too: a 9px strip over the lanes */
+.wl-grab { position: absolute; top: 0; bottom: 1.125rem; width: 0.5625rem; margin-left: -0.28125rem; pointer-events: auto; cursor: ew-resize; touch-action: none; }
+/* 600 tasks: the cursor stays at now */
+.wl.is-off .wl-axis { cursor: default; }
+.wl.is-off .wl-grab { pointer-events: none; cursor: default; }
+.wl-cur.is-off .wl-cur-l { cursor: default; color: var(--text-2); box-shadow: 0 0 0 1px var(--line-2); }
+.wl-cur.is-off::after, .wl.is-off .wl-curline { border-left-color: var(--line-2); }
+/* hidden archived lines active at the cursor's time light the 已归档 row */
+.wl-archrow.is-lit .wl-arch { color: var(--text-strong); }
+
+@media (max-width: 960px) {
+  .dg-tools { padding-left: 1rem; padding-right: 1rem; }
+  .dg-scroll { padding: 0.875rem 1rem 1.5rem; max-height: 70vh; }
+  .wl-block { --lane-w: 7.5rem; }
+  .tl.full.wl { --lane-w: 7.5rem; }
+  .wl-block.is-dock { padding: 0.625rem 1rem 0.5rem; }
+}
+
+/* ---------------------------------------------------------------------
+   18. Rework 2026-10-06 — the user's decisions 25–30 of 2026-10-05/06 (DESIGN §21). Appended: nothing above changes;
+       the rules below win by order or by one more class.
+       Decision 27: a task that has not started is HOLLOW on every board — 待执行 .s-notyet (a dashed grey outline), 可领取
+       .s-claimable (the blue ring, as approved), 未来意图 .s-future (a solid grey ring, thicker than the dashes). Only a
+       TASK's own square changes (data/squares.js sqAt(): tree and outline task rows, comb squares of tasks, DAG nodes, hover
+       cards, detail heads, relation and reference squares, strips made of tasks, queue / search / conversation refs, and the
+       architecture's FILE leaves, which take the state of the tasks that touch them). GROUP squares (goal root, stage,
+       batch, folded groups, folders, modules, the share of 已满足) keep the approved fills — s-pending for a group with
+       nothing done included.
+       Every state stays told apart at 16 / 14 / 12 / 10 / 8 px, dark and light, normal, lit (the selection / active ring)
+       and dimmed (focus mode): sketch/rework/swatch builds the page, shots/rework/sw-* are the pictures, the notes give
+       the measured contrast and ΔE.
+   --------------------------------------------------------------------- */
+/* 18.1 tokens. The fills keep the approved tokens: lifting a group's 都还没做 (s-pending) away from 部分已满足 (s-done-1) helped
+   normal vision (ΔE 2.8 → 4.0) but cost colour-blind separation (deutan 1.3 → 0.6, protan 都还没做 / 受阻 4.5 → 2.1). */
+.kit {
+  --hollow: #8F8F8F;      /* 待执行: 1px dashes (5.5:1 on --side) */
+  --ring-future: #6B6B6B; /* 未来意图: a solid ring (3.3:1), darker and thicker than the dashes */
+  --ring-w: 2px;          /* 1.5px at 8px */
+  --dim-sq: .6;           /* a dimmed square in focus mode keeps its colour and shape at 60 % */
+  --dim-text: .3;         /* a dimmed label, count or reason: the approved .3 */
+}
+.kit.t-light {
+  --hollow: #6B6B6B;      /* 5.0:1 */
+  --ring-future: #A3A3A3; /* 2.4:1 (the approved ring was --grey #B7B7B7, 1.9:1, at 1.5px) */
+}
+
+/* 18.2 the hollow squares. 待执行 = 1px dashes drawn as four edge gradients, so every size gets whole-pixel, symmetric
+   dashes (the browser's own dashed border spaces them differently per size and loses them at 8px): each edge is
+   corner · gap · middle dash · gap · corner — 16: 4 2 4 2 4 · 14: 3 2 4 2 3 · 12: 2 2 4 2 2 · 10: 2 2 2 2 2 · 8: 2 1 2 1 2.
+   This replaces the TaskDAG draft's `border: 1px dashed` (§17.7). */
+.s-notyet {
+  --sq-dm: 0.25rem; --sq-dg: 2px;
+  --sq-dh: linear-gradient(90deg, var(--hollow) 0 calc(50% - var(--sq-dm) / 2 - var(--sq-dg)), transparent 0 calc(50% - var(--sq-dm) / 2), var(--hollow) 0 calc(50% + var(--sq-dm) / 2), transparent 0 calc(50% + var(--sq-dm) / 2 + var(--sq-dg)), var(--hollow) 0);
+  --sq-dv: linear-gradient(180deg, var(--hollow) 0 calc(50% - var(--sq-dm) / 2 - var(--sq-dg)), transparent 0 calc(50% - var(--sq-dm) / 2), var(--hollow) 0 calc(50% + var(--sq-dm) / 2), transparent 0 calc(50% + var(--sq-dm) / 2 + var(--sq-dg)), var(--hollow) 0);
+  border: 0; box-shadow: none;
+  background: var(--sq-dh) left top / 100% 1px no-repeat, var(--sq-dh) left bottom / 100% 1px no-repeat,
+    var(--sq-dv) left top / 1px 100% no-repeat, var(--sq-dv) right top / 1px 100% no-repeat;
+}
+.sq.z10.s-notyet, .dg-sqb > .sq.s-notyet { --sq-dm: 2px; --sq-dg: 2px; }
+.sq.z8.s-notyet, .comb.mini .sq.s-notyet, .tr.fold .nc > .sq.s-notyet { --sq-dm: 2px; --sq-dg: 1px; }
+.s-future { background: transparent; box-shadow: inset 0 0 0 var(--ring-w) var(--ring-future); }
+.sq.z8.s-future, .comb.mini .sq.s-future, .tr.fold .nc > .sq.s-future { --ring-w: 1.5px; }
+/* a hollow square on a line (the 600-task boxes' task chains) is filled with the box's surface, so the line never shows
+   inside it */
+.dg-chain .sq.s-notyet, .dg-chain .sq.s-future, .dg-chain .sq.s-claimable { background-color: var(--surface); }
+
+/* 18.3 focus mode: a dimmed square keeps its state readable. The approved rules faded squares to .22 / .3: a 1px outline
+   vanished, and half fills, greys and greens sank into the ground together. Squares now dim to --dim-sq; names, counts,
+   reasons and lines keep the approved .3 / .22. Where a whole row or node used to fade (大纲 rows, their strips, DAG
+   nodes, the 600-task boxes) its text fades and its squares dim, so a square never inherits the .3. */
+.tree.focus .tr.dim > .nc > .sq, .tree.focus .cc.dim > .sq { opacity: var(--dim-sq); }
+.tree.focus .tr.dim .nb, .tree.focus .tr.dim .tr-sum { opacity: 1; }
+.tree.focus .tr.dim .nb .tr-name, .tree.focus .tr.dim .nb .tr-why, .tree.focus .tr.dim .nb .tr-chev,
+.tree.focus .tr.dim .tr-sum > span:not(.strip), .tree.focus .tr.dim .tr-sum .tr-a { opacity: var(--dim-text); }
+.tree.focus .tr.dim .nb .nc > .sq, .tree.focus .tr.dim .tr-sum .strip .sq { opacity: var(--dim-sq); }
+.dg.focus .dg-node.dim { opacity: 1; }
+.dg.focus .dg-node.dim .dg-name { opacity: var(--dim-text); }
+.dg.focus .dg-node.dim > .sq { opacity: var(--dim-sq); }
+.dg.focus .dg-node.dim.is-faint { opacity: .6; }
+.dg.focus .dg-clu.dim { opacity: 1; background: color-mix(in srgb, var(--surface) 40%, transparent); }
+.dg.focus .dg-clu.dim .dg-clu-name, .dg.focus .dg-clu.dim .dg-clu-n, .dg.focus .dg-clu.dim .dg-clu-chev,
+.dg.focus .dg-clu.dim .dg-clu-count, .dg.focus .dg-clu.dim .dg-bname, .dg.focus .dg-clu.dim .dg-chain::before { opacity: var(--dim-text); }
+.dg.focus .dg-clu.dim .sq { opacity: var(--dim-sq); }
+
+/* 18.4 integration step 2026-10-06 (DESIGN §21.7): rules the board steps carried in their helmets and asked to move here.
+   The helmet copies stay on the boards that have them (a helmet rule of the same specificity wins over the kit by order,
+   so it is the same rule twice, never two looks). §17 above (classes first drafted for the TaskDAG draft) is used by the
+   full-page task graph now, TaskMap.dc.html (decision 26; the draft is retired to v2/prev/retired-taskdag/): its header's
+   "a direction for the user to judge — nothing approved uses these classes" is superseded. */
+
+/* the rail (decisions 25, 30): it scrolls as a whole, so a long list never squeezes the project name; the counts sit on the
+   label line, written apart, and drop under it when the rail is narrow (never cut); a stale order adds "顺序已变 · 重新排序"
+   after them; the archived lines are behind one quiet row that lists their names. The work-line ROW has three forms on the
+   boards (Main / Decide / Done: the word drops under the name; Plan: one line, the name cut; Chain / Member: name, then
+   word, on two lines) — DESIGN §21.10 asks the lead or the user to pick one */
+.rail > * { flex-shrink: 0; }
+.rail-label.wl-label { flex-wrap: wrap; column-gap: 0.5rem; height: auto; min-height: 1.5rem; }
+.rail-label .rail-head { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rail-label .wl-stale { white-space: nowrap; }
+.row.rail-arch { min-height: 1.75rem; color: var(--text-3); font-size: 0.75rem; }
+.row.rail-arch:hover { color: var(--text-2); }
+.row.rail-arch .row-name { white-space: normal; }
+.rail-archived { gap: 2px; color: var(--text-3); }
+.rail-archived .rail-arch-ln { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* the activity calendar (§15.9) in a narrow panel (Main's right panel at 420px / 360px): its 24 hour cells shrink below
+   12px instead of running past the panel's edge; at 480px and wider they stay 12px (Main, review fix F7) */
+.pbody > .cal { grid-template-columns: var(--cal-label, 4.5rem) repeat(24, minmax(0, 0.75rem)); }
+.pbody > .cal > .cal-c { width: 100%; height: auto; min-width: 0; aspect-ratio: 1 / 1; }
+
+/* the DAG (§17, TaskMap): a task not yet in the plan at the cursor's time (.is-faint) fades its NAME, never its square
+   below --dim-sq — §17 faded the whole node to .38 and in focus mode node .6 × square .6 = .36, so a dashed 待执行 nearly
+   vanished; a mark inside a bright 600-task box fades the batches and task squares it does not hold like dimmed squares */
+.dg-node.is-faint { opacity: 1; }
+.dg-node.is-faint .dg-name { opacity: .38; }
+.dg-node.is-faint > .sq { opacity: var(--dim-sq); }
+.dg.focus .dg-node.dim.is-faint { opacity: 1; }
+.dg.focus .dg-node.dim.is-faint .dg-name { opacity: .2; }
+.dg.focus .dg-ct.dim > .sq, .dg.focus .dg-sqb.dim > .sq { opacity: var(--dim-sq); }
+
+/* 18.5 final fix 2026-10-06 (DESIGN §21.14): the final critic's findings that need the kit. Appended after 18.4; nothing
+   above changes. */
+
+/* (a) focus mode in a TASK map: a dimmed GROUP square with a group-only fill — 都还没做 (s-pending, also a goal 规划中), 部分 /
+   过半已满足 (s-done-1 / s-done-2) — dims to --dim-grp instead of --dim-sq, so the lit stage, batch or goal stands apart from
+   the dimmed ones (lit vs dimmed 都还没做 was 1.23:1 dark / 1.13:1 light at .6; at .35 1.36:1 / 1.22:1, and the dimmed
+   square sinks towards the ground, 1.14:1 / 1.11:1 — sketch/final-fix/grpdim.mjs). The fills are the approved ones (decision
+   27); a group keeps its name and count; task squares (sqAt) keep --dim-sq. Not on the 架构图: there a touched folder
+   (s-pending) must stay apart from an untouched one (s-none) when dimmed. The task maps: the right panel's 任务图
+   (.tp-view.is-task, data/taskpanel.snippet.js), the DAG page's 大纲 (.tm-canvas) and 600-task boxes (.dg), the phone's 进度. */
+.kit { --dim-grp: .35; }
+:is(.tp-view.is-task, .tm-canvas, .ph-prog) .tree.focus :is(.tr.dim > .nc, .tr.dim .nb .nc, .cc.dim) > .sq:is(.s-pending, .s-done-1, .s-done-2),
+:is(.tp-view.is-task, .tm-canvas, .ph-prog) .tree.focus .tr.dim .tr-sum .strip .sq:is(.s-pending, .s-done-1, .s-done-2),
+.dg.focus .dg-clu.dim :is(.dg-clu-head, .dg-sqb) > .sq:is(.s-pending, .s-done-1, .s-done-2),
+.dg.focus .dg-sqb.dim > .sq:is(.s-pending, .s-done-1, .s-done-2) { opacity: var(--dim-grp); }
+
+/* (b) the 600-task boxes: in a task chain and on a batch square the SELECTION has a mark of its own — a 2px --text-strong
+   ring on an --active chip — while a task in progress at the cursor keeps the DAG's in-progress ring (1px --lit, offset
+   2px, §17.1). A selected task that is also in progress shows the selection; the right column and its card say it runs. */
+.dg-ct.is-sel, .dg-sqb.is-sel { border-radius: 0.1875rem; background: var(--active); box-shadow: 0 0 0 0.25rem var(--active); }
+.dg-ct.is-sel > .sq, .dg-sqb.is-sel > .sq { outline: 2px solid var(--text-strong); outline-offset: 2px; }
+
+/* (c) the rail's work-line row on the list rails (Main, Plan, Decide, Done; DESIGN §21.10, 1): the name wraps and the word
+   drops under it when they do not fit — a line's name is its whole identity, so it is never cut (Main's .wl-nm form; the
+   page of one line, Chain and Member, keeps its two-line rows). Main's helmet holds the same rules. */
+.rail .row.wl-row { align-items: flex-start; }
+.rail .row.wl-row .row-lead { height: 1.25rem; align-items: center; }
+.rail .row.wl-row .wl-nm { display: flow-root; flex: 1 1 auto; min-width: 0; line-height: 1.25rem; }
+.rail .row.wl-row .wl-nm .row-name { display: inline; white-space: normal; overflow: visible; text-wrap: pretty; }
+.rail .row.wl-row .wl-nm .row-meta { float: right; margin-left: 0.625rem; line-height: 1.25rem; }
+
+/* (d) 轨道's year-style calendar (decision 25: 全部 longer than 14 days) — a column per week (Monday on top), a cell per day,
+   the approved .cal cells, levels and ring — on the DAG page and in the right panel (data/worklines-long.js wlLongView);
+   in the panel it keeps its 12px cells (the narrow-panel rule of 18.4 is for the hour row). TaskMap's helmet holds the same
+   rules. Its crumb (全部 › 日 › 时) sits in the tools row. */
+.cal.yr, .pbody > .cal.yr { grid-template-columns: 1.75rem; grid-auto-columns: 0.75rem; grid-template-rows: 1rem repeat(7, 0.75rem); grid-auto-flow: column; }
+.pbody > .cal.yr > .cal-c { width: 0.75rem; height: 0.75rem; aspect-ratio: auto; }
+.cal.yr .yr-m { height: 1rem; line-height: 1rem; white-space: nowrap; overflow: visible; }
+.cal.yr .hcard { max-width: none; }
+.wl-crumbs { flex: none; }
+.wl-crumbs .c { white-space: nowrap; }
+/* ---------------------------------------------------------------------
+   19. A work line's own conversation in the centre (user decision 33, 2026-10-06; data/lineview.snippet.*; DESIGN §22).
+       A click on any work line in the rail opens that line's conversation in the centre: a back row (回到主对话), the
+       line's facts and the controls that apply, its record as the conversation's rows, a composer addressed to the line
+       (问一问（只读） / 直接干预). The summary the click used to expand is the row's hover / focus card. Appended after §18.5;
+       nothing above changes. Integration 2026-10-07: the rules the six boards carried in their helmets after the independent
+       verification are here now, one value each (DESIGN §22.4); a rule that must hold across an <sc-if> / <sc-for> of
+       data/lineview.snippet.html [3] is written as a descendant rule (the canvas runtime keeps those elements in the page,
+       display: contents, kit §1, so a ">" rule never reaches what they wrap).
+   --------------------------------------------------------------------- */
+/* 19.1 the rail's work-line rows (lvRail): the row whose conversation is in the centre is current (aria-current; --active,
+   like the open goal: a row is now the switch between conversations, so the current one must show); the card opens under
+   the row inside the rail, as wide as the row (the rail scrolls, so a card beside it would be cut), above it where the
+   rail has no room under the row or the row asks for that (`FloatingCard`); its keys are 2 to 4
+   characters (负责 · 正在做 / 原因 · 最近一步), so the key column takes its width. The archived names are buttons now (each
+   opens its line, read-only), quiet as before. */
+.rail .lv-rw { position: relative; display: flex; flex-direction: column; min-width: 0; }
+.rail .row.lv-line.is-current { background: var(--active); color: var(--text-strong); }
+.rail .row.lv-line.is-current .row-meta { color: var(--text-2); }
+.rail .lv-card { max-width: none; }
+.hc-dl.lv-dl { grid-template-columns: auto minmax(0, 1fr); }
+.hc-head > .dot { margin: 0 2px; }
+/* a line's name is its identity: the card wraps it (after "执行者 ·" when it can) instead of cutting it, as the row does —
+   the archived names too, which the 208px rail itself still cuts; a run of characters longer than the card still breaks */
+.rail .lv-card .hc-head { align-items: flex-start; }
+.rail .lv-card .hc-head > .dot { margin-top: 0.375rem; }
+.rail .lv-card .hc-name { line-height: 1.25rem; white-space: normal; overflow: visible; text-overflow: clip; word-break: keep-all; overflow-wrap: anywhere; }
+button.rail-arch-ln { display: block; width: calc(100% + 0.5rem); margin-left: -0.25rem; padding: 1px 0.25rem; border-radius: 0.25rem; text-align: left; color: var(--text-3); }
+button.rail-arch-ln:hover { color: var(--text-2); background: var(--hover); }
+button.rail-arch-ln.is-current { color: var(--text-strong); background: var(--active); }
+
+/* 19.2 the head while a line is open: 回到主对话 / the line's name, its goal, 整页查看 where a page exists, the panel button */
+.head.lv-headbar { gap: 0.625rem; }
+.lv-back { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: 0.8125rem; color: var(--text-2); white-space: nowrap; text-decoration: none; }
+.lv-back:hover, .lv-back:focus-visible { color: var(--text-strong); }
+.lv-back .ico { color: var(--text-3); }
+.lv-sep { flex: none; color: var(--text-4); }
+/* the line's name is its identity: the goal under it gives way first */
+.lv-headbar .head-title { flex: 0 0.01 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.lv-headbar .head-sub { flex: 0 100 auto; }
+.lv-headbar .plink { margin-left: 0; }
+.lv-headbar .btn-icon, .lv-headbar .plink { flex: none; }
+/* the centre of the app shell is a query container: the rules below follow its width — the narrow layout (961–1240px: centre
+   333–612px) and a divider you drag alike (a media query sees only the window); Goals' centre too (its reading column) */
+.kit.is-split > .main { container-type: inline-size; }
+/* a centre of 640px or less: two rows instead of a cut name or a goal squeezed to a sliver — "‹ 回到主对话" with 整页查看 and
+   the panel button, then the line's name and its goal (the goal drops under the name when both do not fit). Nothing is cut or
+   hidden. Wider, every line's name and its goal fit on one row (the longest, 40 and 600 tasks, measured at a 641px centre) */
+@container (max-width: 40rem) {
+  .head.lv-headbar { flex-wrap: wrap; height: auto; min-height: 3rem; padding-top: 0.5rem; padding-bottom: 0.5rem; gap: 2px 0.5rem; }
+  .lv-headbar .lv-back { margin-right: auto; }
+  .lv-headbar .lv-sep { display: none; }
+  .lv-headbar .sp { order: 1; flex: 1 0 100%; height: 0; }
+  .lv-headbar .head-title { order: 2; flex: 0 1 auto; white-space: normal; overflow: visible; line-height: 1.25rem; }
+  .lv-headbar .head-sub { order: 3; flex: 0 1 auto; white-space: normal; overflow: visible; line-height: 1.25rem; }
+}
+
+/* 19.3 the line's facts (状态 · 任务 or 负责 · 尝试 · 工作记录, then 正在做 / 原因 on its own line) and its controls, each with
+   the approved hover card (the member page's .mh, shared) */
+/* at most 40% of the centre (it scrolls inside), so the record below keeps at least 7.5rem (polish 121-178, occ-09) */
+.lv-mh { flex: none; max-height: 40%; overflow-y: auto; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.625rem 1.5rem; padding: 0.625rem 1rem 0.75rem 1.5rem; border-bottom: 1px solid var(--line); }
+.lv-mh > .lv-fold { flex: none; }
+/* folded (a short window, or the person): 状态 · 任务 · 尝试 on one line without their keys, beside the controls */
+.lv-mh.is-folded { flex-wrap: nowrap; align-items: center; padding-top: 0.375rem; padding-bottom: 0.375rem; }
+.lv-mh.is-folded .lv-facts { flex-wrap: nowrap; align-items: center; overflow: clip; }
+/* folded to 状态 · 任务 · 尝试, only the task's name gives way (polish 121-178 rule 1): cut with …, the whole on hover */
+.lv-mh.is-folded .lv-f.is-sum { flex: none; }
+.lv-mh.is-folded .lv-f.is-sum:has(.lv-task) { flex: 0 1 auto; min-width: 0; }
+.lv-mh.is-folded .lv-f.is-sum:has(.lv-task) .lv-v, .lv-mh.is-folded .lv-task { min-width: 0; }
+.lv-mh.is-folded .lv-task > .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.lv-mh.is-folded .lv-f:not(.is-sum), .lv-mh.is-folded .lv-k, .lv-mh.is-folded .lv-why { display: none; }
+.lv-mh.is-folded .lv-acts { padding-top: 0; }
+.lv-facts { flex: 1 1 0; display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; min-width: 0; }
+.lv-f { position: relative; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lv-k { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+.lv-v { display: flex; align-items: center; gap: 0.375rem; min-height: 1.5rem; color: var(--text-2); white-space: nowrap; }
+.lv-v .live { color: var(--text); }
+.lv-task { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--text); text-decoration: underline; text-decoration-color: var(--text-4); text-underline-offset: 0.25rem; border-radius: 0.1875rem; }
+.lv-task:hover, .lv-task:focus-visible { color: var(--text-strong); }
+/* the 任务 fact where nothing can show the task (lv.task.isPlain: Plan's maps hold goal 2; Main's 600-task map leaves out the
+   story tasks): its name, and its square where the board gives one — no button, nothing to open */
+.lv-task.is-plain { text-decoration: none; color: var(--text-2); cursor: default; }
+.lv-task.is-plain:hover { color: var(--text-2); }
+.lv-adv { display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.8125rem; color: var(--text); }
+.lv-adv:hover { color: var(--text-strong); }
+.lv-why { flex: 1 0 100%; display: flex; gap: 0.625rem; min-width: 0; margin: 0; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); text-wrap: pretty; }
+.lv-why .lv-k { flex: none; }
+.lv-acts { position: relative; flex: none; margin-left: auto; padding-top: 1.125rem; display: flex; gap: 2px; }
+/* a centre of 440px or less (a 1000px window and below): the controls go under the facts, so the facts keep two to a row
+   instead of one per row and the record keeps its room; a line with no control to offer leaves no empty row */
+@container (max-width: 27.5rem) {
+  .lv-facts { flex-basis: 100%; }
+  .lv-acts { margin-left: 0; padding-top: 0; }
+  .lv-acts:not(:has(.btn)) { display: none; }
+}
+
+/* 19.4 the record: a day line, the approved run row (it wraps instead of cutting a long label), one quiet row for a check, a
+   read-only consultation it answered or a turn, the attempt / Session separators and the system lines of the kit */
+/* the record opens at its newest rows (what the line is doing now): the scroller starts at its end, CSS only; a record
+   shorter than the pane stays at the top */
+.thread.lv-thread { display: flex; flex-direction: column-reverse; min-height: 7.5rem; }
+.lv-thread > .col { flex: none; margin-bottom: auto; }
+.col.lv-col { gap: 0.5rem; }
+.lv-col .sys-line.lv-note { align-items: flex-start; line-height: 1.125rem; margin-bottom: 0.5rem; }
+.lv-note .ico { margin-top: 2px; }
+.lv-day { margin-top: 0.625rem; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.lv-col .attempt-sep { margin: 0.375rem 0; }
+.lv-it { display: flex; flex-direction: column; }
+.run.lv-run { height: auto; min-height: 1.5rem; align-items: flex-start; padding: 2px 0; line-height: 1.25rem; text-align: left; }
+.run.lv-run > .ico { margin-top: 0.1875rem; }
+.lv-rt { flex: 0 1 auto; min-width: 0; text-wrap: pretty; }
+/* the result word follows the label in the same line of text (it wraps with it, never alone at the right); word joiners
+   around the "·" keep it with the word and the label's last character (it never ends or starts a line) */
+.lv-w { white-space: nowrap; }
+.lv-dot { margin: 0 0.375rem; color: var(--text-4); }
+.lv-rt .lv-dot::before, .lv-rt .lv-dot::after { content: "\2060"; }
+.run.lv-run .t { flex: none; padding-left: 0.75rem; }
+.lv-row { display: flex; align-items: flex-start; gap: 0.375rem; min-height: 1.5rem; padding: 2px 0; font-size: 0.8125rem; line-height: 1.25rem; color: var(--text-3); }
+.lv-row .ico { flex: none; margin-top: 0.1875rem; color: var(--text-3); }
+.lv-row .t { flex: none; margin-left: auto; padding-left: 0.75rem; font-size: 0.75rem; font-variant-numeric: tabular-nums; opacity: 0; }
+.lv-row:hover .t, .lv-it:hover .run .t { opacity: 1; }
+/* a step of a run wraps its words instead of dropping under its verb and being cut (Chain's 完全展开 rule, .stp.is-wrap); a
+   path keeps one line; a one-line step sits where it sat (24px, icon 5px and text 2px from its top) */
+.lv-col .step { align-items: flex-start; padding: 2px 0; }
+.lv-col .step > .ico { margin-top: 0.1875rem; }
+.lv-col .step-verb, .lv-col .step-dot, .lv-col .step-meta, .lv-col .step-obj { line-height: 1.25rem; }
+.lv-col .step-obj:not(.is-path) { flex: 1 1 0; white-space: normal; overflow: visible; text-overflow: clip; text-wrap: pretty; }
+.lv-snote { margin: 2px 0 0.25rem; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+.lv-brief { display: flex; flex-direction: column; gap: 0.5rem; }
+.lv-brief .d-dl { padding-left: 1.375rem; gap: 0.375rem 0.75rem; }
+
+/* 19.5 what you send it. 问一问: your question, "正在建立咨询…" while the read-only copy is made (a CSS delay, no timer;
+   the answer takes the same place), then its answer. 直接干预: your message with its delivery track (a button that steps it
+   on: each click is the next safe point) and a note under it. The quotes either took along (引用到草稿) lead your bubble, one
+   quiet reference line each; where the board's quote keeps the quoted lines (Main), they fold open under it (Main's .bq) */
+.lv-msg { display: flex; flex-direction: column; gap: 0.625rem; margin-top: 0.875rem; }
+.lv-msg .msg-user .pnote { max-width: 86%; text-align: right; word-break: keep-all; }
+.lv-msg button.deliv:hover, .lv-msg button.deliv:focus-visible { color: var(--text-2); }
+.lv-msg button.deliv:hover .on { color: var(--text); }
+.lv-msg .bubble .bq { display: block; margin: 0 0 0.375rem; padding-left: 0.5rem; box-shadow: inset 1px 0 0 var(--line-2); }
+.lv-msg .bq-ref { display: inline-flex; align-items: center; gap: 0.375rem; max-width: 100%; font-size: 0.75rem; line-height: 1.25rem; color: var(--text-3); white-space: nowrap; }
+.lv-msg button.bq-ref:hover { color: var(--text); }
+.lv-msg .bq-ref .ico { color: var(--text-3); }
+.lv-msg .bq-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); font-size: 0.71875rem; color: var(--text-2); }
+.lv-msg .bq-text { display: block; margin: 2px 0 0.25rem; font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); white-space: pre; overflow-x: auto; }
+.lv-ans { display: grid; }
+.lv-ans > *, .lv-ans .lv-wait { grid-area: 1 / 1; min-width: 0; }
+/* the spinner is hidden at both ends of its 1ms animation and keeps the end (forwards, no backwards): shown during the delay,
+   hidden for good after it. A visible → hidden animation that fills both ends a hair short of its last keyframe in Chromium
+   (progress 0.9999…), so a discrete visibility stayed visible and printed over the answer */
+.lv-wait { align-self: start; display: flex; align-items: center; gap: 0.625rem; font-size: 0.8125rem; line-height: 1.25rem; color: var(--text-3); animation: lv-out 1ms linear 1.4s forwards; }
+.lv-after { animation: lv-in var(--dur-2) var(--ease) 1.4s both; }
+.lv-spin { display: inline-block; flex: none; width: 0.75rem; height: 0.75rem; border-radius: 50%; border: 1.5px solid var(--text-4); border-top-color: var(--text); animation: lv-spin .9s linear infinite; }
+@keyframes lv-spin { to { transform: rotate(360deg); } }
+@keyframes lv-out { 0%, 100% { visibility: hidden; } }
+@keyframes lv-in { from { opacity: 0; visibility: hidden; } to { opacity: 1; visibility: visible; } }
+
+/* 19.6 the composer addressed to the line: the kit's boxed switch (.mode) with 问一问（只读） / 直接干预 and their cards; 直接干预
+   is off on an archived or ended line (its card says why); the quotes waiting in its draft are the kit's .composer-quote rows
+   (§15.5) */
+.lv-mode-row { position: relative; display: flex; align-items: center; gap: 0.5rem; }
+.mode-btn.lv-mb { display: inline-flex; align-items: center; gap: 0.375rem; }
+.mode-btn.lv-mb.is-off { opacity: .45; cursor: default; }
+.mode-btn.lv-mb.is-off:hover { color: var(--text-3); }
+
+/* 19.7 narrow windows: the facts' padding follows the head's; at 960px and below the head keeps its back row and drops the goal */
+@media (max-width: 1240px) { .lv-mh { gap: 0.5rem 1rem; padding: 0.5rem 0.75rem 0.625rem 1rem; } .lv-facts { gap: 0.375rem 1rem; } }
+@media (max-width: 960px) { .head.lv-headbar .head-sub { display: none; } }
+
+/* 19.8 final fix 2026-10-07 (DESIGN §22.9): 「需要你决定」 in a held message is the kit's .ref inside the note's sentence, without
+   its padding, so it reads as one word of it (the brackets stay outside the underline); the record's 需要你决定 mark is a .ref
+   as it is */
+.lv-msg .pnote .ref { padding: 0; margin: 0; border-radius: 2px; }
+
+/* ---------------------------------------------------------------- semantic layer (batch 9) */
+/* One rule for both boards: dotted dash = standing, dots on the line = result, round dots = gap. */
+.ov-stage > svg.ov-sem { position: absolute; overflow: visible; pointer-events: none; }
+.ov-sem .ln { fill: none; stroke: var(--text-2); stroke-width: 1.5; stroke-dasharray: 9 3 2 3; stroke-linecap: round; stroke-linejoin: round; }
+.ov-sem .hd { fill: var(--text-2); stroke: none; }
+.ov-sem.is-inelig .ln { stroke: var(--text-4); stroke-width: 1; }
+.ov-sem.is-inelig .hd { fill: var(--text-4); }
+.ov-sem.is-gap .ln { stroke: var(--lit); stroke-width: 2; stroke-dasharray: 0 4; }
+.ov-sem.is-gap .hd { display: none; }
+.ov-sem.lit .ln { stroke: var(--lit); }
+.ov-sem.lit .hd { fill: var(--lit); }
+.ov-sem.is-dim { opacity: .25; }
+.ov-sem-label.is-inelig { opacity: .65; }
+.ov-sem-panel .qname { color: var(--text-2); }
+.ov-sem-panel .d-line { color: var(--text-3); font-size: 0.75rem; line-height: 1.0625rem; margin: 0.25rem 0 0.375rem; }
+.sem-dot { display: inline-block; width: 0.375rem; height: 0.375rem; border-radius: 50%; margin-right: 0.3125rem; vertical-align: middle; background: var(--text-4); }
+.sem-dot.ok { background: #3E9B5A; }
+.sem-dot.broken { background: var(--red-text); }
+.sem-dot.grey { background: #8A8A8A; }
+.sem-dot.none { background: transparent; border: 1px solid var(--text-3); }
+.sem-line { display: inline-block; width: 1.875rem; height: 0; border-top: 1.5px dashed var(--text-2); vertical-align: middle; margin: 0 0.375rem; }
+.sem-line.inelig { border-top-width: 1px; border-top-color: var(--text-4); }
+.sem-line.gap { border-top: 2px dotted var(--lit); }
+.d-file.is-broken { color: var(--red-text); }

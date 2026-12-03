@@ -1,0 +1,8 @@
+/* The divider's states after kit.css §15.1 `.split-handle` (each rule one class more than the rule it overrides). */
+/* a divider with nothing to move (every pane folded) */
+.split-handle.is-idle { cursor: default; }
+/* a horizontal divider (the big pane's line over the panes, a line between stacked panes, the dock's line, a map's
+   line over its detail or its track) is the vertical one turned */
+.split-handle.is-h { width: auto; height: 0; cursor: row-resize; }
+.split-handle.is-h::before { top: -0.25rem; bottom: auto; left: 0; right: 0; width: auto; height: 0.5rem; }
+.split-handle.is-h::after { top: -1px; bottom: auto; left: 0; right: 0; width: auto; height: 2px; }

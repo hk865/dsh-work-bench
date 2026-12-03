@@ -1,0 +1,24 @@
+/* The card's own rules (Decide:32-47): the 详情's file names one per line, the acts grouped at the right of the foot
+   (five or more put the primary on a row of its own above them), the step form and its two-input row; and the 详情's
+   sections, in the card or in the pane's 详情 tab. They belong to the card, so they live with it. The file lines are
+   scoped to the 详情 (`CardDetail`: a file in its `dd`, folded or not), so another facts list (Goals' conflict card keeps
+   its files side by side in `.d-items`) is left as the board drew it. */
+.dc-detail .dc-facts > dd .d-file { display: flex; }
+.dc-detail .dc-facts > dd .d-file + .d-file { margin-top: 2px; }
+.dc-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.375rem; margin-left: auto; }
+.dc-acts .dc-primary-row { display: contents; }
+.dc-acts.dc-acts-many .dc-primary-row { order: -1; flex: 0 0 100%; display: flex; justify-content: flex-end; }
+/* the 详情 (polish 121-178 第 4 包), in the pane's 详情 tab or opened in the card: its sections one under another, each
+   name a quiet line, every section's labels in one column (as wide as the longest, up to 8rem, like `.dc-facts`); a
+   long row shows about four lines until 展开 (`Fold`) */
+.dc-detail { display: grid; grid-template-columns: fit-content(8rem) minmax(0, 1fr); gap: 0.875rem 0.75rem; min-width: 0; }
+.dc-detail .dc-facts, .dc-sec { grid-column: 1 / -1; grid-template-columns: subgrid; }
+.dc-sec { display: grid; row-gap: 0.375rem; min-width: 0; }
+.dc-sec-h { grid-column: 1 / -1; margin: 0; font-size: 0.75rem; line-height: 1.125rem; font-weight: 500; color: var(--text-2); }
+.dc-detail .dc-facts.is-bare > dd { grid-column: 1 / -1; }
+.dc-step { display: flex; flex-direction: column; gap: 0.625rem; }
+/* a failed check to repair: its box and range, its command under them in line with the range */
+.dc-check-row { display: flex; flex-direction: column; gap: 2px; }
+.dc-check-row > .code-box { margin-left: 1.25rem; }
+.dc-row2 { display: flex; align-items: center; gap: 0.625rem; }
+.dc-row2 .dc-input { width: 6rem; flex: none; }

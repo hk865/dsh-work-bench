@@ -1,0 +1,49 @@
+/*
+ * The Goals page's own rules (Goals.dc.html <style>, GB:16-53), the selectors qualified with
+ * :where([data-page="goals"]) so they stay on this page without raising specificity (ruling 14). The page background
+ * and the body margin are in styles/shared.css; the 任务图 thumbnail's .tp-* rules (GB:54-77) are shared there too.
+ */
+
+/* page: centre (goal order + conflict) | panel (the maps of the conflict); no rail */
+.gx:where([data-page="goals"]) { height: 100vh; min-height: 35rem; display: grid; grid-template-columns: minmax(0, 1fr) 30rem; overflow: clip; }
+:where([data-page="goals"]) .gx-back { margin-left: -0.5rem; }
+:where([data-page="goals"]) .gx-sec { display: flex; flex-direction: column; gap: 0.5rem; }
+:where([data-page="goals"]) .gx-label { gap: 0.75rem; padding: 0; }
+:where([data-page="goals"]) .gx-hint { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* row content lines up with the labels, the hover background bleeds 8px */
+:where([data-page="goals"]) .gx-list { display: flex; flex-direction: column; gap: 1px; margin: 0 -0.5rem; }
+:where([data-page="goals"]) .gx-goal { gap: 0.5rem; min-height: 2.25rem; padding: 0 0.5rem 0 0; }
+:where([data-page="goals"]) .gx-name { display: flex; align-items: center; gap: 0.625rem; flex: 1 1 auto; min-width: 0; align-self: stretch; padding: 0 0 0 0.5rem; text-align: left; }
+:where([data-page="goals"]) .gx-line { flex: 0 1000 auto; min-width: 0; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* long reason lines: the line yields first, so the name keeps its last pixel (a long name still ellipsizes at 60%) */
+:where([data-page="goals"]) .gx-name .row-name { flex-shrink: 0; max-width: 60%; }
+:where([data-page="goals"]) .row.is-on .gx-line { color: var(--text-2); }
+:where([data-page="goals"]) .row.is-on .order-acts { opacity: 1; }
+:where([data-page="goals"]) .gx-log { display: flex; flex-direction: column; gap: 0.75rem; }
+.gx:where([data-page="goals"]) .d-rel { grid-template-columns: 2.5rem minmax(0, 1fr); }
+/* task names here are plain text, not links into the task map */
+.gx:where([data-page="goals"]) .d-item:hover, .gx:where([data-page="goals"]) .d-item:focus-visible { color: var(--text-2); }
+.gx:where([data-page="goals"]) .dc-facts .d-items { margin-right: 0.375rem; }
+@media (max-width: 1240px) { .gx:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr) 26.25rem; } }
+@media (max-width: 960px) { .gx:where([data-page="goals"]) { height: auto; min-height: 100vh; grid-template-columns: minmax(0, 1fr); overflow: visible; } }
+
+/* the split shell for two panes: centre | divider | panel; the panel width is state (--panel-w); 隐藏 / 放大 as on Main */
+.gx.is-split:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr) 0 min(var(--panel-w, 30rem), calc(100% - 22.5rem)); }
+.gx.is-split:where([data-page="goals"]) > .main { grid-column: 1; grid-row: 1; }
+.gx.is-split:where([data-page="goals"]) > .split-handle { grid-column: 2; grid-row: 1; }
+.gx.is-split:where([data-page="goals"]) > .panel { grid-column: 3; grid-row: 1; }
+.gx.is-split.no-panel:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr) 0 0; }
+.gx.no-panel:where([data-page="goals"]) > .panel, .gx.no-panel:where([data-page="goals"]) > .split-handle { display: none; }
+.gx.is-split.panel-max:where([data-page="goals"]) { grid-template-columns: 0 0 minmax(0, 1fr); }
+.gx.panel-max:where([data-page="goals"]) > .main, .gx.panel-max:where([data-page="goals"]) > .split-handle { display: none; }
+.gx.is-dragging:where([data-page="goals"]) { cursor: col-resize; user-select: none; }
+/* the ≤ 1240px panel (420) holds until the divider moves (the width stays unset until then) */
+@media (min-width: 961px) and (max-width: 1240px) { .gx.is-split:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr) 0 min(var(--panel-w, 26.25rem), calc(100% - 22.5rem)); } }
+@media (max-width: 960px) {
+  .gx.is-split:where([data-page="goals"]), .gx.is-split.no-panel:where([data-page="goals"]), .gx.is-split.panel-max:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr); }
+  .gx.is-split:where([data-page="goals"]) > .main, .gx.is-split:where([data-page="goals"]) > .panel { grid-column: auto; grid-row: auto; }
+  .gx.panel-max:where([data-page="goals"]) > .main { display: flex; }
+}
+/* every pane folded (layout 121-176): the panel is the right strip alone */
+.gx.is-split.panes-off:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr) 0 2.75rem; }
+@media (max-width: 960px) { .gx.is-split.panes-off:where([data-page="goals"]) { grid-template-columns: minmax(0, 1fr); } }

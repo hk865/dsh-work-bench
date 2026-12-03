@@ -14,14 +14,14 @@ A Cordis plugin bundle built on **DeepSeek Harness (DSH)** and **`dsh-superagent
 | `@dsh-workbench/workbench-graph` | M2 | `.workbench/` plaintext files, formal vs observed architecture diff, shared SQLite + FTS5 trigram index, `gitBlobId` staleness, Scribe Observe |
 | `@dsh-workbench/roles-epic` | M3 | Secretary/Advisor/Scribe/Reviewer presets, Epic DAG (`plan_only`), read-only "问一问" (`sessions.fork`), safepoint "直接干预" |
 | `@dsh-workbench/quality-gate` | M3 | Pre-PR deterministic check gate (`tools/pre-execute` + `tools.guard`), raw stderr retry/escalation, independent Reviewer, K3 crash side-effect check |
-| `@dsh-workbench/workbench-ui` | M4 | Dark-gray minimalist TypeScript SPA (`kit.css` tokens + Dual-Graph Grid Tree + `.hcard`), `/workbench` aggregated API + SSE |
+| `@dsh-workbench/workbench-ui` | M4 | Ported React 19 Workbench UI (`coding-platform@ac64c953` components/styles) + `/workbench/api/real/{core,settings}/*` host adapter + SSE ChangeFeed |
 
 ## Upstream Reference Baseline (Read-Only)
 
 Located under `/home/hyh001/projects/agent-platform/refs/`:
 - `refs/deepseek-harness` (`@deepseek-ai/dsh-root` `0.2.3-alpha.3` — reference source; runtime baseline pinned for `dsh-superagent` is `@deepseek-ai/dsh@0.2.1-rc.3`)
 - `refs/dsh-superagent-prototype` (`dsh-superagent` `0.1.0`, `engines.dsh: ^0.2.1-alpha.2`, `@deepseek-ai/cordis: 4.0.5-alpha.1`)
-- `refs/coding-platform` (`main` / `origin/feat/orchestration-slices` @ `ca8746c6` — read-only algorithm/UI extraction source)
+- `refs/coding-platform` (`main` / `origin/feat/orchestration-slices` @ `ac64c953` — read-only algorithm/UI extraction source)
 
 ## Development Commands
 

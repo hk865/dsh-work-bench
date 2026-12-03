@@ -27,7 +27,7 @@
       name: './packages/quality-gate/dist/index.js'
       disabled: false
 
-    # M4: Minimal dark-gray SPA (kit.css tokens + dual-graph grid tree) + /workbench aggregated API & SSE
+    # M4: React 19 Workbench UI + /workbench/api/real/{core,settings}/* + SSE ChangeFeed
     - id: dsh-workbench-ui
       name: './packages/workbench-ui/dist/index.js'
-      disabled: true
+      disabled: false

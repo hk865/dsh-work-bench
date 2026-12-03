@@ -1,0 +1,115 @@
+/* The full architecture page's own rules (ArchOverview.dc.html:14-115, moved as they were; ruling 14: every selector under
+   :where([data-page="architecture"]), which adds no weight). The commit box's .dc-field/.dc-input is styles/shared.css. */
+/* ArchOverview (完整架构图) — board-local classes, tokens only (DESIGN.md §7.8); the lead may move them into kit.css §13 */
+.ov:where([data-page="architecture"]) { --ov-box: var(--side); --ov-node: var(--surface); height: 100vh; min-height: 37.5rem; display: flex; flex-direction: column; overflow: clip; background: var(--ground); }
+.ov.t-light:where([data-page="architecture"]) { --ov-box: var(--surface); --ov-node: var(--ground); }
+:where([data-page="architecture"]) .ov-bar { position: relative; flex: none; height: 3rem; display: flex; align-items: center; gap: 0.875rem; padding: 0 0.75rem 0 0.5rem; background: var(--side); border-bottom: 1px solid var(--line); min-width: 0; container: ovbar / inline-size; }
+:where([data-page="architecture"]) .ov-back { gap: 0.25rem; flex: none; }
+:where([data-page="architecture"]) .ov-title { flex: none; color: var(--text-strong); font-size: 0.875rem; font-weight: 500; white-space: nowrap; }
+/* Only the Goal's name gives way (polish 121-178 rule 1), and a narrow big pane leaves it out (below):
+   the search box and the Goal's name start from nothing and grow into the room left, the search box
+   first (6rem to 18.75rem), then the name up to its whole length, then the gap. The level path never waits on them;
+   it is cut only when nothing else is left to give, its current level never (the levels above it first; deep ones are
+   already folded into “…”, view.ts). */
+:where([data-page="architecture"]) .ov-goal { flex: 1 1 0; max-width: max-content; min-width: 0; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:where([data-page="architecture"]) .ov-bar > .sp { flex: 0.001 1 0; }
+:where([data-page="architecture"]) .ov-crumbs { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; overflow: clip; white-space: nowrap; margin-left: 0.375rem; }
+:where([data-page="architecture"]) .ov-crumbs .c { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:where([data-page="architecture"]) .ov-crumbs .c.is-on, :where([data-page="architecture"]) .ov-crumbs .sep { flex: none; }
+:where([data-page="architecture"]) .ov-search { flex: 1000 1 6rem; min-width: 6rem; max-width: 18.75rem; }
+/* the switches sit in the bar while it is wide; a bar of 56rem or less shows … in their place (rule 4) */
+:where([data-page="architecture"]) .ov-bar > .ov-2nd { display: contents; }
+:where([data-page="architecture"]) .ov-bar > .head-more { display: none; }
+@container ovbar (max-width: 56rem) {
+  :where([data-page="architecture"]) .ov-bar > .ov-2nd { display: none; }
+  :where([data-page="architecture"]) .ov-bar > .head-more { display: inline-flex; }
+}
+:where([data-page="architecture"]) .ov-search .note { max-width: 46%; }
+:where([data-page="architecture"]) .ov-body { flex: 1 1 auto; min-height: 0; display: flex; }
+:where([data-page="architecture"]) .ov-canvas { flex: 1 1 auto; min-width: 0; overflow: auto; background: var(--ground); }
+/* caption: what this level shows and what it is drawn from; the WorkGraph view switch on the right */
+:where([data-page="architecture"]) .ov-cap { display: flex; align-items: flex-start; gap: 1rem; padding: 0.875rem 1.5rem 0; }
+:where([data-page="architecture"]) .ov-cap-l { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+:where([data-page="architecture"]) .ov-cap-main { color: var(--text-2); }
+:where([data-page="architecture"]) .ov-cap-l .ov-wk { color: var(--text-2); }
+:where([data-page="architecture"]) .ov-view, :where([data-page="architecture"]) .ov-now { flex: none; }
+:where([data-page="architecture"]) .ov-bound { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0.875rem; padding: 0.375rem 1.5rem 0; font-size: 0.75rem; line-height: 1.25rem; color: var(--text-3); }
+:where([data-page="architecture"]) .ov-bound.is-out { padding: 0 1.5rem 1.5rem; }
+:where([data-page="architecture"]) .ov-bi { display: inline-flex; gap: 0.3125rem; color: var(--text-2); border-radius: 0.1875rem; }
+:where([data-page="architecture"]) .ov-bi:hover { color: var(--text-strong); }
+:where([data-page="architecture"]) .ov-bi .num { color: var(--text-3); font-variant-numeric: tabular-nums; }
+:where([data-page="architecture"]) .ov-stage { position: relative; margin: 0 auto; }
+/* a semantic group: a quiet tinted box around its own nodes, its name top-left */
+:where([data-page="architecture"]) .ov-box { position: absolute; border-radius: 0.625rem; background: var(--ov-box); }
+:where([data-page="architecture"]) .ov-box-t { position: absolute; left: 0.875rem; top: 0.75rem; width: 3.25rem; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+/* the level's own head (system on top) */
+:where([data-page="architecture"]) .ov-top { position: absolute; display: inline-flex; align-items: center; gap: 0.5rem; height: 1.75rem; padding: 0 0.5rem 0 0.25rem; border-radius: 0.375rem; white-space: nowrap; }
+:where([data-page="architecture"]) .ov-top:hover { background: var(--hover); }
+:where([data-page="architecture"]) .ov-top.is-sel { outline: 1px solid var(--lit); outline-offset: 2px; }
+:where([data-page="architecture"]) .ov-top-name { color: var(--text-strong); font-size: 0.8125rem; font-weight: 500; }
+:where([data-page="architecture"]) .ov-top-cnt { color: var(--text-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+/* a node = module / group / folder: head (square, name, count) and its children on a comb */
+:where([data-page="architecture"]) .ov-node { position: absolute; padding: 0.625rem 0.75rem; border-radius: 0.625rem; background: var(--ov-node); }
+.ov.t-light:where([data-page="architecture"]) .ov-node { box-shadow: 0 0 0 1px var(--line); }
+:where([data-page="architecture"]) .ov-node.is-sel { outline: 1px solid var(--lit); outline-offset: 2px; }
+/* a node off the lit neighbourhood: its ground and text fade (as approved), its squares dim to --dim-sq (kit §18.3) */
+:where([data-page="architecture"]) .ov-node.dim { background: color-mix(in srgb, var(--ov-node) 40%, transparent); }
+.ov.t-light:where([data-page="architecture"]) .ov-node.dim { box-shadow: 0 0 0 1px color-mix(in srgb, var(--line) 40%, transparent); }
+:where([data-page="architecture"]) .ov-node.dim .ov-name, :where([data-page="architecture"]) .ov-node.dim .ov-cnt, :where([data-page="architecture"]) .ov-node.dim .ov-more, :where([data-page="architecture"]) .ov-node.dim .ov-stem, :where([data-page="architecture"]) .ov-node.dim .ov-crow::after,
+:where([data-page="architecture"]) .ov-node.dim .cc::before, :where([data-page="architecture"]) .ov-node.dim .cc::after, :where([data-page="architecture"]) .ov-node.dim .cc > i { opacity: var(--dim-text); }
+:where([data-page="architecture"]) .ov-node.dim .sq { opacity: var(--dim-sq); }
+:where([data-page="architecture"]) .ov-head { display: grid; grid-template-columns: 0.875rem minmax(0, 1fr); column-gap: 0.5rem; align-items: center; width: 100%; text-align: left; border-radius: 0.25rem; }
+:where([data-page="architecture"]) .ov-name { min-width: 0; font-size: 0.8125rem; line-height: 1.25rem; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:where([data-page="architecture"]) .ov-cnt { grid-column: 2; min-width: 0; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+:where([data-page="architecture"]) .ov-head:hover .ov-name, :where([data-page="architecture"]) .ov-node.is-sel .ov-name, :where([data-page="architecture"]) .ov-node.lit .ov-name { color: var(--text-strong); }
+:where([data-page="architecture"]) .ov-comb { position: relative; margin-top: 0.375rem; --pitch: 0.875rem; --pcx: 0.4375rem; --sqn: 0.625rem; --tick: 0.25rem; --gap: 2px; --mid: 0.25rem; }
+:where([data-page="architecture"]) .ov-stem { position: absolute; left: 0.4375rem; width: 0.3125rem; border-left: 1px solid var(--tree); border-bottom: 1px solid var(--tree); border-bottom-left-radius: 0.1875rem; }
+:where([data-page="architecture"]) .ov-crow { position: relative; display: flex; height: 1.25rem; padding-left: 0.75rem; }
+:where([data-page="architecture"]) .ov-crow:not(:last-child)::after { content: ""; position: absolute; left: 0.4375rem; width: 0.3125rem; top: var(--mid); border-top: 1px solid var(--tree); }
+:where([data-page="architecture"]) .ov-comb .cc { height: 1.25rem; }
+:where([data-page="architecture"]) .ov-comb .cc.dim > .sq { opacity: var(--dim-sq); }
+:where([data-page="architecture"]) .ov-comb .cc.is-sel > .sq { outline: 1px solid var(--lit); outline-offset: 2px; }
+:where([data-page="architecture"]) .ov-more { display: block; margin: 2px 0 0 1.5rem; font-size: 0.75rem; line-height: 1rem; color: var(--text-3); white-space: nowrap; }
+/* an edge = one placed SVG, dependent → dependency, orthogonal with rounded turns; drawn under the nodes */
+:where([data-page="architecture"]) .ov-edge { position: absolute; overflow: visible; pointer-events: none; }
+:where([data-page="architecture"]) .ov-edge path { fill: none; stroke: var(--tree); stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+:where([data-page="architecture"]) .ov-edge.back path { stroke: var(--text-2); }
+:where([data-page="architecture"]) .ov-edge.back .ln { stroke-dasharray: 4 3; }
+:where([data-page="architecture"]) .ov-edge.decl .ln { stroke-dasharray: 1 3; }
+:where([data-page="architecture"]) .ov-edge.hl path { stroke: var(--text-2); }
+:where([data-page="architecture"]) .ov-edge.lit path { stroke: var(--lit); }
+:where([data-page="architecture"]) .ov-edge.dim { opacity: .25; }
+:where([data-page="architecture"]) .ov-count { position: absolute; height: 1rem; padding: 0 0.1875rem; border-radius: 0.1875rem; background: var(--ground); font-size: 0.75rem; line-height: 1rem; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+:where([data-page="architecture"]) .ov-count.back { color: var(--text-2); }
+:where([data-page="architecture"]) .ov-count:hover, :where([data-page="architecture"]) .ov-count.lit, :where([data-page="architecture"]) .ov-count.hl { color: var(--text-strong); }
+:where([data-page="architecture"]) .ov-count.dim { opacity: .3; }
+/* files: Main's outline rows under the drilled group's head; a selected file's links run as arcs in the left gutter */
+:where([data-page="architecture"]) .ov-ftree { position: absolute; }
+/* right column */
+:where([data-page="architecture"]) .ov-side { flex: none; width: clamp(15rem, var(--side-w), min(40rem, 50%)); display: flex; flex-direction: column; min-height: 0; overflow-y: auto; background: var(--side); border-left: 1px solid var(--line); }
+:where([data-page="architecture"]) .ov-side .qlist { padding: 0.5rem 0.5rem 0.5rem; border-bottom: 1px solid var(--line); }
+:where([data-page="architecture"]) .ov-side .detail.is-page { flex: none; }
+:where([data-page="architecture"]) .ov-intro { display: flex; flex-direction: column; gap: 0.625rem; padding: 1.125rem 1rem; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+:where([data-page="architecture"]) .ov-intro-t { color: var(--text-strong); font-size: 0.875rem; line-height: 1.25rem; font-weight: 500; }
+:where([data-page="architecture"]) .ov-intro-n { color: var(--text-2); }
+:where([data-page="architecture"]) .ov-lg { width: 2.5rem; height: 0.625rem; flex: none; fill: none; stroke: var(--text-3); stroke-width: 1; }
+:where([data-page="architecture"]) .ov-lg.back { stroke: var(--text-2); }
+:where([data-page="architecture"]) .ov-lg.back .ln { stroke-dasharray: 4 3; }
+:where([data-page="architecture"]) .ov-lg.decl .ln { stroke-dasharray: 1 3; }
+:where([data-page="architecture"]) .ov-side .d-rel { grid-template-columns: 2.5rem minmax(0, 1fr); }
+:where([data-page="architecture"]) .btn-text.is-off, :where([data-page="architecture"]) .btn-text[disabled] { opacity: .45; pointer-events: none; }
+:where([data-page="architecture"]) .ov-cap-l .ov-wk .tx-failed { margin-left: 0.5rem; }
+:where([data-page="architecture"]) .ov-cap-l .ov-wk .btn-text { margin-left: 0.5rem; }
+@media (max-width: 960px) {
+  .ov:where([data-page="architecture"]) { height: auto; min-height: 100vh; overflow: visible; }
+  :where([data-page="architecture"]) .ov-bar { flex-wrap: wrap; height: auto; padding: 0.5rem 0.75rem; row-gap: 0.25rem; }
+  :where([data-page="architecture"]) .ov-body { flex-direction: column; }
+  :where([data-page="architecture"]) .ov-canvas { min-height: 70vh; }
+  :where([data-page="architecture"]) .ov-side { width: auto; border-left: 0; border-top: 1px solid var(--line); }
+}
+/* In a big pane narrower than the page's canvas and side (layout 121-176; the pane is the `big` container): the bar
+   leaves out the Goal's name, which the conversation's head and rail beside it show (the page alone keeps it, cut and
+   whole on hover). The side gives way by `MapSide`'s narrower default. */
+@container big (max-width: 56rem) {
+  :where([data-page="architecture"]) .ov-bar > .ov-goal { display: none; }
+}

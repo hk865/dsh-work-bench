@@ -1,0 +1,9 @@
+/* The left rail as an icon strip (layout 121-176): 44px, one column of the kit's 28px icon buttons with their counts
+   (the strips' shared look is Strip/strip.css); 设置 at the foot. */
+.rail.is-strip { align-items: center; padding: 0.75rem 0.5rem; overflow-x: hidden; }
+.strip-foot { margin-top: auto; }
+/* in one column (≤ 960px) a hidden rail is drawn whole (AppShell), so the strip has nothing to hide there */
+@media (max-width: 960px) { .rail.is-strip .strip-hide { display: none; } }
+
+/* 收起左栏 beside the project name: quiet until pointed at */
+.proj > .rail-toggle { margin-left: auto; color: var(--text-3); }

@@ -1,0 +1,22 @@
+/* A map page's frame (polish 121-178 package 3): the side's head and its folded edge, and a canvas dragged by its
+   blank space. The side's width is `MapSide`'s `--side-w`; the page's rule only clamps it between 15rem and half the
+   pane, at most 40rem. */
+.map-side-head { position: sticky; top: 0; z-index: 3; flex: none; display: flex; justify-content: flex-end; padding: 0.25rem 0.375rem 0; background: var(--side); }
+/* folded: a thin edge on the right with the same head and button, which brings it back */
+.map-side-strip { flex: none; width: 2rem; display: flex; flex-direction: column; align-items: center; padding-top: 0.25rem; background: var(--side); border-left: 1px solid var(--line); }
+.map-side-strip > .map-side-head { position: static; padding: 0; }
+/* a canvas that pans: the hand over its blank space, held while it moves */
+.is-pannable { cursor: grab; }
+.is-pannable.is-panning { cursor: grabbing; user-select: none; }
+.is-pannable p { cursor: auto; }
+@media (max-width: 960px) {
+  .map-side-strip { flex: 1 1 100%; width: auto; flex-direction: row; justify-content: flex-end; padding: 0.25rem 0.75rem; border-left: 0; border-top: 1px solid var(--line); }
+}
+/* Main's map over its node detail (`LowerSplit`): before a drag the detail is as high as its content, at most 48%
+   (kit.css .detail); dragged, its share of the pane; folded, its head line */
+.map-detail { flex: none; display: flex; flex-direction: column; min-height: 0; max-height: 48%; }
+.map-detail.is-set { height: var(--lower-h); max-height: none; }
+.map-detail > .detail { flex: 0 1 auto; min-height: 0; max-height: none; }
+.map-detail.is-set > .detail { flex: 1 1 auto; }
+/* the head's fold button sits next to 关闭详情 at its end (`~`: a hint shown is the button's next sibling, Tip) */
+.d-head .btn ~ .btn { margin-left: 0; }

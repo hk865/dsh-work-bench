@@ -1,0 +1,8 @@
+/* The hint beside an icon control (polish 121-178 “提示条”): one quiet line on the pop-over surface, the shortcut after
+   it in the mono face; Floating UI writes its place (fixed). Over menus and hover cards; it takes no pointer. */
+.tip {
+  position: fixed; z-index: 30; max-width: 20rem; padding: 0.25rem 0.5rem; border-radius: 0.375rem; background: var(--raised);
+  box-shadow: var(--shadow-pop), 0 0 0 1px var(--line); color: var(--text); font-size: 0.75rem; line-height: 1.125rem;
+  font-weight: 400; text-align: left; white-space: normal; overflow-wrap: break-word; pointer-events: none;
+}
+.tip-keys { margin-left: 0.5rem; font-family: var(--font-mono); color: var(--text-3); white-space: nowrap; }

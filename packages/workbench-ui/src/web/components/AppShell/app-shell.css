@@ -1,0 +1,86 @@
+/* The shell's layout states (layout 121-176), after kit.css §15.1 (this file loads before kit.css, so each rule carries
+   one class more than the rule it overrides). The shell writes --rail-w (2.75rem for the icon strip, 0 when hidden)
+   and, once the centre's divider has moved, --centre-w; the panel takes what is left, at least 360px (the pane area:
+   at least its panes, --panes-min; the centre keeps its 360 first, as it does before a drag). */
+.kit.app.is-split.rail-hidden > .rail { display: none; }
+.kit.app.is-split.has-centre-w { grid-template-columns: var(--rail-w, 14.5rem) 0 clamp(22.5rem, var(--centre-w), calc(100% - var(--rail-w, 14.5rem) - var(--panes-min, 22.5rem))) 0 minmax(0, 1fr); }
+/* the centre folded into the left strip: the panel takes its place; its divider stays at the panel's edge to drag it back */
+.kit.app.is-split.centre-off { grid-template-columns: var(--rail-w, 14.5rem) 0 0 0 minmax(0, 1fr); }
+.kit.app.is-split.centre-off > .main { display: none; }
+/* every pane folded: the panel is the right strip alone */
+.kit.app.is-split.panes-off { grid-template-columns: var(--rail-w, 14.5rem) 0 minmax(0, 1fr) 0 2.75rem; }
+@media (min-width: 961px) and (max-width: 1240px) {
+  .kit.app.is-split.has-centre-w { grid-template-columns: var(--rail-w, 13rem) 0 clamp(22.5rem, var(--centre-w), calc(100% - var(--rail-w, 13rem) - var(--panes-min, 22.5rem))) 0 minmax(0, 1fr); }
+  .kit.app.is-split.centre-off { grid-template-columns: var(--rail-w, 13rem) 0 0 0 minmax(0, 1fr); }
+  .kit.app.is-split.panes-off { grid-template-columns: var(--rail-w, 13rem) 0 minmax(0, 1fr) 0 2.75rem; }
+}
+
+/* A hidden rail keeps a thin edge in the rail divider's column: the pointer near it (its first 12px) draws a line and a
+   small grip under the head, in the conversation's margin (polish 121-178 “隐藏的左栏”); the grip is the keyboard's way
+   back too, and a click on the edge or the grip brings the rail back. */
+.kit.app.is-split > .rail-edge { grid-column: 2; grid-row: 1; position: relative; z-index: 6; width: 0; min-width: 0; cursor: pointer; }
+.rail-edge::before { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 0.75rem; }
+.rail-edge::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 2px; background: transparent; }
+.rail-edge:hover::after { background: var(--line-2); }
+.rail-edge:focus-within::after { background: var(--text-3); }
+.rail-grip {
+  position: absolute; top: 3.75rem; left: 0.25rem; display: inline-flex; align-items: center; justify-content: center;
+  width: 1.5rem; height: 1.5rem; border-radius: 0.375rem; background: var(--raised); box-shadow: 0 0 0 1px var(--line-2);
+  color: var(--text-2); opacity: 0; pointer-events: none; transition: opacity var(--dur) var(--ease);
+}
+.rail-edge:hover .rail-grip, .rail-grip:focus-visible { opacity: 1; pointer-events: auto; }
+
+/* one column: no hidden rail there (the shell draws it whole at the page's foot), so no edge */
+@media (max-width: 960px) {
+  .kit.app.is-split.has-centre-w, .kit.app.is-split.centre-off, .kit.app.is-split.panes-off { grid-template-columns: minmax(0, 1fr); }
+  .kit.app.is-split.centre-off > .main { display: flex; }
+}
+
+/* The big pane (layout 121-176 “任务图、架构图”): the task map's or the architecture's page beside the conversation.
+   Side by side: rail | centre | big pane | the other panes; stacked (big-stack): the big pane over the other panes in
+   one column (two thirds of the height for the big pane, or the dragged share in --big-rows; the line between them is
+   the shell's divider turned); 放大 (big-max): the big pane alone, the whole page. The shell writes the widths for the window
+   (--rail-x, --centre-x, --rest-w); the big pane takes the rest. These rules come after the ones above on purpose. */
+.kit.app.is-split.has-big { grid-template-columns: var(--rail-x) 0 var(--centre-x) 0 minmax(0, 1fr) 0 var(--rest-w); }
+.kit.app.is-split.has-big > .big-pane { grid-column: 5; grid-row: 1; }
+.kit.app.is-split.has-big > .split-handle.for-rest { grid-column: 6; grid-row: 1; }
+.kit.app.is-split.has-big > .panel { grid-column: 7; grid-row: 1; }
+.kit.app.is-split.has-big.no-panel > .split-handle.for-panel { display: block; }
+.kit.app.is-split.has-big.big-stack {
+  grid-template-columns: var(--rail-x) 0 var(--centre-x) 0 minmax(0, 1fr); grid-template-rows: var(--big-rows, minmax(0, 2fr) 0 minmax(0, 1fr));
+}
+.kit.app.is-split.has-big.big-stack > * { grid-row: 1 / -1; }
+.kit.app.is-split.has-big.big-stack > .big-pane { grid-row: 1; }
+.kit.app.is-split.has-big.big-stack > .split-handle.for-stack { grid-column: 5; grid-row: 2; }
+.kit.app.is-split.has-big.big-stack > .panel { grid-column: 5; grid-row: 3; border-left: 1px solid var(--line); border-top: 1px solid var(--line); }
+.kit.app.is-dragging.drag-h { cursor: row-resize; }
+/* the other panes' own 放大 covers the big pane too */
+.kit.app.is-split.has-big.panel-max { grid-template-columns: var(--rail-x) 0 0 0 0 0 minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.kit.app.is-split.has-big.panel-max > .big-pane, .kit.app.is-split.has-big.panel-max > .split-handle.for-rest { display: none; }
+.kit.app.is-split.has-big.panel-max > .panel { grid-column: 7; grid-row: 1; border-top: 0; }
+.kit.app.is-split.has-big.big-max { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.kit.app.is-split.has-big.big-max > :not(.big-pane) { display: none; }
+.kit.app.is-split.has-big.big-max > .big-pane { grid-column: 1; grid-row: 1; border-left: 0; overflow: visible; }
+.big-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: clip; border-left: 1px solid var(--line); container: big / inline-size; }
+.kit.app.has-big:not(.big-max) > .big-pane > .kit { flex: 1 1 auto; height: auto; min-height: 0; }
+/* its bar as the pane's title row: no 返回工作台 at its start */
+.big-pane .is-pane { padding-left: 1rem; }
+
+/* The reading column (polish 121-178 第 5 包, `ReadColumn`): its own width, --read-w (40rem until its edges are
+   dragged), or the centre's, the narrower, in the middle: its margins (44 each side in a centre that was never dragged)
+   shrink with a narrower centre down to none, only the column's own padding inside — filled (ruling W7 as review R-2
+   reads it). It reaches the thread's foot, so its edges do. The composer's column is as wide as the column's text
+   (--col-pad each side, kit `.col` and `.dock`). `.main` is the shell's query container, Goals' too (kit.css). */
+.kit.is-split > .main .col { position: relative; min-height: 100%; max-width: var(--read-w, 40rem); }
+.kit.is-split > .main .dock-col { max-width: calc(var(--read-w, 40rem) - 2 * var(--col-pad)); }
+/* its edges: the shell's divider on the column's sides, above its rows; the line shows on hover. The grab area and the
+   line stay inside the column (its padding): a column as wide as the thread never makes it scroll sideways. A margin
+   ((100cqw - 100%) / 2) narrower than the padding less the 0.5rem grab area moves the edge in by the rest, as far as
+   the text's side and never over it (a row's right-hand 展开 stays whole): the grab area keeps clear of the centre's
+   divider's and the rail's, 1.25rem apart while filled (review R-2) */
+.split-handle.for-read { --edge-in: max(0px, var(--col-pad) - 0.5rem - (100cqw - 100%) / 2);
+  position: absolute; top: 0; bottom: 0; right: var(--edge-in); z-index: 1; }
+.split-handle.for-read::before { left: -0.5rem; }
+.split-handle.for-read::after { left: -2px; }
+.split-handle.for-read.is-start { right: auto; left: var(--edge-in); }
+.split-handle.for-read.is-start::before, .split-handle.for-read.is-start::after { left: 0; }

@@ -1,0 +1,15 @@
+/* The 图例 popover (polish 121-178 package 3): raised like a hover card, but it takes the pointer (怎么读 opens, the
+   text selects) and scrolls when Floating UI caps its height to the room below the bar. Fixed width. */
+.legend-pop { z-index: 20; width: 21rem; max-width: calc(100vw - 1rem); overflow-y: auto; border-radius: 0.5rem; background: var(--raised); box-shadow: var(--shadow-pop), 0 0 0 1px var(--line); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); }
+.lp-body { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.5rem 0.75rem 0.75rem; }
+.lp-head { display: flex; align-items: center; justify-content: space-between; }
+.lp-title { color: var(--text-strong); font-weight: 500; }
+.legend.lp-states { padding-top: 0; }
+/* a sample, then its few words: two columns, the samples never squeezed */
+.lp-rows { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.375rem 0.625rem; align-items: center; color: var(--text-3); }
+.lp-row { display: contents; }
+.lp-sample { display: inline-flex; align-items: center; gap: 0.25rem; }
+.lp-sample > * { flex: none; }
+.lp-read { align-self: flex-start; }
+.lp-text { display: flex; flex-direction: column; gap: 0.375rem; color: var(--text-3); }
+.lp-text > p { margin: 0; }

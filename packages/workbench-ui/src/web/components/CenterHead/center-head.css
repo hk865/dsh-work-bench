@@ -1,0 +1,20 @@
+/* The head's secondary controls sit among the head's own items while the centre is wide; a centre of 32rem or less
+   (`.main` is the query container) folds them into … and keeps 返回工作台 and the panel button outside (polish 121-178
+   rule 4: a narrow place is judged by its container, not the window). */
+/* Only one thing gives way (polish 121-178 rule 1): the title, or with `gives-subs` the quiet words (the later first),
+   then the title last, so a long title never pushes the controls out (as `.lv-headbar`). */
+.head.ch > .head-sub { flex-shrink: 0; }
+.head.ch.gives-subs > .head-title { flex-shrink: 0.01; }
+.head.ch.gives-subs > .head-sub { flex-shrink: 100; }
+.head.ch.gives-subs > .head-sub + .head-sub { flex-shrink: 600; }
+/* a head whose title gives way drops its quiet words one by one under 540px and 460px of centre, so the Goal's name
+   keeps the room (the quiet words are the same on every page) */
+@container (max-width: 33.75rem) { .head.ch:not(.gives-subs) > .head-title + .head-sub { display: none; } }
+@container (max-width: 28.75rem) { .head.ch:not(.gives-subs) > .head-sub + .head-sub { display: none; } }
+.head > .head-2nd { display: contents; }
+.head-2nd > :where(:not(.sp)) { flex: none; }
+.head > .head-more { display: none; margin-left: auto; }
+@container (max-width: 32rem) {
+  .head > .head-2nd { display: none; }
+  .head > .head-more { display: inline-flex; }
+}

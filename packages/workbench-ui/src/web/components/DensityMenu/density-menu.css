@@ -1,0 +1,5 @@
+/* A level's hint and the tick kept in its place on the rows that are not chosen (Chain's menu; the other pages draw
+   the tick only on the chosen row). */
+.menu-item .mi-hint { margin-left: auto; font-size: 0.75rem; color: var(--text-3); }
+.menu-item .mi-hint + .ck { margin-left: 0.5rem; }
+.menu-item .ck.off { visibility: hidden; }

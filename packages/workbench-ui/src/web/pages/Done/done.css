@@ -1,0 +1,52 @@
+/* The Done board's own rules (Done.dc.html:16-117), each under :where([data-page="done"]) (ruling 14). The rail's rules
+   (Done:84-93) are kit §18 now and the task thumbnail's (Done:95-112) are in styles/shared.css; 部分接受's pick list
+   (Done:58-69) is only drawn by the sample, so it is not here. */
+/* the delivery: one surface, five folded sections, rows not cards */
+:where([data-page="done"]) .plan.dv { gap: 2px; padding: 0.75rem 0.5rem 0.5rem; scroll-margin-top: 1rem; }
+:where([data-page="done"]) .dv .plan-head { padding: 0 0.5rem 0.5rem; }
+:where([data-page="done"]) .dv-sh { display: flex; align-items: center; gap: 0.5rem; width: 100%; height: 2.125rem; padding: 0 0.5rem; border-radius: 0.375rem; color: var(--text-2); text-align: left; }
+:where([data-page="done"]) .dv-sh:hover { background: var(--hover); }
+:where([data-page="done"]) .dv-sh > .chev, :where([data-page="done"]) .dv-row > .chev { color: var(--text-3); }
+:where([data-page="done"]) .dv-nm { color: var(--text); white-space: nowrap; }
+:where([data-page="done"]) .dv-sh.is-open .dv-nm { color: var(--text-strong); }
+:where([data-page="done"]) .dv-sum { margin-left: auto; display: inline-flex; align-items: center; gap: 0.5rem; min-width: 0; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
+:where([data-page="done"]) .dv-body { display: flex; flex-direction: column; padding: 2px 0 0.625rem 1.375rem; }
+:where([data-page="done"]) .dv-row { display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: 1.875rem; padding: 0.25rem 0.5rem; border-radius: 0.3125rem; color: var(--text-2); text-align: left; }
+:where([data-page="done"]) .dv-row:hover { background: var(--hover); color: var(--text); }
+:where([data-page="done"]) .dv-row.is-open { color: var(--text-strong); }
+:where([data-page="done"]) .dv-main { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:where([data-page="done"]) .dv-ev { flex: none; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+:where([data-page="done"]) .dv-path { margin-left: 0.5rem; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-3); }
+:where([data-page="done"]) .dv-cnt { flex: none; font-size: 0.75rem; color: var(--text-3); white-space: nowrap; }
+:where([data-page="done"]) .dv-diff { flex: none; min-width: 5.75rem; text-align: right; font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+:where([data-page="done"]) .dv-files { display: flex; flex-direction: column; padding: 0 0 0.375rem 1.25rem; }
+:where([data-page="done"]) .dv-frow { min-height: 1.625rem; padding-top: 2px; padding-bottom: 2px; }
+:where([data-page="done"]) .dv-fname { font-family: var(--font-mono); font-size: 0.75rem; }
+:where([data-page="done"]) .dv-more { display: flex; flex-direction: column; gap: 0.5rem; margin: 2px 0.5rem 0.625rem 1.75rem; }
+:where([data-page="done"]) .dv-fmore { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; margin: 0 0.5rem 0.5rem 0.5rem; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+/* shelved squares are flat --grey-faded, which vanishes on --surface: give them a hairline inside the delivery */
+:where([data-page="done"]) .plan.dv .sq.s-deferred, :where([data-page="done"]) .plan.dv .sq.s-cancelled { box-shadow: inset 0 0 0 1px var(--line-2); }
+:where([data-page="done"]) .dv-kv { display: grid; grid-template-columns: 3.25rem minmax(0, 1fr); gap: 0.25rem 0.75rem; margin: 0; font-size: 0.75rem; line-height: 1.125rem; }
+:where([data-page="done"]) .dv-kv.wide { grid-template-columns: 4.75rem minmax(0, 1fr); gap: 0.75rem 0.75rem; padding: 0.375rem 0.5rem 0; }
+:where([data-page="done"]) .dv-kv dt { color: var(--text-3); }
+:where([data-page="done"]) .dv-kv dd { margin: 0; min-width: 0; color: var(--text-2); }
+:where([data-page="done"]) .dv-kv dd .d-items { margin-top: 0.375rem; }
+:where([data-page="done"]) .dv-lines { display: flex; flex-direction: column; }
+/* one check of a requirement: its command (Code) and its results by round, under each other (polish.md: 每条检查各写各的结果) */
+:where([data-page="done"]) .dv-check { display: flex; flex-direction: column; gap: 0.25rem; }
+:where([data-page="done"]) .dv-check + .dv-check { margin-top: 0.5rem; }
+:where([data-page="done"]) .dv-acts { display: flex; gap: 1rem; font-size: 0.75rem; }
+:where([data-page="done"]) .dv-note { padding: 0.375rem 0.5rem 0; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); text-wrap: pretty; }
+/* usage: a ledger drawn as a grid; two columns, the role and its tokens (requests and time were never connected, ruling 9) */
+:where([data-page="done"]) .dv-use { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1.75rem; margin: 0.25rem 0.5rem 0; font-size: 0.75rem; line-height: 1.125rem; }
+:where([data-page="done"]) .dv-ur { display: contents; }
+:where([data-page="done"]) .dv-ur > span { padding: 0.4375rem 0; border-bottom: 1px solid var(--line); color: var(--text-2); white-space: nowrap; }
+:where([data-page="done"]) .dv-ur > .h { padding: 0 0 0.5rem; color: var(--text-3); }
+:where([data-page="done"]) .dv-ur > .r { text-align: right; font-variant-numeric: tabular-nums; }
+:where([data-page="done"]) .dv-ur.tot > span { color: var(--text); border-bottom: 0; }
+/* the delivery card: one line per choice, in the order of the buttons */
+:where([data-page="done"]) .dc-line.dv-choices { white-space: pre-line; }
+:where([data-page="done"]) .pnote .link { font-size: 0.75rem; }
+/* the thumbnail is never squeezed below the tree by 图例; a tree that does not pan is not clipped (Done:113-117) */
+:where([data-page="done"]) .pbody > .tp-view.is-pan { flex: 0 0 auto; max-height: 100%; }
+:where([data-page="done"]) .pbody > .tp-view.is-pan:not(.can-pan) { overflow: visible; }

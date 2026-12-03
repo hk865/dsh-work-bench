@@ -1,0 +1,47 @@
+/* The text parts (polish.md “文字件”). Frozen design: bold is 500 + --text-strong (layers by grey, DESIGN.md:130); code
+   and ids are never filled chips (DESIGN.md:644), so inline code is the mono face alone and a block has a hairline,
+   which shows on the page ground and on a --surface card alike; no new font sizes, colours only from the tokens. */
+.md { min-width: 0; overflow-wrap: break-word; white-space: normal; }
+.md > * + * { margin-top: 0.5rem; }
+.md p, .md ul, .md ol, .md blockquote { margin: 0; }
+.md ul, .md ol { padding-left: 1.25rem; }
+.md li > ul, .md li > ol { margin-top: 0.125rem; }
+.md strong, .md .md-h { font-weight: 500; color: var(--text-strong); }
+.md :not(pre) > code { font-family: var(--font-mono); }
+.md blockquote { padding-left: 0.75rem; color: var(--text-2); }
+.md hr { height: 0; margin: 0.75rem 0; border: 0; border-top: 1px solid var(--line); }
+.md-image { color: var(--text-3); }
+.md-table { overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 0.75rem; line-height: 1.125rem; }
+.md th, .md td { padding: 0.25rem 0.5rem; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.md th { font-weight: 500; color: var(--text-strong); }
+.md-inline code { font-family: var(--font-mono); }
+.md-inline strong { font-weight: 500; color: var(--text-strong); }
+
+.code-box { min-width: 0; border: 1px solid var(--line); border-radius: 0.375rem; }
+.code-box pre { margin: 0; padding: 0.375rem 0.625rem; overflow-x: auto; font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); white-space: pre; }
+.code-box pre code { font: inherit; color: inherit; }
+.code-box.is-wrap pre, .code-box.is-cmd pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-box.is-cmd { display: flex; align-items: flex-start; }
+.code-box.is-cmd pre { flex: 1 1 auto; min-width: 0; }
+/* a folded command shows three lines however it wraps (one long line in a narrow card too); 展开 shows all */
+.code-box.is-cmd:not(.is-open) pre code { display: block; /* three lines of 1.125rem; the box keeps its padding */ max-height: 3.375rem; overflow: hidden; }
+.code-bar, .code-acts { display: flex; flex: none; align-items: center; gap: 0.75rem; font-size: 0.75rem; }
+.code-bar { justify-content: flex-end; padding: 0.125rem 0.625rem; border-bottom: 1px solid var(--line); }
+.code-acts { padding: 0.375rem 0.625rem 0 0; }
+.code-lang { margin-right: auto; font-family: var(--font-mono); color: var(--text-3); }
+
+.so { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.so-tag { margin: 0; font-size: 0.75rem; color: var(--text-3); }
+.so-list { margin: 0; padding-left: 1.25rem; font-size: 0.875rem; line-height: 1.5rem; color: var(--text); }
+/* the summary takes its place's size: a delivery's details row, an answer's body */
+.so-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.375rem 0.75rem; margin: 0; font-size: inherit; line-height: inherit; }
+.so-kv dt { color: var(--text-3); }
+.so-kv dd { min-width: 0; margin: 0; }
+.so-full > summary { width: fit-content; cursor: pointer; font-size: 0.75rem; color: var(--text-3); }
+.so-full > pre { max-height: 22.5rem; margin: 0.375rem 0 0; padding: 0.375rem 0.625rem; overflow: auto; border: 1px solid var(--line); border-radius: 0.375rem;
+  font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.125rem; color: var(--text-2); }
+
+/* a long field folded to its first lines (`Fold`, lines of 1.125rem): the rest is clipped, never scrolled */
+.fold:not(.is-open) { max-height: calc(var(--fold-lines) * 1.125rem); overflow: clip; }
+.fold-more { align-self: flex-start; font-size: 0.75rem; }

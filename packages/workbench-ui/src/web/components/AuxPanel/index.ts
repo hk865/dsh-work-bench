@@ -1,0 +1,10 @@
+export { AuxPanel } from './AuxPanel.js';
+export { AuxPanelContainer, type AuxPanelContainerProps, type AuxQuotes, type AuxTabContent } from './AuxPanelContainer.js';
+export { AuxTabStrip, type AuxTabStripProps } from './AuxTabStrip.js';
+export { CommandRow, CommandsTab } from './CommandsTab.js';
+export { DiffTab, type DiffTabProps } from './DiffTab.js';
+export { FilePage, type FilePageProps, type FileQuote, type FileWriteState } from './FilePage.js';
+export { FilesTab, type FilesTabProps } from './FilesTab.js';
+export { useWorkspaceChanges, type WorkspaceChanges } from './queries.js';
+export { useAuxState, type AuxState } from './useAuxState.js';
+export type { AuxNodePage, AuxTabKey } from './views.js';

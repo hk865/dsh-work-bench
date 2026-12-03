@@ -1,0 +1,7 @@
+/* The autonomy menu in a page head (Main's board rules): it opens from the button's left edge, each row is the level
+   over what it does, and a row that cannot be chosen now is faded. */
+.head .menu.at-left { left: 0; right: auto; width: min(18.75rem, 85vw); }
+.head .menu-item.two { height: auto; flex-direction: column; align-items: flex-start; gap: 2px; padding: 0.375rem 0.5rem; white-space: normal; text-align: left; }
+.head .mi-t { display: inline-flex; align-items: center; gap: 0.375rem; }
+.head .mi-d { color: var(--text-3); font-size: 0.75rem; }
+.head .menu-item[aria-disabled="true"] { opacity: .55; }

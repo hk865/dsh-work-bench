@@ -1,0 +1,16 @@
+# src/web/components/Rail/：左栏
+
+六个有左栏的页（main、plan、decide、done、member、chain）共用的左栏（共用组件规格 §2）。放在 `AppShell` 的 `<nav class="rail">` 里，跟着外框的左栏状态画：展开、图标边条或不画（布局决定 121-176；快捷键 `Ctrl+\` 登记在 [Help/keys.ts](../Help/README.md)，按键在 [AppShell](../AppShell/README.md)）。一个东西一个图标（决定 121-178 第 5 包）：展开的左栏里“需要你决定”“请知悉”行首、目标和工作线的分组名前，是边条上同一个图标；暖色只给要你处理的。
+
+| 文件 | 负责什么 |
+| --- | --- |
+| `rail-view.ts` | 纯函数 `railViewOf(nav, 选项)`：从 `adaptNav` 的 `NavData` 出左栏各行。点了做什么由页面给（`pickGoal`、`pickLine`、`openInbox`），没给的行是链接（主对话那一行在 Main、Plan 以外链到主对话，Chain 的秘书线也链到主对话；Member 的目标行是静的；Plan 给 `ownGoal`：本页的目标是静的亮行，开着线时是回主对话的按钮，未来目标是静的，其余链到 Main；`decideCount` 让“需要你决定”只数本目标的卡；目标行只有自己的一行设置，不列请知悉，决定 121-178 第 4 包）。线的卡统一用 `railCardOf` 的四行（负责、正在做或原因、最近一步、叫醒）；行上的词是两段词 `railWord`；线行的 `waits` 是“等你决定”（`attention` 是 decide，已归档的不算），边条数它；状态字的颜色 `lineTxOf`（关注按 `NavLine.attention` 的码判断，不比字）；Main 的“只在点了才重排” `keptLineOrder`。`linkGoalId`：左栏去别页的链接（秘书（主对话）、线的成员页、收件箱去 Main）带的目标，默认是 `goalId`；Decide 的 `goalId` 是队列筛选，所以给导航选中的目标（原 boot `linksGoal`）。 |
+| `queries.ts` | 导航读 `readNav`（照 boot.ts `readNav` 搬来；翻页的读最多 1000 页，同 boot：按目标找工作区（`scopeOfGoal`，设置页也用它定项目），没给目标时选第一个没结束的；目标列表、线、参谋队列、收件计数并行读）；`useNav`/`useNavData`：每页每个目标一个组合查询，左栏、目标栏、自治档菜单共用；`useArchivedLines`：已归档的线，只在展开时读（不重读 `lines/list`）。 |
+| `RailContainer.tsx` | 连上数据的左栏：项目名读 bootstrap（裁定 11），“设置”带这一页的查询和它的路由（`from` 取地址的 `pathname`：大窗格开着时是 `tasks`、`architecture`，设置页回到那里），已归档展开时才挂读取器，`keepOrder` 给 Main 用；`navGoalId` 是导航读用的目标，不给时就是 `goalId`（需要你决定页的 `goalId` 是筛选，看全部目标时为空，导航照旧按地址的 `goal` 读那个工作区）。读到之前只画项目名和底栏（边条只有展开、隐藏和设置）；前后是同一个 `Rail`，它自己的状态不丢。 |
+| `Rail.tsx` | `Rail`（整栏）和 `RailProject`。在外框里：展开时项目名右边一个“收起左栏”（收成图标边条）；中栏收起而左栏展开时，项目名下面一行“主对话已收起”（各页按自己的名字），点一下回来；边条上的目标、工作线图标把左栏展开并落到那一节（`data-sec`：`inbox`、`goals`、`lines`），那一节滚进来，当前行（没有就第一行）拿到焦点。 |
+| `RailStrip.tsx`、`rail-strip.css` | 图标边条（44px；按钮和角标的样子是和右边条共用的 `Strip/`）：顶上“展开左栏”，左栏选的是边条时还有“隐藏左栏”（左栏本来就隐藏、只因中栏收起才是边条时不画；≤960px 一栏排时也不画，那里隐藏照展开画）；一列图标带数量角标——收起的中栏（有时，名字是“…已收起”，如“主对话已收起”；需要你决定页的中栏收起时不另画，并进“需要你决定”那颗：点它恢复中栏，角标照旧是要决定的数，lead 12-02）、需要你决定、请知悉、目标、工作线；最下面是 ? （快捷键和说明）和设置。数字全取自左栏自己的行（不另读），角标只数要你处理的和新的（决定 121-178 第 5 包，用户 12-03）：需要你决定、请知悉是那一行的数（至少 n 写 `n+`，读不到写 `?`，0 不画；请知悉是没读的），目标是有要你决定的卡的目标数，工作线是等你决定的线数，没有就不画；总数写在悬停提示里（“目标：6 个，1 个有要你决定的事”），这两颗的名字说清数的是什么（“目标，1 个有要你决定的事”）。要你处理的（需要你决定、目标、工作线、有卡等着的收起中栏）角标用 kit 的“要决定”黄，请知悉灰。需要你决定、请知悉照左栏那一行做（在本页打开第一张卡，或去有它的页；Main 没有那一行时展开左栏）。每颗图标的名字是它的提示（`Tip`，开在图标右边，提示里带快捷键）。 |
+| `RailInbox.tsx`、`RailGoals.tsx`、`RailLines.tsx`、`RailLineRow.tsx`、`RailFoot.tsx` | 各段。`RailInbox` 的行首是 `decide`、`notice` 图标（需要你决定有数时暖色，请知悉灰）；`RailGoals` 一个目标有要你决定的卡时，数字用暖色（`.row-meta.is-warm`；只认目标行的 `waits`，即已知的卡数大于 0，队列读不全时的“至少 0”“暂时读不到”是灰的，边条“目标”那颗也只数 `waits`）；底栏是设置、?、主题。`RailLines` 有两种样子：`list`（名字后面跟词，已归档名单在折叠行下面的框里）和 `twoLine`（词在名字下面，已归档的线跟在折叠行后面）。悬停卡一次只开一张，打开时在 `.rail` 里量朝上朝下。 |
+| `RailTarget.tsx` | `RailRowControl`：一行是按钮还是路由链接，内容一样；按钮（在本页中栏打开东西）先把收起的中栏带回来；`label` 给只有图标和数字的控件（边条）；`Tip` 放在它身上的悬停、聚焦和 `ref` 照传给按钮或链接。 |
+| `index.ts` | 对外导出：`Rail`、`RailContainer`、`readNav`、`useNav`、`useNavData`、`railViewOf` 和类型。 |
+
+页面怎么用：`<AppShell rail={<RailContainer page="main" goalId={…} currentLineId={…} pickGoal={…} pickLine={…} openInbox={…} keepOrder />} …/>`。成员页另给 `lineName`（开着的线的行名：执行者前缀 + 模块，Member:2866-2868）和 `cardRows`（线卡第五行“建它的”，`role-lines/read`）。
