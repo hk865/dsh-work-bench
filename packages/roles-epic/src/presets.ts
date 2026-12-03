@@ -60,7 +60,7 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     description: 'Decomposes large engineering goals into an Epic DAG with explicit module interface contracts.',
     order: 93,
     roleKind: 'advisor',
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record'],
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record', 'epic_plan'],
     hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
     defaultContextSlices: ['architecture_summary', 'stale_knowledge', 'domain_knowledge', 'project_memory'],

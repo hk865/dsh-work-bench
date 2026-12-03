@@ -11,11 +11,20 @@ import {
   type WorkbenchSqlStore,
 } from '@dsh-workbench/workbench-graph';
 import {
+  createDshWorkerLauncher,
+  EpicDispatcher,
+  type DispatchRunnableResult,
+  type EpicLifecycleEvent,
+} from './dispatcher.js';
+import {
+  detectClaimOverlaps,
   EpicDagService,
+  type ClaimOverlapWarning,
   type CreateEpicInput,
   type EpicDagNode,
   type EpicNodeStatus,
   type EpicRecord,
+  type ReviseEpicInput,
 } from './epic-service.js';
 import {
   askReadOnly,
@@ -39,33 +48,57 @@ import {
   WORKBENCH_ROLE_SKILLS,
   type DshSkillsRegistryLike,
 } from './role-skills.js';
+import {
+  createAdvisorEpicTools,
+  type AdvisorToolDefinition,
+  type AdvisorToolRunContext,
+} from './tools.js';
 
 export const name = 'dsh-workbench-roles-epic';
 
 export const Config = s.object({
   defaultPlanOnly: s.boolean().default(true)
     .description('Default Epic DAG creation mode requiring explicit confirmation before worker execution.'),
+  maxConcurrency: s.number().default(2)
+    .description('Maximum concurrent active nodes dispatched per Epic when no module/path claim overlaps exist.'),
+  defaultWorkspaceRoot: s.string()
+    .description('Fallback workspace root when Advisor session cwd is unavailable.'),
   dbPath: s.string()
     .description('Fallback SQLite path when workbenchGraph and orchestrator.store are unavailable (defaults to :memory:).'),
 });
 
 export interface RolesEpicConfig {
   defaultPlanOnly?: boolean;
+  maxConcurrency?: number;
+  defaultWorkspaceRoot?: string;
   dbPath?: string;
 }
 
 export interface RolesEpicService {
   readonly defaultPlanOnly: boolean;
   readonly epics: EpicDagService;
+  readonly dispatcher: EpicDispatcher;
   readonly presets: readonly WorkbenchRolePreset[];
   createEpic(input: CreateEpicInput): EpicRecord;
+  reviseEpic(epicId: string, input: ReviseEpicInput): EpicRecord;
   confirmEpic(epicId: string): EpicRecord;
+  confirmAndDispatch(epicId: string, opts?: { workspaceRoot?: string; signal?: AbortSignal }): Promise<{
+    epic: EpicRecord;
+    dispatch: DispatchRunnableResult;
+  }>;
   updateNodeStatus(epicId: string, nodeId: string, status: EpicNodeStatus, ticketId?: string | null): EpicRecord;
   getRunnableNodes(epicId: string): EpicDagNode[];
   getReadyNodes(epicId: string): EpicDagNode[];
   getEpic(epicId: string): EpicRecord | null;
   listEpics(repoKey?: string): EpicRecord[];
   cancelEpic(epicId: string): EpicRecord;
+  findNodesByModuleOrPath(
+    repoKey: string,
+    query: { moduleId?: string; path?: string; includeCompleted?: boolean },
+  ): Array<{ epicId: string; epicTitle: string; node: EpicDagNode }>;
+  findNodeBySession(sessionId: string, repoKey?: string): { epicId: string; epicTitle: string; node: EpicDagNode } | null;
+  detectClaimOverlaps(nodes: readonly EpicDagNode[]): ClaimOverlapWarning[];
+  onEpicEvent(listener: (event: EpicLifecycleEvent) => void): () => void;
   askReadOnly(input: AskReadOnlyInput): Promise<AskReadOnlyResult>;
   interveneSafepoint(input: InterveneSafepointInput): Promise<InterveneSafepointResult>;
   registerPresets(): Promise<RegisterPresetsResult>;
@@ -86,6 +119,7 @@ interface AgentLikeForRoles {
   };
   ctx?: {
     tools?: {
+      register?: (tool: AdvisorToolDefinition) => (() => void) | void;
       restrict?: (restriction: { allow?: readonly string[]; deny?: readonly string[] }) => unknown;
     };
     skills?: DshSkillsRegistryLike;
@@ -177,18 +211,44 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   }
 
   const epicService = new EpicDagService(store);
+  const dispatcher = new EpicDispatcher(epicService, {
+    launcher: createDshWorkerLauncher(ctxLike),
+    maxConcurrency: config.maxConcurrency ?? 2,
+  });
   const defaultPlanOnly = config.defaultPlanOnly ?? true;
 
   const service: RolesEpicService = {
     defaultPlanOnly,
     epics: epicService,
+    dispatcher,
     presets: WORKBENCH_ROLE_PRESETS,
-    createEpic: input =>
-      epicService.createEpic({
+    createEpic: input => {
+      const created = epicService.createEpic({
         ...input,
         mode: input.mode ?? (defaultPlanOnly ? 'plan_only' : 'execute'),
-      }),
-    confirmEpic: epicId => epicService.confirmEpic(epicId),
+      });
+      dispatcher.emitEvent({ type: 'epic_created', epicId: created.id, status: created.status });
+      return created;
+    },
+    reviseEpic: (epicId, input) => {
+      const revised = epicService.reviseEpic(epicId, input);
+      dispatcher.emitEvent({ type: 'epic_revised', epicId: revised.id, revision: revised.revision ?? 1 });
+      return revised;
+    },
+    confirmEpic: epicId => {
+      const confirmed = epicService.confirmEpic(epicId);
+      dispatcher.emitEvent({ type: 'epic_confirmed', epicId: confirmed.id });
+      return confirmed;
+    },
+    confirmAndDispatch: async (epicId, opts) => {
+      const epic = epicService.confirmEpic(epicId);
+      dispatcher.emitEvent({ type: 'epic_confirmed', epicId: epic.id });
+      const dispatch = await dispatcher.dispatchRunnable(epic.id, {
+        ...(opts?.workspaceRoot ? { workspaceRoot: opts.workspaceRoot } : config.defaultWorkspaceRoot ? { workspaceRoot: config.defaultWorkspaceRoot } : {}),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      });
+      return { epic: epicService.getEpic(epic.id) ?? epic, dispatch };
+    },
     updateNodeStatus: (epicId, nodeId, status, ticketId) =>
       epicService.updateNodeStatus(epicId, nodeId, status, ticketId),
     getRunnableNodes: epicId => epicService.getRunnableNodes(epicId),
@@ -196,10 +256,25 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     getEpic: epicId => epicService.getEpic(epicId),
     listEpics: repoKey => epicService.listEpics(repoKey),
     cancelEpic: epicId => epicService.cancelEpic(epicId),
+    findNodesByModuleOrPath: (repoKey, query) => epicService.findNodesByModuleOrPath(repoKey, query),
+    findNodeBySession: (sessionId, repoKey) => epicService.findNodeBySession(sessionId, repoKey),
+    detectClaimOverlaps,
+    onEpicEvent: listener => dispatcher.onEvent(listener),
     askReadOnly: input => askReadOnly(ctxLike, input),
     interveneSafepoint: input => interveneSafepoint(ctxLike, input),
     registerPresets: () => registerWorkbenchPresets(ctxLike),
   };
+
+  // 若 sessionController 在 roles-epic 之后异步就绪，则自动补挂默认 Worker 派发器。
+  (ctx as unknown as { inject?: (deps: string[], callback: (child: Context) => void) => void }).inject?.(
+    ['sessionController'],
+    childCtx => {
+      const launcher = createDshWorkerLauncher(childCtx as unknown as StructuralContextLike);
+      if (launcher) {
+        dispatcher.setLauncher(launcher);
+      }
+    },
+  );
 
   const reflect = (ctx as unknown as { reflect: { provide(key: string, val: unknown): void } }).reflect;
   reflect.provide('rolesEpic', service);
@@ -236,6 +311,22 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     const preset = findWorkbenchRolePreset(agent.preset);
     if (preset) {
       attachedAgents.add(agent);
+      // 仅对 Advisor 注册 `epic_plan` 聚合工具，先注册工具再应用 allowTools 白名单。
+      if (preset.roleKind === 'advisor' && typeof agent.ctx.tools?.register === 'function') {
+        const advisorTools = createAdvisorEpicTools(
+          epicService,
+          (exec: AdvisorToolRunContext) =>
+            resolveStrictAgentWorkspaceRoot(ctxLike, (exec.agent ?? agent) as AgentLikeForRoles)
+            ?? config.defaultWorkspaceRoot
+            ?? process.cwd(),
+        );
+        for (const tool of advisorTools) {
+          const disposeTool = agent.ctx.tools.register(tool);
+          if (typeof disposeTool === 'function') {
+            syncDisposers.push(disposeTool);
+          }
+        }
+      }
       agent.ctx.tools?.restrict?.({ allow: [...preset.allowTools] });
       agent.ctx.systemPrompt?.section?.({
         name: 'dsh-workbench-role',
@@ -335,3 +426,5 @@ export * from './presets.js';
 export * from './role-skills.js';
 export * from './epic-service.js';
 export * from './interaction.js';
+export * from './tools.js';
+export * from './dispatcher.js';

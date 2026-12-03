@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 export const READONLY_ASK_TOOLS = [
   'read',
   'glob',
@@ -40,9 +42,20 @@ export interface AgentsRegistryLike {
   get?: (agentId: string) => AgentScopeLike | undefined;
 }
 
+export interface DshSessionPromptRequestLike {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly mode: 'queue' | 'steer';
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[];
+}
+
 export interface SessionControllerLike {
   resolveAgent?: (sessionId: string) => Promise<{ agent?: AgentScopeLike } | undefined>;
-  prompt?: (agentId: string, instruction: string, mode?: 'steer' | 'queue' | 'followup') => Promise<unknown> | unknown;
+  create?: (request: { cwd?: string; sessionId?: string; agentPreset?: string }) => Promise<{ sessionId: string }>;
+  prompt?: {
+    (request: DshSessionPromptRequestLike, signal: AbortSignal): Promise<unknown> | unknown;
+    (agentId: string, instruction: string, mode?: 'steer' | 'queue' | 'followup'): Promise<unknown> | unknown;
+  };
 }
 
 export interface AskReadOnlyInput {
@@ -253,7 +266,23 @@ export async function interveneSafepoint(
 
   let steered = false;
   if (typeof controller?.prompt === 'function') {
-    await controller.prompt(input.agentId, input.instruction, 'steer');
+    // 兼容真实 DSH `SessionController.prompt(request, signal)` 与单测三参桩函数。
+    const useDshSignature =
+      typeof controller.create === 'function' || controller.prompt.length === 2;
+    if (useDshSignature) {
+      const abortCtrl = new AbortController();
+      await controller.prompt(
+        {
+          requestId: `req_${randomUUID().slice(0, 12)}`,
+          sessionId: input.agentId,
+          mode: 'steer',
+          content: [{ type: 'text', text: input.instruction }],
+        },
+        abortCtrl.signal,
+      );
+    } else {
+      await controller.prompt(input.agentId, input.instruction, 'steer');
+    }
     steered = true;
   }
 

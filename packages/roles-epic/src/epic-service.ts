@@ -2,21 +2,66 @@ import { randomUUID } from 'node:crypto';
 import {
   createStandaloneSqlStore,
   ensureWorkbenchSchema,
+  type RoleKind,
   type WorkbenchSqlStore,
 } from '@dsh-workbench/workbench-graph';
 
 export type EpicStatus = 'draft' | 'awaiting_confirm' | 'active' | 'done' | 'cancelled';
 export type EpicMode = 'plan_only' | 'execute';
 export type EpicNodeStatus = 'pending' | 'ready' | 'active' | 'done' | 'failed' | 'blocked';
+export type EpicNodeRunOutcome = 'passed' | 'retry' | 'failed' | 'escalated' | 'cancelled';
+
+/** Epic 阶段定义：支持将长程 DAG 分组为有序阶段（Phase）。 */
+export interface EpicPhase {
+  id: string;
+  title: string;
+  order: number;
+  description?: string;
+}
+
+/** 单次任务节点执行尝试记录：绑定会话、工作线、架构快照、门禁流水与真实起止时间戳。 */
+export interface EpicNodeRun {
+  runId: string;
+  attempt: number;
+  sessionId: string | null;
+  lineRef?: string;
+  commitOid?: string | null;
+  archSnapshotId?: string | null;
+  gateRunId?: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  status: 'running' | EpicNodeRunOutcome;
+  summary?: string;
+}
+
+/** 计划修订摘要：记录每次变更受影响的节点范围，便于 Plan/Decide 展示改动影响。 */
+export interface EpicRevisionRecord {
+  revision: number;
+  reason: string;
+  updatedAt: string;
+  addedNodes: string[];
+  modifiedNodes: string[];
+  removedNodes: string[];
+}
 
 export interface EpicNodeInput {
   id: string;
   title: string;
   description?: string;
   moduleId?: string;
+  phaseId?: string;
+  batchId?: string;
+  claimPaths?: readonly string[];
+  assigneeRole?: RoleKind;
   dependsOn?: readonly string[];
   status?: EpicNodeStatus;
   ticketId?: string | null;
+  sessionId?: string | null;
+  lineRef?: string;
+  workspaceRoot?: string;
+  archSnapshotId?: string | null;
+  acceptanceCriteria?: readonly string[];
+  attempts?: readonly EpicNodeRun[];
 }
 
 export interface EpicDagNode {
@@ -24,9 +69,19 @@ export interface EpicDagNode {
   title: string;
   description?: string;
   moduleId?: string;
+  phaseId?: string;
+  batchId?: string;
+  claimPaths?: string[];
+  assigneeRole?: RoleKind;
   dependsOn: string[];
   status: EpicNodeStatus;
   ticketId: string | null;
+  sessionId?: string | null;
+  lineRef?: string;
+  workspaceRoot?: string;
+  archSnapshotId?: string | null;
+  acceptanceCriteria?: string[];
+  attempts?: EpicNodeRun[];
 }
 
 export interface EpicContract {
@@ -39,10 +94,52 @@ export interface EpicContract {
 export interface CreateEpicInput {
   repoKey: string;
   title: string;
+  objective?: string;
+  acceptanceCriteria?: readonly string[];
+  lineRef?: string;
+  baseCommitOid?: string | null;
+  baseArchSnapshotId?: string | null;
   rootTicketId?: string | null;
+  phases?: readonly EpicPhase[];
   nodes: readonly EpicNodeInput[];
   contracts?: readonly EpicContract[];
   mode?: EpicMode;
+}
+
+export interface ReviseEpicInput {
+  title?: string;
+  objective?: string;
+  acceptanceCriteria?: readonly string[];
+  phases?: readonly EpicPhase[];
+  nodes?: readonly EpicNodeInput[];
+  contracts?: readonly EpicContract[];
+  reason: string;
+}
+
+export interface StartNodeAttemptInput {
+  runId?: string;
+  sessionId: string | null;
+  ticketId?: string | null;
+  lineRef?: string;
+  workspaceRoot?: string;
+  commitOid?: string | null;
+  archSnapshotId?: string | null;
+  assigneeRole?: RoleKind;
+}
+
+export interface FinishNodeAttemptInput {
+  outcome: EpicNodeRunOutcome;
+  gateRunId?: string | null;
+  commitOid?: string | null;
+  archSnapshotId?: string | null;
+  summary?: string;
+}
+
+export interface ClaimOverlapWarning {
+  nodeA: string;
+  nodeB: string;
+  reason: 'same_module_unserialized' | 'overlapping_claim_path';
+  target: string;
 }
 
 export interface EpicRecord {
@@ -50,12 +147,34 @@ export interface EpicRecord {
   repoKey: string;
   rootTicketId: string | null;
   title: string;
+  objective?: string;
+  acceptanceCriteria?: string[];
+  lineRef?: string;
+  baseCommitOid?: string | null;
+  baseArchSnapshotId?: string | null;
   status: EpicStatus;
   mode: EpicMode;
+  phases?: EpicPhase[];
   nodes: EpicDagNode[];
   contracts: EpicContract[];
+  revision?: number;
+  revisions?: EpicRevisionRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+/** 保持 `workbench_epics.dag_json` 零表结构变更的前向兼容封装格式。 */
+interface StoredDagEnvelopeV2 {
+  version: 2;
+  objective?: string;
+  acceptanceCriteria?: string[];
+  lineRef?: string;
+  baseCommitOid?: string | null;
+  baseArchSnapshotId?: string | null;
+  phases?: EpicPhase[];
+  nodes: EpicDagNode[];
+  revision?: number;
+  revisions?: EpicRevisionRecord[];
 }
 
 interface RawEpicRow {
@@ -80,11 +199,45 @@ const VALID_NODE_STATUSES = new Set<EpicNodeStatus>([
   'blocked',
 ]);
 
-function validateDag(rawNodes: readonly EpicNodeInput[]): EpicDagNode[] {
+function normalizePathsList(paths: readonly string[] | undefined): string[] | undefined {
+  if (!paths || paths.length === 0) return undefined;
+  const cleaned = paths
+    .map(p => p.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, ''))
+    .filter(Boolean);
+  return cleaned.length > 0 ? [...new Set(cleaned)] : undefined;
+}
+
+function validatePhases(rawPhases: readonly EpicPhase[] | undefined): EpicPhase[] | undefined {
+  if (!rawPhases || rawPhases.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: EpicPhase[] = [];
+  for (const raw of rawPhases) {
+    const id = raw.id?.trim();
+    const title = raw.title?.trim();
+    if (!id) throw new Error('Epic phase id must be a non-empty string');
+    if (!title) throw new Error(`Epic phase "${id}" must have a non-empty title`);
+    if (seen.has(id)) throw new Error(`Duplicate epic phase id: ${id}`);
+    seen.add(id);
+    out.push({
+      id,
+      title,
+      order: Number.isFinite(raw.order) ? raw.order : out.length,
+      ...(raw.description !== undefined ? { description: raw.description } : {}),
+    });
+  }
+  out.sort((a, b) => a.order - b.order);
+  return out;
+}
+
+function validateDag(
+  rawNodes: readonly EpicNodeInput[],
+  phases?: readonly EpicPhase[],
+): EpicDagNode[] {
   if (!Array.isArray(rawNodes) || rawNodes.length === 0) {
     throw new Error('Epic DAG must include at least one node');
   }
 
+  const phaseIds = phases ? new Set(phases.map(p => p.id)) : null;
   const normalized: EpicDagNode[] = [];
   const idSet = new Set<string>();
 
@@ -101,14 +254,34 @@ function validateDag(rawNodes: readonly EpicNodeInput[]): EpicDagNode[] {
       throw new Error(`Invalid node status "${String(status)}" for node "${id}"`);
     }
 
+    const phaseId = raw.phaseId?.trim() || undefined;
+    if (phaseId && phaseIds && !phaseIds.has(phaseId)) {
+      throw new Error(`Epic node "${id}" references missing phaseId "${phaseId}"`);
+    }
+
+    const claimPaths = normalizePathsList(raw.claimPaths);
+    const acceptanceCriteria = raw.acceptanceCriteria
+      ?.map((s: string) => s.trim())
+      .filter(Boolean);
+
     normalized.push({
       id,
       title,
       ...(raw.description !== undefined ? { description: raw.description } : {}),
       ...(raw.moduleId !== undefined ? { moduleId: raw.moduleId } : {}),
+      ...(phaseId !== undefined ? { phaseId } : {}),
+      ...(raw.batchId?.trim() ? { batchId: raw.batchId.trim() } : {}),
+      ...(claimPaths ? { claimPaths } : {}),
+      ...(raw.assigneeRole !== undefined ? { assigneeRole: raw.assigneeRole } : {}),
       dependsOn: [...new Set<string>(raw.dependsOn ?? [])],
       status,
       ticketId: raw.ticketId ?? null,
+      ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
+      ...(raw.lineRef?.trim() ? { lineRef: raw.lineRef.trim() } : {}),
+      ...(raw.workspaceRoot?.trim() ? { workspaceRoot: raw.workspaceRoot.trim() } : {}),
+      ...(raw.archSnapshotId !== undefined ? { archSnapshotId: raw.archSnapshotId } : {}),
+      ...(acceptanceCriteria && acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+      ...(raw.attempts && raw.attempts.length > 0 ? { attempts: [...raw.attempts] } : {}),
     });
   }
 
@@ -132,7 +305,7 @@ function validateDag(rawNodes: readonly EpicNodeInput[]): EpicDagNode[] {
     }
   }
 
-  // Kahn topological sort to reject any cycle deterministically.
+  // Kahn 拓扑排序严格拒绝任何环依赖。
   const queue: string[] = [];
   for (const [id, deg] of indegree.entries()) {
     if (deg === 0) queue.push(id);
@@ -156,23 +329,158 @@ function validateDag(rawNodes: readonly EpicNodeInput[]): EpicDagNode[] {
   return normalized;
 }
 
+function buildReachability(nodes: readonly EpicDagNode[]): Map<string, Set<string>> {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const memo = new Map<string, Set<string>>();
+  const visit = (id: string): Set<string> => {
+    const cached = memo.get(id);
+    if (cached) return cached;
+    const acc = new Set<string>();
+    const node = byId.get(id);
+    if (node) {
+      for (const dep of node.dependsOn) {
+        acc.add(dep);
+        for (const anc of visit(dep)) acc.add(anc);
+      }
+    }
+    memo.set(id, acc);
+    return acc;
+  };
+  for (const node of nodes) visit(node.id);
+  return memo;
+}
+
+function pathsPrefixOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * 检测无前后序依赖却声明了重叠模块或路径的并发节点对（用于计划风险预警与并发派发隔离）。
+ */
+export function detectClaimOverlaps(nodes: readonly EpicDagNode[]): ClaimOverlapWarning[] {
+  const ancestors = buildReachability(nodes);
+  const warnings: ClaimOverlapWarning[] = [];
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    for (let j = i + 1; j < nodes.length; j += 1) {
+      const a = nodes[i]!;
+      const b = nodes[j]!;
+      if (a.status === 'done' || b.status === 'done') continue;
+      // 存在明确先后依赖时允许先后触摸相同模块/文件。
+      if (ancestors.get(a.id)?.has(b.id) || ancestors.get(b.id)?.has(a.id)) continue;
+
+      const aPaths = a.claimPaths ?? [];
+      const bPaths = b.claimPaths ?? [];
+      let overlappedPath: string | null = null;
+      for (const pa of aPaths) {
+        for (const pb of bPaths) {
+          if (pathsPrefixOverlap(pa, pb)) {
+            overlappedPath = pa.length >= pb.length ? pa : pb;
+            break;
+          }
+        }
+        if (overlappedPath) break;
+      }
+
+      if (overlappedPath) {
+        warnings.push({
+          nodeA: a.id,
+          nodeB: b.id,
+          reason: 'overlapping_claim_path',
+          target: overlappedPath,
+        });
+      } else if (a.moduleId && b.moduleId && a.moduleId === b.moduleId) {
+        warnings.push({
+          nodeA: a.id,
+          nodeB: b.id,
+          reason: 'same_module_unserialized',
+          target: a.moduleId,
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
+function serializeDagPayload(epic: {
+  objective?: string;
+  acceptanceCriteria?: string[];
+  lineRef?: string;
+  baseCommitOid?: string | null;
+  baseArchSnapshotId?: string | null;
+  phases?: EpicPhase[];
+  nodes: EpicDagNode[];
+  revision?: number;
+  revisions?: EpicRevisionRecord[];
+}): string {
+  const hasExtended =
+    epic.objective !== undefined
+    || epic.acceptanceCriteria !== undefined
+    || epic.lineRef !== undefined
+    || epic.baseCommitOid !== undefined
+    || epic.baseArchSnapshotId !== undefined
+    || epic.phases !== undefined
+    || epic.revision !== undefined
+    || epic.revisions !== undefined;
+
+  if (!hasExtended) {
+    return JSON.stringify(epic.nodes);
+  }
+  const envelope: StoredDagEnvelopeV2 = {
+    version: 2,
+    ...(epic.objective !== undefined ? { objective: epic.objective } : {}),
+    ...(epic.acceptanceCriteria !== undefined ? { acceptanceCriteria: epic.acceptanceCriteria } : {}),
+    ...(epic.lineRef !== undefined ? { lineRef: epic.lineRef } : {}),
+    ...(epic.baseCommitOid !== undefined ? { baseCommitOid: epic.baseCommitOid } : {}),
+    ...(epic.baseArchSnapshotId !== undefined ? { baseArchSnapshotId: epic.baseArchSnapshotId } : {}),
+    ...(epic.phases !== undefined ? { phases: epic.phases } : {}),
+    nodes: epic.nodes,
+    ...(epic.revision !== undefined ? { revision: epic.revision } : {}),
+    ...(epic.revisions !== undefined ? { revisions: epic.revisions } : {}),
+  };
+  return JSON.stringify(envelope);
+}
+
 function hydrateRow(row: RawEpicRow): EpicRecord {
+  const parsed = JSON.parse(row.dag_json) as EpicDagNode[] | StoredDagEnvelopeV2;
+  if (Array.isArray(parsed)) {
+    return {
+      id: row.id,
+      repoKey: row.repo_key,
+      rootTicketId: row.root_ticket_id,
+      title: row.title,
+      status: row.status,
+      mode: row.mode,
+      nodes: parsed,
+      contracts: JSON.parse(row.contracts_json) as EpicContract[],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
   return {
     id: row.id,
     repoKey: row.repo_key,
     rootTicketId: row.root_ticket_id,
     title: row.title,
+    ...(parsed.objective !== undefined ? { objective: parsed.objective } : {}),
+    ...(parsed.acceptanceCriteria !== undefined ? { acceptanceCriteria: parsed.acceptanceCriteria } : {}),
+    ...(parsed.lineRef !== undefined ? { lineRef: parsed.lineRef } : {}),
+    ...(parsed.baseCommitOid !== undefined ? { baseCommitOid: parsed.baseCommitOid } : {}),
+    ...(parsed.baseArchSnapshotId !== undefined ? { baseArchSnapshotId: parsed.baseArchSnapshotId } : {}),
     status: row.status,
     mode: row.mode,
-    nodes: JSON.parse(row.dag_json) as EpicDagNode[],
+    ...(parsed.phases !== undefined ? { phases: parsed.phases } : {}),
+    nodes: parsed.nodes,
     contracts: JSON.parse(row.contracts_json) as EpicContract[],
+    ...(parsed.revision !== undefined ? { revision: parsed.revision } : {}),
+    ...(parsed.revisions !== undefined ? { revisions: parsed.revisions } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
 /**
- * M3 Epic DAG decomposition & `plan_only` -> `execute` lifecycle service backed by `workbench_epics`.
+ * M3 Epic DAG 分解、`plan_only -> execute` 状态机、多阶段分组、工作线/架构版本锚点与长程尝试流水服务。
  */
 export class EpicDagService {
   private readonly store: WorkbenchSqlStore;
@@ -196,12 +504,46 @@ export class EpicDagService {
     if (!repoKey) throw new Error('repoKey must be a non-empty string');
     if (!title) throw new Error('title must be a non-empty string');
 
-    const nodes = validateDag(input.nodes);
+    const phases = validatePhases(input.phases);
+    const nodes = validateDag(input.nodes, phases);
     const contracts = [...(input.contracts ?? [])];
     const mode: EpicMode = input.mode ?? 'plan_only';
     const status: EpicStatus = mode === 'execute' ? 'active' : 'awaiting_confirm';
     const id = `epic_${randomUUID()}`;
     const now = new Date().toISOString();
+    const objective = input.objective?.trim() || undefined;
+    const acceptanceCriteria = input.acceptanceCriteria?.map(s => s.trim()).filter(Boolean);
+    const lineRef = input.lineRef?.trim() || undefined;
+
+    const record: EpicRecord = {
+      id,
+      repoKey,
+      rootTicketId: input.rootTicketId ?? null,
+      title,
+      ...(objective !== undefined ? { objective } : {}),
+      ...(acceptanceCriteria && acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+      ...(lineRef !== undefined ? { lineRef } : {}),
+      ...(input.baseCommitOid !== undefined ? { baseCommitOid: input.baseCommitOid } : {}),
+      ...(input.baseArchSnapshotId !== undefined ? { baseArchSnapshotId: input.baseArchSnapshotId } : {}),
+      status,
+      mode,
+      ...(phases !== undefined ? { phases } : {}),
+      nodes,
+      contracts,
+      revision: 1,
+      revisions: [
+        {
+          revision: 1,
+          reason: '初始规划基线',
+          updatedAt: now,
+          addedNodes: nodes.map(n => n.id),
+          modifiedNodes: [],
+          removedNodes: [],
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    };
 
     this.store.atomic(() => {
       this.store.db
@@ -210,31 +552,131 @@ export class EpicDagService {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          id,
-          repoKey,
-          input.rootTicketId ?? null,
-          title,
-          status,
-          mode,
-          JSON.stringify(nodes),
-          JSON.stringify(contracts),
+          record.id,
+          record.repoKey,
+          record.rootTicketId,
+          record.title,
+          record.status,
+          record.mode,
+          serializeDagPayload(record),
+          JSON.stringify(record.contracts),
           now,
           now,
         );
     });
 
-    return {
-      id,
-      repoKey,
-      rootTicketId: input.rootTicketId ?? null,
-      title,
-      status,
-      mode,
-      nodes,
-      contracts,
-      createdAt: now,
-      updatedAt: now,
-    };
+    return record;
+  }
+
+  /**
+   * 修订既有 Epic 计划（保留既有已完成节点及运行历史，计算精确影响面并递增修订版本）。
+   */
+  reviseEpic(epicId: string, input: ReviseEpicInput): EpicRecord {
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) throw new Error(`Epic not found: ${epicId}`);
+      if (existing.status === 'cancelled') {
+        throw new Error(`Cannot revise cancelled epic "${epicId}"`);
+      }
+
+      const reason = input.reason.trim();
+      if (!reason) throw new Error('reviseEpic requires a non-empty reason');
+
+      const nextTitle = input.title?.trim() || existing.title;
+      const nextPhases = input.phases !== undefined ? validatePhases(input.phases) : existing.phases;
+      const nextContracts = input.contracts !== undefined ? [...input.contracts] : existing.contracts;
+
+      let nextNodes = existing.nodes;
+      const prevById = new Map(existing.nodes.map(n => [n.id, n]));
+      const addedNodes: string[] = [];
+      const modifiedNodes: string[] = [];
+      const removedNodes: string[] = [];
+
+      if (input.nodes !== undefined) {
+        const mergedInputs: EpicNodeInput[] = input.nodes.map(candidate => {
+          const prev = prevById.get(candidate.id.trim());
+          if (!prev) return candidate;
+          return {
+            ...candidate,
+            status: candidate.status ?? prev.status,
+            ticketId: candidate.ticketId !== undefined ? candidate.ticketId : prev.ticketId,
+            sessionId: candidate.sessionId !== undefined ? candidate.sessionId : prev.sessionId,
+            attempts: candidate.attempts ?? prev.attempts,
+            lineRef: candidate.lineRef ?? prev.lineRef,
+            workspaceRoot: candidate.workspaceRoot ?? prev.workspaceRoot,
+            archSnapshotId: candidate.archSnapshotId !== undefined ? candidate.archSnapshotId : prev.archSnapshotId,
+          };
+        });
+        nextNodes = validateDag(mergedInputs, nextPhases);
+        const nextIds = new Set(nextNodes.map(n => n.id));
+        for (const node of nextNodes) {
+          const prev = prevById.get(node.id);
+          if (!prev) {
+            addedNodes.push(node.id);
+          } else if (JSON.stringify(prev) !== JSON.stringify(node)) {
+            modifiedNodes.push(node.id);
+          }
+        }
+        for (const prev of existing.nodes) {
+          if (!nextIds.has(prev.id)) removedNodes.push(prev.id);
+        }
+      }
+
+      const now = new Date().toISOString();
+      const nextRevision = (existing.revision ?? 1) + 1;
+      const revisions: EpicRevisionRecord[] = [
+        ...(existing.revisions ?? []),
+        {
+          revision: nextRevision,
+          reason,
+          updatedAt: now,
+          addedNodes,
+          modifiedNodes,
+          removedNodes,
+        },
+      ].slice(-20);
+
+      const allDone = nextNodes.every(n => n.status === 'done');
+      const nextStatus: EpicStatus =
+        allDone && existing.mode === 'execute'
+          ? 'done'
+          : existing.status === 'done' && !allDone
+            ? 'active'
+            : existing.status;
+
+      const updated: EpicRecord = {
+        ...existing,
+        title: nextTitle,
+        status: nextStatus,
+        ...(input.objective !== undefined ? { objective: input.objective.trim() || undefined } : {}),
+        ...(input.acceptanceCriteria !== undefined
+          ? { acceptanceCriteria: input.acceptanceCriteria.map(s => s.trim()).filter(Boolean) }
+          : {}),
+        ...(nextPhases !== undefined ? { phases: nextPhases } : {}),
+        nodes: nextNodes,
+        contracts: nextContracts,
+        revision: nextRevision,
+        revisions,
+        updatedAt: now,
+      };
+
+      this.store.db
+        .prepare(
+          `UPDATE workbench_epics
+           SET title = ?, status = ?, dag_json = ?, contracts_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          updated.title,
+          updated.status,
+          serializeDagPayload(updated),
+          JSON.stringify(updated.contracts),
+          now,
+          epicId,
+        );
+
+      return updated;
+    });
   }
 
   confirmEpic(epicId: string): EpicRecord {
@@ -298,17 +740,222 @@ export class EpicDagService {
           : existing.status;
       const now = new Date().toISOString();
 
-      this.store.db
-        .prepare('UPDATE workbench_epics SET status = ?, dag_json = ?, updated_at = ? WHERE id = ?')
-        .run(nextEpicStatus, JSON.stringify(updatedNodes), now, epicId);
-
-      return {
+      const updated: EpicRecord = {
         ...existing,
         status: nextEpicStatus,
         nodes: updatedNodes,
         updatedAt: now,
       };
+
+      this.store.db
+        .prepare('UPDATE workbench_epics SET status = ?, dag_json = ?, updated_at = ? WHERE id = ?')
+        .run(nextEpicStatus, serializeDagPayload(updated), now, epicId);
+
+      return updated;
     });
+  }
+
+  /**
+   * 为节点开启一条新的长程执行尝试：记录精确时间与 Agent 会话/分支/架构快照锚点，驱动任务图与工作线直达联动。
+   */
+  recordNodeAttemptStart(
+    epicId: string,
+    nodeId: string,
+    input: StartNodeAttemptInput,
+  ): { epic: EpicRecord; run: EpicNodeRun } {
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) throw new Error(`Epic not found: ${epicId}`);
+      if (existing.status === 'cancelled') {
+        throw new Error(`Cannot start attempt on cancelled epic "${epicId}"`);
+      }
+
+      const now = new Date().toISOString();
+      const runId = input.runId?.trim() || `run_${randomUUID().slice(0, 12)}`;
+      let createdRun: EpicNodeRun | null = null;
+
+      const updatedNodes = existing.nodes.map(node => {
+        if (node.id !== nodeId) return node;
+        const prevAttempts = node.attempts ?? [];
+        const attempt = prevAttempts.length + 1;
+        const lineRef = input.lineRef ?? node.lineRef ?? existing.lineRef;
+        const archSnapshotId =
+          input.archSnapshotId !== undefined
+            ? input.archSnapshotId
+            : node.archSnapshotId !== undefined
+              ? node.archSnapshotId
+              : existing.baseArchSnapshotId ?? null;
+
+        createdRun = {
+          runId,
+          attempt,
+          sessionId: input.sessionId,
+          ...(lineRef !== undefined ? { lineRef } : {}),
+          ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
+          ...(archSnapshotId !== undefined ? { archSnapshotId } : {}),
+          gateRunId: null,
+          startedAt: now,
+          finishedAt: null,
+          status: 'running',
+        };
+
+        return {
+          ...node,
+          status: 'active' as const,
+          ...(input.ticketId !== undefined ? { ticketId: input.ticketId } : {}),
+          sessionId: input.sessionId,
+          ...(input.assigneeRole !== undefined ? { assigneeRole: input.assigneeRole } : {}),
+          ...(lineRef !== undefined ? { lineRef } : {}),
+          ...(input.workspaceRoot !== undefined ? { workspaceRoot: input.workspaceRoot } : {}),
+          ...(archSnapshotId !== undefined ? { archSnapshotId } : {}),
+          attempts: [...prevAttempts, createdRun],
+        };
+      });
+
+      if (!createdRun) {
+        throw new Error(`Node "${nodeId}" not found in epic "${epicId}"`);
+      }
+
+      const updated: EpicRecord = {
+        ...existing,
+        status: existing.status === 'done' ? 'active' : existing.status,
+        nodes: updatedNodes,
+        updatedAt: now,
+      };
+
+      this.store.db
+        .prepare('UPDATE workbench_epics SET status = ?, dag_json = ?, updated_at = ? WHERE id = ?')
+        .run(updated.status, serializeDagPayload(updated), now, epicId);
+
+      return { epic: updated, run: createdRun };
+    });
+  }
+
+  /**
+   * 结算节点当次执行尝试：回写门禁/架构快照结论并自动更新节点状态（通过 -> done，升级人工 -> blocked）。
+   */
+  recordNodeAttemptFinish(
+    epicId: string,
+    nodeId: string,
+    runId: string,
+    input: FinishNodeAttemptInput,
+  ): EpicRecord {
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) throw new Error(`Epic not found: ${epicId}`);
+      if (existing.status === 'cancelled') {
+        throw new Error(`Cannot finish attempt on cancelled epic "${epicId}"`);
+      }
+
+      const now = new Date().toISOString();
+      let matchedNode = false;
+      let matchedRun = false;
+
+      const nextStatusForOutcome: Record<EpicNodeRunOutcome, EpicNodeStatus> = {
+        passed: 'done',
+        retry: 'active',
+        failed: 'failed',
+        escalated: 'blocked',
+        cancelled: 'pending',
+      };
+
+      const updatedNodes = existing.nodes.map(node => {
+        if (node.id !== nodeId) return node;
+        matchedNode = true;
+        const attempts = (node.attempts ?? []).map(run => {
+          if (run.runId !== runId) return run;
+          matchedRun = true;
+          return {
+            ...run,
+            finishedAt: now,
+            status: input.outcome,
+            ...(input.gateRunId !== undefined ? { gateRunId: input.gateRunId } : {}),
+            ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
+            ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
+            ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          };
+        });
+        return {
+          ...node,
+          status: nextStatusForOutcome[input.outcome],
+          ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
+          attempts,
+        };
+      });
+
+      if (!matchedNode) {
+        throw new Error(`Node "${nodeId}" not found in epic "${epicId}"`);
+      }
+      if (!matchedRun) {
+        throw new Error(`Run "${runId}" not found on node "${nodeId}" in epic "${epicId}"`);
+      }
+
+      const allDone = updatedNodes.every(n => n.status === 'done');
+      const nextEpicStatus: EpicStatus = allDone
+        ? 'done'
+        : existing.status === 'done'
+          ? 'active'
+          : existing.status;
+
+      const updated: EpicRecord = {
+        ...existing,
+        status: nextEpicStatus,
+        nodes: updatedNodes,
+        updatedAt: now,
+      };
+
+      this.store.db
+        .prepare('UPDATE workbench_epics SET status = ?, dag_json = ?, updated_at = ? WHERE id = ?')
+        .run(updated.status, serializeDagPayload(updated), now, epicId);
+
+      return updated;
+    });
+  }
+
+  /**
+   * 架构图反向“找 Agent”查询：按模块或文件路径定位所有归属于此处的任务节点及其绑定的 Agent 会话与分支版本。
+   */
+  findNodesByModuleOrPath(
+    repoKey: string,
+    query: { moduleId?: string; path?: string; includeCompleted?: boolean },
+  ): Array<{ epicId: string; epicTitle: string; node: EpicDagNode }> {
+    const cleanPath = query.path?.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    const results: Array<{ epicId: string; epicTitle: string; node: EpicDagNode }> = [];
+    for (const epic of this.listEpics(repoKey)) {
+      if (epic.status === 'cancelled') continue;
+      for (const node of epic.nodes) {
+        if (!query.includeCompleted && node.status === 'done') continue;
+        const modMatch = query.moduleId !== undefined && node.moduleId === query.moduleId;
+        const pathMatch =
+          cleanPath !== undefined
+          && cleanPath.length > 0
+          && (node.claimPaths ?? []).some(cp => pathsPrefixOverlap(cp, cleanPath));
+        if (modMatch || pathMatch) {
+          results.push({ epicId: epic.id, epicTitle: epic.title, node });
+        }
+      }
+    }
+    return results;
+  }
+
+  /** 工作线反向定位：通过 Agent sessionId 反查其当前或最近执行的 Epic 任务节点与架构锚点。 */
+  findNodeBySession(
+    sessionId: string,
+    repoKey?: string,
+  ): { epicId: string; epicTitle: string; node: EpicDagNode } | null {
+    const target = sessionId.trim();
+    if (!target) return null;
+    for (const epic of this.listEpics(repoKey)) {
+      for (const node of epic.nodes) {
+        if (node.sessionId === target) {
+          return { epicId: epic.id, epicTitle: epic.title, node };
+        }
+        if ((node.attempts ?? []).some(a => a.sessionId === target)) {
+          return { epicId: epic.id, epicTitle: epic.title, node };
+        }
+      }
+    }
+    return null;
   }
 
   /** 返回上游依赖已全部 `done`、可以启动的 `pending` 节点（区别于 Worker 自报交付态 `ready`）。 */

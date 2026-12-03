@@ -20,6 +20,8 @@ export interface DshSkillsRegistryLike {
     },
     scope?: unknown,
   ) => (() => unknown) | Promise<(() => unknown) | void> | void;
+  /** 真实 DSH 全局 SkillRegistry 具备 registerProvider 且 register 仅单参。 */
+  registerProvider?: unknown;
 }
 
 /**
@@ -54,7 +56,7 @@ export const WORKBENCH_ROLE_SKILLS: readonly WorkbenchRoleSkillSpec[] = Object.f
       '# Workbench 参谋行为规程',
       '',
       '## 1. 任务切片与共享件归属',
-      '- 将大型目标拆解为带明确模块边界与接口契约的 Epic DAG（默认 `plan_only`，经确认后才进入执行）。',
+      '- 使用 `epic_plan`（`propose` / `revise` / `inspect`）将大型目标拆解为带明确阶段（Phase）、模块边界、声明路径（`claim_paths`）与接口契约的 Epic DAG（新建默认 `plan_only`，经确认后才进入执行）。',
       '- 并行拆解前，先锁定共享结构、校验规则、状态枚举与测试辅助的唯一归属，避免多任务冲突写同一份规约。',
       '',
       '## 2. 开工前 7 问「不知道清单」',
@@ -149,22 +151,33 @@ export async function registerScopedRoleSkill(
     return async () => undefined;
   }
 
+  // 真实 DSH 的全局 SkillRegistry.register(skill) 仅接收单参数且绑定 root this.ctx；
+  // 若缺失 agent.ctx.skills，则跳过全局注册以避免跨会话污染无关 Agent。
+  if (
+    registry !== agentSkills
+    && typeof hostSkills?.registerProvider === 'function'
+    && (registry.register?.length ?? 0) < 2
+  ) {
+    return async () => undefined;
+  }
+
   try {
     const scope = registry === agentSkills ? undefined : agent.ctx;
-    const maybeDisposer = await registry.register(
-      {
-        name: skill.name,
-        description: skill.description,
-        content: skill.content,
-        source: 'dsh-workbench-roles-epic',
-        invocation: { modelInvocable: true, userInvocable: false },
-        metadata: {
-          presetId: skill.presetId,
-          roleKind: skill.roleKind,
-        },
+    const skillDef = {
+      name: skill.name,
+      description: skill.description,
+      content: skill.content,
+      source: 'dsh-workbench-roles-epic',
+      invocation: { modelInvocable: true, userInvocable: false } as const,
+      metadata: {
+        presetId: skill.presetId,
+        roleKind: skill.roleKind,
       },
-      scope,
-    );
+    };
+    const maybeDisposer =
+      registry === agentSkills
+        ? await registry.register(skillDef)
+        : await registry.register(skillDef, scope);
     if (typeof maybeDisposer === 'function') {
       return async () => {
         try {

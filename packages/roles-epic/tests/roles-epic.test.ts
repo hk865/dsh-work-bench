@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import * as codeAnalysisPlugin from '@dsh-workbench/code-analysis';
 import * as workbenchGraphPlugin from '@dsh-workbench/workbench-graph';
-import { wrapDatabaseSync } from '@dsh-workbench/workbench-graph';
+import { ensureWorkbenchSchema, wrapDatabaseSync } from '@dsh-workbench/workbench-graph';
 import * as rolesEpicPlugin from '../src/index.js';
 import {
   EpicDagService,
@@ -16,6 +16,7 @@ import {
   WORKBENCH_ROLE_PRESETS,
   WORKBENCH_ROLE_SKILLS,
   askReadOnly,
+  detectClaimOverlaps,
   interveneSafepoint,
   registerWorkbenchPresets,
 } from '../src/index.js';
@@ -441,5 +442,202 @@ describe('@dsh-workbench/roles-epic', () => {
     expect(rolesEpic!.getEpic(created.id)?.title).toBe('Cordis mounted epic');
 
     await fork.dispose();
+  });
+
+  it('支持 v2 阶段/分支/架构锚点、Advisor epic_plan 工具、EpicDispatcher 并行调度与真实 DSH 接口防泄露', async () => {
+    const db = new DatabaseSync(':memory:');
+    const store = wrapDatabaseSync(db);
+    ensureWorkbenchSchema(store);
+
+    try {
+      // 1) 向后兼容写入一条 v1 纯数组 dag_json 行，确认 hydrateRow 正常读取。
+      store.db
+        .prepare(
+          `INSERT INTO workbench_epics (id, repo_key, root_ticket_id, title, status, mode, dag_json, contracts_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'epic_legacy_v1',
+          'repo-v2',
+          null,
+          'Legacy v1',
+          'active',
+          'execute',
+          JSON.stringify([{ id: 'n1', title: 'Legacy node', dependsOn: [], status: 'pending', ticketId: null }]),
+          '[]',
+          '2026-12-04T00:00:00.000Z',
+          '2026-12-04T00:00:00.000Z',
+        );
+
+      const svc = new EpicDagService(store);
+      expect(svc.getEpic('epic_legacy_v1')?.nodes[0]?.title).toBe('Legacy node');
+
+      // 2) 创建多阶段 + 多分支架构锚点 + 并发冲突检测 + reviseEpic 影响计算。
+      const epic = svc.createEpic({
+        repoKey: 'repo-v2',
+        title: 'Parallel Engine Upgrade',
+        objective: 'Split engine & UI workstreams cleanly.',
+        acceptanceCriteria: ['All unit tests pass', 'Zero cycle violations'],
+        lineRef: 'main',
+        baseCommitOid: 'abc1234',
+        baseArchSnapshotId: 'arch_base_1',
+        phases: [
+          { id: 'p1', title: '核心阶段', order: 0 },
+          { id: 'p2', title: '收口阶段', order: 1 },
+        ],
+        nodes: [
+          { id: 'a', title: 'Parser Fix', phaseId: 'p1', batchId: 'b1', moduleId: 'code-analysis', claimPaths: ['packages/code-analysis/src'], lineRef: 'feat/parser' },
+          { id: 'b', title: 'UI Shell', phaseId: 'p1', batchId: 'b1', moduleId: 'workbench-ui', claimPaths: ['packages/workbench-ui/src'] },
+          { id: 'c', title: 'Overlap Check', phaseId: 'p1', batchId: 'b1', moduleId: 'code-analysis', claimPaths: ['packages/code-analysis/src/service.ts'] },
+          { id: 'd', title: 'Final Integration', phaseId: 'p2', dependsOn: ['a', 'b', 'c'], moduleId: 'workbench-ui' },
+        ],
+      });
+      expect(epic.status).toBe('awaiting_confirm');
+      expect(epic.phases).toHaveLength(2);
+      expect(epic.objective).toBe('Split engine & UI workstreams cleanly.');
+      expect(epic.acceptanceCriteria).toEqual(['All unit tests pass', 'Zero cycle violations']);
+
+      const overlaps = detectClaimOverlaps(epic.nodes);
+      expect(overlaps.some(w => w.nodeA === 'a' && w.nodeB === 'c' && w.reason === 'overlapping_claim_path')).toBe(true);
+
+      const revised = svc.reviseEpic(epic.id, {
+        reason: '补加 E2E 验证节点',
+        nodes: [
+          ...epic.nodes,
+          { id: 'e', title: 'E2E Smoke', phaseId: 'p2', dependsOn: ['d'], moduleId: 'workbench-ui' },
+        ],
+      });
+      expect(revised.revision).toBe(2);
+      expect(revised.revisions?.at(-1)?.addedNodes).toEqual(['e']);
+
+      // 3) 反向查找：按模块/路径 & 按 sessionId 定位节点与 Agent。
+      svc.confirmEpic(epic.id);
+      const launchedCalls: Array<{ nodeId: string; ticketId: string }> = [];
+      const launcher: rolesEpicPlugin.WorkerLauncherPort = {
+        async launch(req) {
+          launchedCalls.push({ nodeId: req.node.id, ticketId: req.ticketId });
+          return {
+            sessionId: `sess-${req.node.id}`,
+            lineRef: req.lineRef,
+            workspaceRoot: req.workspaceRoot,
+            archSnapshotId: `arch_${req.node.id}`,
+          };
+        },
+      };
+
+      const events: string[] = [];
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(svc, { launcher, maxConcurrency: 3 });
+      dispatcher.onEvent(ev => events.push(ev.type));
+
+      // 尽管 maxConcurrency=3 且 a/b/c 同时 runnable，但 a 与 c 重叠，dispatcher 只并行派发 a 与 b，跳过 c！
+      const d1 = await dispatcher.dispatchRunnable(epic.id, { workspaceRoot: '/tmp/work' });
+      expect(d1.status).toBe('dispatched');
+      expect(d1.launched.map(l => l.nodeId).sort()).toEqual(['a', 'b']);
+
+      const byMod = svc.findNodesByModuleOrPath('repo-v2', { moduleId: 'code-analysis' });
+      expect(byMod.find(hit => hit.node.id === 'a')?.node.sessionId).toBe('sess-a');
+      expect(svc.findNodeBySession('sess-a', 'repo-v2')?.node.lineRef).toBe('feat/parser');
+
+      // a passed 后自动解锁并派发 c；b escalated 后仅挂起 b 分支，不影响其它节点。
+      const aRunId = d1.launched.find(l => l.nodeId === 'a')!.runId;
+      const bRunId = d1.launched.find(l => l.nodeId === 'b')!.runId;
+      const afterA = await dispatcher.handleNodeOutcome(epic.id, 'a', aRunId, {
+        outcome: 'passed',
+        gateRunId: 'gate_a_1',
+        summary: 'Parser verified',
+      });
+      expect(afterA.dispatchedNext?.launched.map(l => l.nodeId)).toEqual(['c']);
+
+      await dispatcher.handleNodeOutcome(epic.id, 'b', bRunId, {
+        outcome: 'escalated',
+        gateRunId: 'gate_b_1',
+        summary: 'UI gate escalated',
+      });
+      expect(svc.getEpic(epic.id)?.nodes.find(n => n.id === 'b')?.status).toBe('blocked');
+      expect(svc.getEpic(epic.id)?.nodes.find(n => n.id === 'c')?.status).toBe('active');
+      expect(events).toContain('node_escalated');
+
+      // 4) Advisor 注册 epic_plan 工具且严格限白名单 9 项，Worker/Reviewer 不挂载 epic_plan；
+      // 且真实 DSH 全局 SkillRegistry (含 registerProvider 且单参 register) 不泄露技能，SessionController 两参正常调用。
+      const ctx = new Context();
+      const globalSkillSpy = vi.fn((_skill: unknown) => () => undefined);
+      Object.defineProperty(globalSkillSpy, 'length', { value: 1 });
+      ctx.provide('skills', { register: globalSkillSpy, registerProvider: vi.fn() });
+
+      const dshPromptSpy = vi.fn(async (_req: unknown, _sig: unknown) => ({ accepted: true }));
+      ctx.provide('sessionController', { create: vi.fn(), prompt: dshPromptSpy });
+
+      const fork = await ctx.plugin(rolesEpicPlugin, { defaultPlanOnly: true, dbPath: ':memory:' });
+      const advisorTools: rolesEpicPlugin.AdvisorToolDefinition[] = [];
+      const secretaryTools: rolesEpicPlugin.AdvisorToolDefinition[] = [];
+      const emit = (ctx as unknown as { emit(event: string, payload: unknown): void }).emit.bind(ctx);
+      emit('agent/created', {
+        agent: {
+          id: 'adv-live',
+          preset: 'dsh-workbench-advisor',
+          session: { header: { cwd: '/tmp/advisor-repo' } },
+          ctx: {
+            tools: {
+              register: (t: rolesEpicPlugin.AdvisorToolDefinition) => {
+                advisorTools.push(t);
+                return () => undefined;
+              },
+              restrict: vi.fn(),
+            },
+          },
+        },
+      });
+      emit('agent/created', {
+        agent: {
+          id: 'sec-live',
+          preset: 'dsh-workbench-secretary',
+          session: { header: { cwd: '/tmp/advisor-repo' } },
+          ctx: {
+            tools: {
+              register: (t: rolesEpicPlugin.AdvisorToolDefinition) => {
+                secretaryTools.push(t);
+                return () => undefined;
+              },
+              restrict: vi.fn(),
+            },
+          },
+        },
+      });
+
+      expect(advisorTools.map(t => t.name)).toEqual(['epic_plan']);
+      expect(secretaryTools).toEqual([]);
+      // 全局 SkillRegistry 未被缺少 agent.ctx.skills 的实例污染。
+      expect(globalSkillSpy).not.toHaveBeenCalled();
+
+      const proposeRes = await advisorTools[0]!.execute(
+        {
+          action: 'propose',
+          title: 'Tool Proposed Epic',
+          phases: [{ id: 'p1', title: 'Phase 1', order: 0 }],
+          nodes: [{ id: 't1', title: 'Task 1', phase_id: 'p1', module_id: 'core' }],
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(proposeRes['status']).toBe('ready');
+      expect(proposeRes['mode']).toBe('plan_only');
+      expect(proposeRes['epicStatus']).toBe('awaiting_confirm');
+
+      await interveneSafepoint(ctx as unknown as rolesEpicPlugin.StructuralContextLike, {
+        agentId: 'worker-dsh-1',
+        instruction: 'Use 2-arg DSH prompt',
+      });
+      expect(dshPromptSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 'worker-dsh-1',
+          mode: 'steer',
+          content: [{ type: 'text', text: 'Use 2-arg DSH prompt' }],
+        }),
+        expect.any(AbortSignal),
+      );
+
+      await fork.dispose();
+    } finally {
+      db.close();
+    }
   });
 });
