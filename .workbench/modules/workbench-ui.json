@@ -1,0 +1,49 @@
+{
+  "dependsOn": [
+    {
+      "reason": "查询观测文件图、外部符号与隔离探针 diffstat",
+      "to": "code-analysis"
+    },
+    {
+      "reason": "投影验证链与 unknownCallReview 决策卡",
+      "to": "quality-gate"
+    },
+    {
+      "reason": "投影 Epic DAG、Worktree 状态、活跃/归档工作线并订阅事件",
+      "to": "roles-epic"
+    },
+    {
+      "reason": "投影正式架构、Doc Linter 与语义链接/调用流",
+      "to": "workbench-graph"
+    }
+  ],
+  "id": "workbench-ui",
+  "interfaces": [
+    {
+      "description": "WorkbenchHostAdapter 多工作区读缓存与域路由分发",
+      "id": "adapter",
+      "paths": [
+        "packages/workbench-ui/src/adapter.ts"
+      ]
+    },
+    {
+      "description": "WorkbenchChangeFeed 单调游标与 512 重放流",
+      "id": "sse",
+      "paths": [
+        "packages/workbench-ui/src/sse.ts"
+      ]
+    },
+    {
+      "description": "exportEpicEvalBundle 双轨轨迹脱敏导出",
+      "id": "trace-exporter",
+      "paths": [
+        "packages/workbench-ui/src/trace-exporter.ts"
+      ]
+    }
+  ],
+  "name": "Workbench UI (投影、SSE 与评测导出)",
+  "paths": [
+    "packages/workbench-ui"
+  ],
+  "responsibility": "将后端四大领域状态投影为前端契约 DTO，经 Loopback/SameOrigin HTTP 与 SSE ChangeFeed 推流，并提供双轨 Eval 轨迹导出。"
+}

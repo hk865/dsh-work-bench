@@ -1,0 +1,32 @@
+{
+  "dependsOn": [],
+  "id": "code-analysis",
+  "interfaces": [
+    {
+      "description": "CodeAnalysisService 门面导出",
+      "id": "service",
+      "paths": [
+        "packages/code-analysis/src/service.ts"
+      ]
+    },
+    {
+      "description": "非破坏性 Tree Probe 与增量失效",
+      "id": "tree-probe",
+      "paths": [
+        "packages/code-analysis/src/tree-probe.ts"
+      ]
+    },
+    {
+      "description": "code_symbols / workspace_diff 工具封装",
+      "id": "tools",
+      "paths": [
+        "packages/code-analysis/src/tools.ts"
+      ]
+    }
+  ],
+  "name": "Code Analysis (静态分析与树探针)",
+  "paths": [
+    "packages/code-analysis"
+  ],
+  "responsibility": "提供 TS/Python/C++ 符号、导入图与 Repeat/Diff 检测，并通过隔离临时对象库实现零污染 Tree OID 缓存失效。"
+}

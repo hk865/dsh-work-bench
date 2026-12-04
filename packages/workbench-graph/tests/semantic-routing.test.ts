@@ -11,6 +11,7 @@ import {
   decodeNoteFile,
   encodeNoteFile,
   ensureWorkbenchSchema,
+  evaluateKnowledgeDrift,
   wrapDatabaseSync,
   type DshToolDefinition,
 } from '../src/index.js';
@@ -681,5 +682,78 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     } finally {
       await rm(bootRepo, { recursive: true, force: true });
     }
+  });
+
+  it('中文与阶段收口默认阈值放宽：observed 默认 16 触发、单模块默认 12 条 / 16 KiB 内不误报', async () => {
+    const baseDriftInput = {
+      anchor: { scope: 'knowledge' as const, gitHeadOid: null, dirtyCount: 0, probeKind: 'not_git' as const },
+      totalNotes: 10,
+      codeCoverageStatus: 'ready' as const,
+      catalogConflicts: 0,
+      decodeErrors: [],
+      brokenAnchors: [],
+      missingBasisFiles: [],
+      changedBasisNotes: [],
+      unbaselinedBasisNotes: [],
+      basisAccessErrors: [],
+      unownedSourceFiles: [],
+      unownedSourceDirs: [],
+      oversizedNotes: [],
+      fragmentedModules: [],
+      flowCoverage: {
+        totalFlowAndLinkNotes: 0,
+        verifiedFlowAndLinkNotes: 0,
+        staleFlowAndLinkNotes: 0,
+        danglingFlowHops: 0,
+      },
+    };
+
+    const tenObserved = evaluateKnowledgeDrift({ ...baseDriftInput, unverifiedObservedCount: 10 });
+    expect(tenObserved.severity).toBe('clean');
+    expect(tenObserved.triggeredRules).not.toContain('p2:observed_backlog');
+
+    const sixteenObserved = evaluateKnowledgeDrift({ ...baseDriftInput, unverifiedObservedCount: 16 });
+    expect(sixteenObserved.severity).toBe('advisory');
+    expect(sixteenObserved.triggeredRules).toContain('p2:observed_backlog');
+
+    // 在单模块下写入 9 条总正文约 10 KiB 的已核验笔记，默认配置下不应触发 fragmented_modules。
+    await mkdir(join(repo, '.workbench/modules'), { recursive: true });
+    await mkdir(join(repo, 'src/mod'), { recursive: true });
+    await writeFile(join(repo, 'src/mod/index.ts'), 'export const ok = true;\n', 'utf8');
+    await graph.writeArchitecture(repo, {
+      modules: ['mod'],
+      crossWorkspace: { dependsOn: [], contains: [] },
+    });
+    await graph.writeModule(repo, {
+      id: 'mod',
+      name: 'Module',
+      responsibility: 'Balanced module',
+      paths: ['src/mod'],
+      interfaces: [],
+      dependsOn: [],
+    });
+
+    for (let i = 1; i <= 9; i += 1) {
+      const rec = await graph.recordNote(repo, {
+        noteId: `mod-n${i}`,
+        anchor: 'module:mod',
+        kind: 'understanding',
+        topic: `知识点 ${i}`,
+        conclusion: `结论 ${i}`,
+        basisPaths: ['src/mod/index.ts'],
+        updatedBy: 'scribe',
+        trustState: 'verified',
+        body: '文'.repeat(380), // ~1140 B * 9 ≈ 10260 B
+      });
+      expect(rec.status).toBe('recorded');
+      await graph.verifyNote(repo, `mod-n${i}`, { updatedBy: 'scribe' });
+    }
+
+    const defaultReport = await graph.lintKnowledge(repo);
+    expect(defaultReport.p2Hygiene.fragmentedModules).toEqual([]);
+    expect(defaultReport.triggeredRules).not.toContain('p2:fragmented_modules');
+
+    const strictOverride = await graph.lintKnowledge(repo, { maxModuleNotes: 2 });
+    expect(strictOverride.p2Hygiene.fragmentedModules.map(m => m.moduleId)).toContain('mod');
   });
 });

@@ -1,7 +1,8 @@
-# `dsh-workbench` 架构图与任务图系统设计文档
+# `dsh-workbench` 架构图 × 任务图跨包联动设计
 
-> **文档基线**：`main`（commit `75e571c`，SQLite `schema v3`）  
-> **阅读导引**：第 1–6 章描述当前仓库**已落地实现**的架构图（Architecture Graph）与任务图（Task Graph / Epic DAG）体系；第 7 章专门标明**下一阶段演进设计（待开发：`feat/worktree-arch-overlay`、`feat/scribe-semantic-invalidation`）**如何生长在既有底座之上。
+> **文档基线**：`main`（commit `4c5e0df`）+ Track 0 容量与文档收口（SQLite `schema v3`）。
+>
+> **阅读导引**：本文聚焦**「架构图（Architecture Graph）× 任务图（Task Graph / Epic DAG）」的跨包联动锚点、核心数据结构与状态机**；DSH 宿主集成契约、SQLite 6 表完整 DDL 与底层工程巧思/技术选型统一见 [ARCHITECTURE.md](ARCHITECTURE.md)，各包逻辑导读见 `docs/modules/*.md`，未落地的下一阶段演进路线图统一归口至 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
 
 ---
 
@@ -12,7 +13,7 @@
 | 层次 | 承担主体 | 核心职责 | 设计红线 |
 | :--- | :--- | :--- | :--- |
 | **确定性基础设施层** | TypeScript 服务 + Git / SQLite / Tree Probe | 零 Token 工作树快照（`captureWorktreeTreeOid`）、多语言文件/符号/导入图捕获、6 表持久化索引、Worktree 与重叠门禁隔离、Pre-PR 验证链、Reviewer `.workbench/` 四层盲审隔离 | 严禁编写脆弱命令解析器判断文件变更；严禁不经模型裁定直接销毁或覆写知识语义 |
-| **模型推理层（Agent）** | Secretary / Advisor / Scribe / Reviewer / Worker | 需求方案权衡（Secretary）、目标拆解与契约建模（Advisor）、架构细化与知识漂移裁定（Scribe）、盲审质量把关（Reviewer）、按节点范围编码交付（Worker） | 严禁无节制全仓扫描与定时轮询；通过 KV-Cache 友好的紧凑切片（`<= 4096 B`）与事件按需驱动 |
+| **模型推理层（Agent）** | Secretary / Advisor / Scribe / Reviewer / Worker | 需求方案权衡（Secretary）、目标拆解与契约建模（Advisor）、架构细化与知识漂移裁定（Scribe）、盲审质量把关（Reviewer）、按节点范围编码交付（Worker） | 严禁无节制全仓扫描与定时轮询；通过 KV-Cache 友好的注水式紧凑切片（`<= 12 KiB`）与事件按需驱动 |
 
 ### 1.1 双图职责与联动关系
 
@@ -68,31 +69,19 @@ flowchart LR
 - `.workbench/local/worktrees/<worktreeId>/`：`GitWorktreeManager` 分配的隔离工作树，分支命名约定为 `wb/<worktreeId>`（如 `wb/<epicId前8位>-<nodeId>`）。
 - **进程级非破坏性 Git 探针存储**（`packages/code-analysis/src/tree-probe.ts`）：位于系统 `tmpdir()/dsh-wb-probe-<pid>-<hash>/objects`，通过 `GIT_OBJECT_DIRECTORY` 配合 `GIT_ALTERNATE_OBJECT_DIRECTORIES`（指向真实 `.git/objects`）执行 `read-tree`、`add`、`write-tree` 与 `diff-tree`，**零污染真实 `.git/objects` 与暂存区**。
 
-#### （3）共享 SQLite Schema v3（`packages/workbench-graph/src/schema.ts`）
+#### （3）共享 SQLite Schema v3（严格 6 张表，完整 DDL 唯一真源见 [ARCHITECTURE.md](ARCHITECTURE.md) §3）
 
-- `resolveSharedSqlStore` 优先复用宿主 `ctx.orchestrator.store`，独立运行或单测回退到 `node:sqlite`（`createStandaloneSqlStore`，文件库自动开启 `WAL`、`synchronous = NORMAL`、`foreign_keys = ON`）。
-- 事务基于嵌套 `SAVEPOINT`（`store.atomic()`）；版本号写入 `kv['workbench-schema'] = '3'`（绝不覆写宿主 `kv['schema']`），支持 `v1 -> v2 -> v3` 幂等迁移并**拒绝静默降级未来版本**。
+- 事务基于嵌套 `SAVEPOINT`（`store.atomic()`），优先复用 `orchestrator.store`，独立运行时自动回退本地 `node:sqlite`；版本号写入 `kv['workbench-schema'] = '3'`，绝不覆写宿主 `kv['schema']` 或静默降级高版本数据库。
+- 6 张表在双图联动中的定位如下（完整列定义与索引 DDL 请查 [ARCHITECTURE.md](ARCHITECTURE.md) §3）：
 
-**红线约束：严格维持 6 张表（含 1 张 FTS5 虚表），字段与索引明细如下：**
-
-1. **`workbench_knowledge_files`**（知识文件索引与乐观锁状态表）
-   - 列：`doc_id INTEGER PRIMARY KEY`、`repo_key TEXT`、`line_ref TEXT`、`path TEXT`、`kind TEXT`（`'architecture' | 'module' | 'note'`）、`blob_sha TEXT`（Git SHA-1 blob OID）、`verify_state TEXT`（`'needs_verification' | NULL`）、`verify_reason TEXT`、`meta_json TEXT`、`updated_at TEXT`、`entity_id TEXT`（模块 ID 或 noteId）、`codec_rev INTEGER`（当前 `CURRENT_CODEC_REV = 4`）、`write_rev INTEGER`（CAS 修订号）。
-   - 约束与索引：`UNIQUE (repo_key, line_ref, path)`；`workbench_kf_blob (repo_key, line_ref, blob_sha)`；`workbench_kf_entity (repo_key, line_ref, kind, entity_id, path) WHERE entity_id IS NOT NULL`。
-2. **`workbench_notes_fts`**（FTS5 `trigram` 全文检索虚表）
-   - 列：`repo_key UNINDEXED`、`note_id UNINDEXED`、`anchor`、`topic`、`conclusion`、`body`，`tokenize = 'trigram'`。
-   - **Rowid 对齐**：写入时显式令 `workbench_notes_fts.rowid = workbench_knowledge_files.doc_id`，从而按 `(repo_key, line_ref)` 精确 JOIN。
-3. **`workbench_arch_snapshots`**（架构对比与 Formal Diff 快照表）
-   - 列：`id TEXT PRIMARY KEY`、`repo_key TEXT`、`commit_oid TEXT`、`kind TEXT`、`summary_json TEXT`、`payload_json TEXT`、`created_at TEXT`。
-   - 索引：`workbench_arch_repo_time (repo_key, created_at DESC)`。
-4. **`workbench_epics`**（任务图持久化表）
-   - 列：`id TEXT PRIMARY KEY`、`repo_key TEXT`、`root_ticket_id TEXT`、`title TEXT`、`status TEXT`、`mode TEXT`、`dag_json TEXT`（`StoredDagEnvelopeV2`）、`contracts_json TEXT`（`EpicContract[]`）、`created_at TEXT`、`updated_at TEXT`。
-   - 索引：`workbench_epics_repo (repo_key, status, updated_at DESC)`。
-5. **`workbench_gate_runs`**（门禁验证链与复核记录表）
-   - 列：`id TEXT PRIMARY KEY`、`ticket_id TEXT`、`pr_number INTEGER`、`attempt INTEGER`、`verdict TEXT`、`k3_effects TEXT`、`reviewer_session_id TEXT`、`evidence_json TEXT`、`created_at TEXT`。
-   - 索引：`workbench_gate_ticket (ticket_id, attempt DESC)`。
-6. **`workbench_code_files`**（静态分析文件级符号与导入缓存表）
-   - 列：`file_id INTEGER PRIMARY KEY`、`repo_key TEXT`、`scope_id TEXT`、`path TEXT`、`language TEXT CHECK (language IN ('typescript', 'python', 'cpp'))`、`blob_algo TEXT`、`blob_sha TEXT`、`parser_key TEXT`、`coverage TEXT CHECK (coverage IN ('full', 'partial', 'error'))`、`exact INTEGER CHECK (exact IN (0, 1))`、`byte_size INTEGER CHECK (byte_size >= 0)`、`non_blank_lines INTEGER`、`facts_json TEXT`、`updated_at TEXT`、`write_rev INTEGER`。
-   - 约束：`UNIQUE (repo_key, scope_id, path)`。
+| 表名 | 所属域 | 跨图联动关键键 |
+| :--- | :--- | :--- |
+| `workbench_knowledge_files` | 架构图与笔记索引 | `UNIQUE (repo_key, line_ref, path)`；`doc_id`、`blob_sha`、`write_rev` |
+| `workbench_notes_fts` | 全文检索（FTS5 `trigram`） | `rowid === workbench_knowledge_files.doc_id`，按 `(repo_key, line_ref)` 精确 JOIN |
+| `workbench_arch_snapshots` | 架构与 Diff 快照 | 被 `EpicRecord.baseArchSnapshotId` 与 `EpicNodeRun.archSnapshotId` 引用 |
+| `workbench_epics` | 任务图主表 | `dag_json`（`StoredDagEnvelopeV2`）+ `contracts_json`，节点锚定 `moduleId`/`claimPaths` |
+| `workbench_gate_runs` | Pre-PR 门禁与复核链 | 按 `ticket_id` 关联到任务节点执行尝试 `gateRunId` |
+| `workbench_code_files` | M1 静态符号 L2 缓存 | 通过 `repo_key` 与 `basisFiles` 共同服务漂移比对与 Formal Diff |
 
 ```mermaid
 erDiagram
@@ -236,8 +225,8 @@ erDiagram
   - 依据文件访问异常（`too_large` / `denied` / `io_error`）或缺失基线哈希（`basis_unbaselined`）。
 - **P2（`advisory` — 上下文卫生）**：
   - 单条笔记正文超 `4096 B`（`maxNoteBodyBytes`）；
-  - 单模块笔记超 `8` 条或累计正文超 `8192 B`：`classifyFragmentedModule` 统计**仅属于该模块的源码子目录分布数**（排除 `docs/PRD.md` 等外部引用），当且仅当子目录 `>= 2` 且模块源码文件数 `>= 10` 时建议 `consider_split_module`，否则建议 `compress_notes`；
-  - `trustState === 'observed'` 未复核草稿堆积 `>= 6`（`maxObservedNotes`）。
+  - 单模块笔记超 `12` 条或累计正文超 `16384 B`（16 KiB）：`classifyFragmentedModule` 统计**仅属于该模块的源码子目录分布数**（排除 `docs/PRD.md` 等外部引用），当且仅当子目录 `>= 2` 且模块源码文件数 `>= 10` 时建议 `consider_split_module`，否则建议 `compress_notes`；
+  - `trustState === 'observed'` 未复核草稿堆积 `>= 16`（`maxObservedNotes`，适配阶段收口 Scribe 批处理节奏）。
 
 #### 5. 静态分析增量缓存与 Tree Probe（`code-analysis/src/tree-probe.ts`）
 - `captureWorktreeTreeOid`：借用临时 `GIT_INDEX_FILE` + 进程级隔离 `GIT_OBJECT_DIRECTORY`，按 `PathBoundary` 过滤白名单路径后生成工作区唯一 `treeOid`。
@@ -364,7 +353,7 @@ sequenceDiagram
 
 1. **静态前缀 + 尾部动态切片（`roles-epic/src/index.ts` & `context-projection.ts`）**：
    - 角色职责说明书挂载在静态 `systemPrompt.section()`，保持多轮对话底层 KV 前缀缓存不失效。
-   - 架构/笔记/外部记忆投影通过 `systemPrompt.context()` 尾部挂载，每次总预算严格截断在 `MAX_ROLE_CONTEXT_TOTAL_BYTES = 4096 B`（均分给各订阅切片，单切片保底 `>= 256 B`）。
+   - 架构/笔记/外部记忆投影通过 `systemPrompt.context()` 尾部挂载，总预算为 **`MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288 B`（12 KiB）**，采用两轮注水式重分配（`unavailable` 切片零浪费，短切片全额保留，剩余配额均分重投影）。
    - `RoleContextProvider` 支持 5 种切片：`architecture_summary`、`stale_knowledge`、`notes_digest`、`domain_knowledge`、`project_memory`（后两者经可插拔 `KnowledgeMemorySource` 接入）。内部按 **Unicode 码点边界**做 UTF-8 裁剪，携带含 `sourceVersion` 的 `base64url` 游标防止翻页漂移，并先算 `hiddenAnomalySummary` 避免省略项中的异常被掩盖。
 2. **只读分支追问 `askReadOnly` 与安全点干预 `interveneSafepoint`（`interaction.ts`）**：
    - `askReadOnly` 调用 `sessions.fork` 分叉只读子会话，绑死 `tools.restrict({ allow: READONLY_ASK_TOOLS })`（`read, glob, grep, code_symbols, graph_look, graph_find`）。遵循 **Fail-Closed**：若未能确认限制生效，立即关闭并删除分叉句柄、返回 `unrestricted`。
@@ -396,53 +385,9 @@ sequenceDiagram
 
 ---
 
-## 7. 下一阶段演进设计（待开发特性规划）
+## 7. 核心源码索引与演进入口
 
-> **[注意] 本章描述的是尚未合入 `main` 的下一阶段演进设计（规划出自 [ROADMAP-NEXT-FEATURES.md](file:///home/hyh001/projects/agent-platform/dsh-workbench/docs/ROADMAP-NEXT-FEATURES.md)），以下设计严格遵守“SQLite 维持 6 张表”与“Reviewer 四层隔离”两项架构红线。**
-
-### 7.1 `feat/worktree-arch-overlay`：1 Base + N Worktree 架构叠加层与事件驱动语义协作
-
-#### 核心要解决的问题
-目前 `EpicDispatcher` 的 `worktree` 模式虽然消除了多 Worker 并行写文件的编译/Git 冲突，但每个 Worker 工作在独立 `.workbench/local/worktrees/<id>` 内：Worker-A 在 Worktree-A 修改了跨模块公共导出签名，Worker-B 在 Worktree-B 与 Advisor 无法及时感知，导致“物理隔离但语义失联”的并发碰撞隐患。
-
-#### 架构扩展设计（零新表复用）
-1. **1 Base + N Overlays 分层索引**：
-   - **Base 层**：主分支（如 `line_ref = 'HEAD'`）继续读取与维护 `.workbench/` 正式架构及锚定笔记。
-   - **Overlay 层**：直接复用 `workbench_knowledge_files` 的唯一键 `(repo_key, line_ref, path)`，以每个活跃 Worktree 的分支标识 `line_ref = 'wb/<epicId8>-<nodeId>'` 写入增量符号变更摘要与临时边界状态，**不直接写入或污染主干 `.workbench/` 目录**。
-   - 节点完成并通过 `handleNodeOutcome` 合并回主分支时，随 `reconcile(..., { trigger: 'line_merged' })` 清理该 `line_ref` 的 Overlay 缓存并将沉淀笔记归入主线。
-2. **零 Token 跨 Worktree 碰撞雷达**：
-   - 利用既有 `CodeAnalysisService.captureFileGraph` 与外部导出符号查询（`listFileExternalSymbols`），比较同一 Epic 下所有活跃 Worktree 的已改路径、`claimPaths` 与导出符号签名前后差分。
-   - 一旦两个并发 Worktree 改到同一个被外部引用的导出符号、共享契约边界文件，或引入未声明的跨模块导入边，**确定性雷达**立即发出 `OverlayCollisionEvent`（不消耗 LLM Token，不做定时轮询）。
-3. **两类知识分层与事件驱动 Advisor 纠偏**：
-   - **实时共享契约笔记**：将关键接口契约挂在既有 `workbench_epics.contracts_json`（或当前 Epic 作用域），通过 `RoleContextProvider` 新增受控切片（如 `shared_contracts`，对 Reviewer 严格返回 `restricted`）实时投影给并发同级 Worker，实现**“代码物理隔离 + 契约语义实时共享”**（严禁开放 Worker ↔ Worker 自由群聊）。
-   - **沉淀经验笔记**：开发过程中产生的理解/坑点随目标代码合入主干后再纳入主线 `.workbench/notes/`。
-   - **事件驱动 Advisor 受控下行纠偏**：仅在碰撞雷达触发 `boundary_changed` / `contract_changed` / `worktree_merge_conflict` 时唤醒 Advisor，优先在现有 `epic_plan` 内扩展 `action: 'steer_node'`（复用既有 `interveneSafepoint`，不增加工具总数，仍守住 10 项预算）对受影响同级 Worker 定向发送 `steer` 纠偏指令。
-
-### 7.2 `feat/scribe-semantic-invalidation`：符号指纹 + 1-hop 传播与 Scribe 语义失效批处理
-
-#### 核心要解决的问题
-当前 `reconcile-ops.ts` 与 `doc-linter.ts` 以 `basisHashes`（依据文件整文件 Git SHA-1 blob OID）作为唯一漂移判据：
-- 修改源码内部几行局部逻辑或注释但未改变任何导出签名时，同样会将关联笔记标为 `needs_verification`（假阳性告警）；
-- 一旦涉及行为约定变化或跨文件调用影响，单靠确定性哈希对比无法判断哪些笔记真正语义过期、哪些需要改写结论或归档；同时必须避免按每次文件修改或每个小节点频繁唤醒 Scribe，导致 Token 与延迟浪费。
-
-#### 三层节拍与两阶段演进设计
-1. **第一阶段：零 Token 常驻记账 + 符号指纹预筛 + 1-hop 传播**：
-   - **符号/声明级指纹**：在 `code-analysis` 扩展声明指纹提取函数，对笔记 `anchor` 与 `basisFiles` 关联符号提取稳定的声明摘要/指纹（存入 `workbench_code_files.facts_json` 或笔记索引 `meta_json`）。
-   - **降噪分流**：当文件整文件 `blob_sha` 发生变化但关联声明签名集合未改变时，降级标记为轻量级实现改动（不直接作为高优阻塞漂移）。
-   - **1-hop Import 传播**：当被依赖文件（exporter）的导出签名发生破坏性变更时，沿 `ProjectFileGraphV1` 导入边仅向相邻依赖方传播 **1 跳**，筛选出直接引用该边界的相邻模块笔记，与本文件命中笔记共同记入**疑似漂移账本（Suspect Notes）**（**只记账、不立刻调 LLM**）。
-2. **节点内实时解释：直接复用 Worker 热上下文**：
-   - 通过任务图节点验收规程与 Worker Skill，要求修改了接口或模块边界的 Worker 在节点收尾前趁上下文最热顺手调用 `note_record` 补记变更说明与坑点（默认 `trustState: 'observed'`），实现零额外 Agent 启动开销的实时语义解释。
-3. **第二阶段：阶段收口 / Pre-PR 批量唤醒 Scribe 裁定**：
-   - **收紧触发时机**：禁止每次源码改动、每个普通小节点结算或空闲轮询高频唤醒 Scribe；仅在 **Epic 阶段收口（Phase 完成 / `epic_completed`）、Pre-PR 门禁前置核验、或 Suspect / `observed` 积压超过阈值（及高优契约破坏）** 时按需触发（Secretary 彻底不审细粒度笔记，仅在阶段切换时帮人提供下一阶段方向选项）。
-   - **紧凑批次组装**：按单批不超过 `16 KiB` 组装 `{ changedDiffSummary, symbolSignatureDelta, suspectNotes[], observedDrafts[] }` 交给 Scribe Agent。
-   - **复用既有维护工具闭环**：Scribe 仅通过既有 `graph_maintain` 与 `note_record` 作出三类精确动作：
-     1. 语义仍成立 → `graph_maintain(action: 'verify_note')` 刷新基线并将 `observed` 升级为 `verified`；
-     2. 契约或实现逻辑变化 → `note_record` 修订或新建并通过 `supersedes` 链接旧笔记；
-     3. 职责或符号已废弃 → `graph_maintain(action: 'archive_note')` 归档清理。
-
----
-
-## 8. 核心源码索引
+> **下一步未落地特性规划**（Worktree 架构 Overlay、符号指纹与阶段收口 Scribe、DSH Host E2E、记忆与 Skill 闭环）统一维护于 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
 
 - **SQLite Schema 与知识编解码**：[schema.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/schema.ts)、[codec.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/codec.ts)、[service-types.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/service-types.ts)
 - **架构图构建、对比、对账与体检**：[architecture-bootstrap.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/architecture-bootstrap.ts)、[architecture-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/architecture-ops.ts)、[formal-diff.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/formal-diff.ts)、[reconcile-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/reconcile-ops.ts)、[reconcile-scheduler.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/reconcile-scheduler.ts)、[doc-linter.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/doc-linter.ts)、[semantic-links-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/semantic-links-ops.ts)、[query-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/query-ops.ts)、[anchor.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/anchor.ts)

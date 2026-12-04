@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,12 +12,15 @@ import { ensureWorkbenchSchema, wrapDatabaseSync } from '@dsh-workbench/workbenc
 import * as rolesEpicPlugin from '../src/index.js';
 import {
   EpicDagService,
+  MAX_ROLE_CONTEXT_TOTAL_BYTES,
   READONLY_ASK_TOOLS,
   WORKBENCH_ROLE_PRESETS,
   WORKBENCH_ROLE_SKILLS,
   askReadOnly,
+  buildRoleContextText,
   detectClaimOverlaps,
   interveneSafepoint,
+  loadWorkspaceSkillOverrides,
   registerWorkbenchSkillProvider,
   registerWorkbenchPresets,
 } from '../src/index.js';
@@ -282,10 +285,27 @@ describe('@dsh-workbench/roles-epic', () => {
 
   it('挂载中文角色 SKILL、WeakSet 去重与监听释放，并按 RoleContextProvider 为非 Reviewer 注入尾部上下文', async () => {
     expect(WORKBENCH_ROLE_SKILLS).toHaveLength(5);
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'secretary')?.content).toContain('权衡矩阵');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'secretary')?.content).toContain('已验证事实');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'secretary')?.content).toContain('Mermaid');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'advisor')?.content).toContain('不知道清单');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'advisor')?.content).toContain('四分法');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'advisor')?.content).toContain('Non-goals');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'advisor')?.content).toContain('<type>/<pkg-scope>-<topic>');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'advisor')?.content).toContain('Mermaid');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('倒金字塔');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('阶段收口');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('主动放弃的保障');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('核心不变量');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('docs/modules/*.md');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('因果叙述顺序');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('Mermaid');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')?.content).toContain('.workbench/');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')?.content).toContain('证据先行核对清单');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')?.content).toContain('Mermaid');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')?.content).toContain('blocked');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')?.content).toContain('observed');
+    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')?.content).toContain('平实因果语言');
 
     const repo = await mkdtemp(join(tmpdir(), 'dsh-wb-roles-ctx-'));
     let forkCode: Awaited<ReturnType<Context['plugin']>> | undefined;
@@ -1206,4 +1226,147 @@ describe('@dsh-workbench/roles-epic', () => {
       await rm(tmpRepo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('尾部动态上下文预算提升至 12 KiB，并支持无效切片退让与注水式动态重分配', async () => {
+    expect(MAX_ROLE_CONTEXT_TOTAL_BYTES).toBe(12288);
+
+    const advisor = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-advisor')!;
+    const scribe = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-scribe')!;
+    const reviewer = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-reviewer')!;
+
+    // 1) Advisor 订阅 4 切片，其中 domain_knowledge / project_memory 不可用时，不应浪费 2048 B 配额。
+    const archChinese = '架构核心约束。'.repeat(240); // ~5040 B UTF-8 中文
+    const staleText = '待核对节点说明：'.repeat(50); // ~1200 B UTF-8 中文
+    const advisorRes = await buildRoleContextText(
+      {
+        binding: { role: 'advisor', repoKey: 'r1', workspaceRoot: '/tmp/r1' },
+        project: async ({ slice, maxBytes }) => {
+          const text =
+            slice === 'architecture_summary'
+              ? archChinese
+              : slice === 'stale_knowledge'
+                ? staleText
+                : '';
+          if (!text) {
+            return {
+              slice,
+              availability: 'unavailable',
+              text: '',
+              byteLength: 0,
+              sourceVersion: 'v0',
+              truncated: false,
+            };
+          }
+          const out = text.slice(0, maxBytes);
+          return {
+            slice,
+            availability: 'ready',
+            text: out,
+            byteLength: Buffer.byteLength(out, 'utf8'),
+            sourceVersion: 'v1',
+            truncated: Buffer.byteLength(text, 'utf8') > maxBytes,
+          };
+        },
+      },
+      advisor,
+    );
+    expect(advisorRes).toContain(archChinese);
+    expect(advisorRes).toContain(staleText);
+    expect(Buffer.byteLength(advisorRes, 'utf8')).toBeLessThanOrEqual(MAX_ROLE_CONTEXT_TOTAL_BYTES);
+
+    // 2) Scribe 3 切片总需求超 12 KiB 时，短切片完整保留，两个超长切片均分余下配额且不切碎多字节中文。
+    const shortStale = '短漂移清单'.repeat(65); // ~975 B
+    const hugeArch = '模'.repeat(4000); // 12000 B
+    const hugeDigest = '记'.repeat(3333); // 9999 B
+    const clipUtf8 = (input: string, maxBytes: number): string => {
+      let acc = '';
+      let b = 0;
+      for (const ch of input) {
+        const cb = Buffer.byteLength(ch, 'utf8');
+        if (b + cb > maxBytes) break;
+        acc += ch;
+        b += cb;
+      }
+      return acc;
+    };
+    const reprojectedLimits: Array<{ slice: string; maxBytes: number }> = [];
+    const scribeRes = await buildRoleContextText(
+      {
+        binding: { role: 'scribe', repoKey: 'r1', workspaceRoot: '/tmp/r1' },
+        project: async ({ slice, maxBytes }) => {
+          reprojectedLimits.push({ slice, maxBytes });
+          const raw =
+            slice === 'stale_knowledge'
+              ? shortStale
+              : slice === 'architecture_summary'
+                ? hugeArch
+                : slice === 'notes_digest'
+                  ? hugeDigest
+                  : '';
+          const clipped = clipUtf8(raw, maxBytes);
+          return {
+            slice,
+            availability: 'ready',
+            text: clipped,
+            byteLength: Buffer.byteLength(clipped, 'utf8'),
+            sourceVersion: 'v2',
+            truncated: Buffer.byteLength(raw, 'utf8') > Buffer.byteLength(clipped, 'utf8'),
+          };
+        },
+      },
+      scribe,
+    );
+    expect(scribeRes).toContain(shortStale);
+    expect(Buffer.byteLength(scribeRes, 'utf8')).toBeLessThanOrEqual(MAX_ROLE_CONTEXT_TOTAL_BYTES);
+    expect(scribeRes).not.toContain('\uFFFD');
+    expect(
+      reprojectedLimits.some(
+        r => (r.slice === 'architecture_summary' || r.slice === 'notes_digest') && r.maxBytes > 4096 && r.maxBytes < 12288,
+      ),
+    ).toBe(true);
+
+    // 3) Reviewer 严禁触发任何上下文投影读取。
+    const revProjectSpy = vi.fn();
+    const revRes = await buildRoleContextText(
+      {
+        binding: { role: 'reviewer', repoKey: 'r1', workspaceRoot: '/tmp/r1' },
+        project: revProjectSpy,
+      },
+      reviewer,
+    );
+    expect(revRes).toBe('');
+    expect(revProjectSpy).not.toHaveBeenCalled();
+  });
+
+  it('工作区 .workbench/skills/doc-and-semantics-style.md 可被渐进发现，且不绕过 Reviewer 隔离', async () => {
+    const repoRoot = resolve(import.meta.dirname, '..', '..', '..');
+    const overrides = await loadWorkspaceSkillOverrides(repoRoot);
+    const docStyle = overrides.find(s => s.name === 'dsh-workbench-doc-style');
+    expect(docStyle).toBeDefined();
+    expect(docStyle?.description).toContain('Mermaid');
+    expect(docStyle?.content).toContain('因果叙述');
+    expect(docStyle?.content).toContain('docs/modules/<pkg>.md');
+
+    let reviewerProvider: { list: (opts: { cwd?: string }) => Promise<readonly { name: string }[]> } | undefined;
+    const disposeRev = registerWorkbenchSkillProvider(
+      {
+        get: key =>
+          key === 'skills'
+            ? {
+                registerProvider: (factory: (ctrl: { signal: AbortSignal; invalidate: () => void }) => typeof reviewerProvider) => {
+                  reviewerProvider = factory({ signal: new AbortController().signal, invalidate: () => undefined });
+                  return () => undefined;
+                },
+              }
+            : undefined,
+      },
+      { roleKind: 'reviewer', includeWorkspaceOverrides: false, defaultWorkspaceRoot: repoRoot },
+    );
+    try {
+      const revList = await reviewerProvider!.list({ cwd: repoRoot });
+      expect(revList.some(c => c.name === 'dsh-workbench-doc-style')).toBe(false);
+    } finally {
+      disposeRev();
+    }
+  });
 });

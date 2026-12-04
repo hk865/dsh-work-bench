@@ -1,0 +1,32 @@
+--- knowledge-note@1
+{
+  "anchor": {
+    "kind": "module",
+    "moduleId": "roles-epic"
+  },
+  "basisFiles": [
+    "packages/roles-epic/src/dispatcher.ts",
+    "packages/roles-epic/src/epic-service.ts",
+    "packages/roles-epic/src/worktree-manager.ts"
+  ],
+  "basisHashes": {
+    "packages/roles-epic/src/dispatcher.ts": "1c9bb921ed451048a819247e69c0e0af6d214ac0",
+    "packages/roles-epic/src/epic-service.ts": "2240e22fd010e928a8b6b83d3906d8a7a1d53f06",
+    "packages/roles-epic/src/worktree-manager.ts": "bad1e001a26676c5887ba4f899e13ae02ef7af65"
+  },
+  "conclusion": "任务派发必须在首个 await 前同步占位，结算时若内存绑定丢失则回退持久化尝试记录并按未合并分支 Fail-Closed 保护，严禁盲标 done。",
+  "extraAnchors": [],
+  "kind": "understanding",
+  "topic": "EpicDispatcher 并发占位与宿主重启 Worktree 结算心智模型",
+  "trustState": "verified",
+  "updatedAt": "2026-12-04T13:18:34.798Z",
+  "updatedBy": "scribe"
+}
+---
+### 核心不变量
+- `EpicDispatcher.dispatchRunnable` 在首个 `await` 前基于 `claimedNodeKeys` 完成并发冲突判定与占位，防止同时到达的唤醒重复起同一节点。
+- 派发 `worktree` 节点时 `recordNodeAttemptStart` 持久化 `repoRoot`/`worktreeId`/`worktreePath` 到 `dag_json`；`handleNodeOutcome` 跨重启也能通过 `resolveWorktreeBindingForSettlement` 重建绑定。
+- `worktree` 合入冲突立刻 `git merge --abort` 并升级 `escalated`；目录丢失但 `wb/<id>` 尚未并入 `HEAD` 时，`isBranchMergedOrAbsent` 阻断通过，杜绝丢代码。
+### 非显而易见边界与现状局限
+- 当前隔离默认值为 `overlap_gate`；切到 `worktree` 时若建树失败直接跳过该节点，绝不悄然回退共享主目录。
+- 多 Worktree 并发期间的跨工作树导出符号碰撞雷达与 `epic_plan(steer_node)` 属于当前分支 `feat/worktree-arch-overlay` 待实现范围，尚未投入使用。

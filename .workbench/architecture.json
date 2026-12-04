@@ -1,0 +1,30 @@
+{
+  "baseline": {
+    "constraints": [
+      {
+        "name": "sqlite-6-tables-limit",
+        "scope": "packages/workbench-graph/src/schema.ts"
+      },
+      {
+        "name": "reviewer-workbench-isolation",
+        "scope": "packages/quality-gate/src/index.ts"
+      },
+      {
+        "name": "refs-readonly-boundary",
+        "scope": "../refs/*"
+      }
+    ],
+    "description": "dsh-workbench 五插件分层架构（DSH Host + Cordis 非侵入集成，SQLite 严格 6 表）"
+  },
+  "crossWorkspace": {
+    "contains": [],
+    "dependsOn": []
+  },
+  "modules": [
+    "code-analysis",
+    "quality-gate",
+    "roles-epic",
+    "workbench-graph",
+    "workbench-ui"
+  ]
+}

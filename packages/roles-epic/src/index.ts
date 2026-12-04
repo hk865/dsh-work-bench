@@ -6,6 +6,8 @@ import s from '@deepseek-ai/schemastery';
 import {
   ensureWorkbenchSchema,
   resolveSharedSqlStore,
+  type ContextSliceKind,
+  type ContextSliceProjection,
   type RoleContextProvider,
   type WorkbenchGraphService,
   type WorkbenchSqlStore,
@@ -160,7 +162,39 @@ interface AgentCreatedPayload {
   agent?: AgentLikeForRoles;
 }
 
-const MAX_ROLE_CONTEXT_TOTAL_BYTES = 4096;
+export const MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288;
+
+interface RenderedSliceBlock {
+  readonly slice: ContextSliceKind;
+  readonly res: ContextSliceProjection;
+  readonly block: string;
+  readonly blockBytes: number;
+  readonly overheadBytes: number;
+}
+
+function renderSliceBlock(
+  slice: ContextSliceKind,
+  res: ContextSliceProjection,
+): RenderedSliceBlock | null {
+  if (res.availability === 'ready' && res.text.length > 0) {
+    const header = `[${slice} @ ${res.sourceVersion}]\n`;
+    const anomalyLine = res.hiddenAnomalySummary ? `\n[摘要提示] ${res.hiddenAnomalySummary}` : '';
+    const block = `${header}${res.text}${anomalyLine}`;
+    return {
+      slice,
+      res,
+      block,
+      blockBytes: Buffer.byteLength(block, 'utf8'),
+      overheadBytes: Buffer.byteLength(`${header}${anomalyLine}`, 'utf8'),
+    };
+  }
+  if (res.availability === 'stale') {
+    const block = `[${slice}] 数据已过期：${res.reason ?? 'needs_refresh'}`;
+    const blockBytes = Buffer.byteLength(block, 'utf8');
+    return { slice, res, block, blockBytes, overheadBytes: blockBytes };
+  }
+  return null;
+}
 
 function resolveStrictAgentWorkspaceRoot(
   ctxLike: StructuralContextLike,
@@ -178,8 +212,8 @@ function repoKeyFor(realRoot: string): string {
   return createHash('sha256').update(realRoot, 'utf8').digest('hex').slice(0, 16);
 }
 
-/** 从 workbench-graph 的只读上下文投影器按严格字节预算拼装尾部动态上下文。 */
-async function buildRoleContextText(
+/** 从 workbench-graph 的只读上下文投影器按 12 KiB 总预算与动态注水算法拼装尾部动态上下文。 */
+export async function buildRoleContextText(
   provider: RoleContextProvider,
   preset: WorkbenchRolePreset,
 ): Promise<string> {
@@ -187,24 +221,70 @@ async function buildRoleContextText(
     return '';
   }
 
-  const perSliceBudget = Math.max(
-    256,
-    Math.floor(MAX_ROLE_CONTEXT_TOTAL_BYTES / preset.defaultContextSlices.length),
-  );
-  const blocks: string[] = [];
-
+  // 第一轮：按总上限探明各订阅切片的真实需求，unavailable/restricted/empty 切片自然退出、零预算浪费。
+  const active: RenderedSliceBlock[] = [];
   for (const slice of preset.defaultContextSlices) {
-    const res = await provider.project({ slice, maxBytes: perSliceBudget });
-    if (res.availability === 'ready' && res.text.length > 0) {
-      const anomalyLine = res.hiddenAnomalySummary ? `\n[摘要提示] ${res.hiddenAnomalySummary}` : '';
-      blocks.push(`[${slice} @ ${res.sourceVersion}]\n${res.text}${anomalyLine}`);
-    } else if (res.availability === 'stale') {
-      blocks.push(`[${slice}] 数据已过期：${res.reason ?? 'needs_refresh'}`);
+    const res = await provider.project({ slice, maxBytes: MAX_ROLE_CONTEXT_TOTAL_BYTES });
+    const rendered = renderSliceBlock(slice, res);
+    if (rendered) {
+      active.push(rendered);
     }
   }
 
-  if (blocks.length === 0) return '';
-  let combined = blocks.join('\n\n');
+  if (active.length === 0) return '';
+
+  const fastCombined = active.map(item => item.block).join('\n\n');
+  if (Buffer.byteLength(fastCombined, 'utf8') <= MAX_ROLE_CONTEXT_TOTAL_BYTES) {
+    return fastCombined;
+  }
+
+  // 第二轮：注水式动态重分配——短切片全额保留，剩余配额均分给超长切片后按新限额重投影。
+  const sepBytes = Math.max(0, active.length - 1) * 2;
+  let remainingBudget = Math.max(0, MAX_ROLE_CONTEXT_TOTAL_BYTES - sepBytes);
+  const allocated = new Array<number>(active.length).fill(0);
+  let remainingIndices = active
+    .map((_, i) => i)
+    .sort((a, b) => active[a]!.blockBytes - active[b]!.blockBytes);
+
+  while (remainingIndices.length > 0) {
+    const fairShare = Math.floor(remainingBudget / remainingIndices.length);
+    const fit = remainingIndices.filter(i => active[i]!.blockBytes <= fairShare);
+    if (fit.length > 0) {
+      const fitSet = new Set(fit);
+      for (const i of fit) {
+        allocated[i] = active[i]!.blockBytes;
+        remainingBudget -= active[i]!.blockBytes;
+      }
+      remainingIndices = remainingIndices.filter(i => !fitSet.has(i));
+    } else {
+      const base = Math.floor(remainingBudget / remainingIndices.length);
+      const rem = remainingBudget % remainingIndices.length;
+      for (let k = 0; k < remainingIndices.length; k += 1) {
+        const idx = remainingIndices[k]!;
+        allocated[idx] = base + (k < rem ? 1 : 0);
+      }
+      break;
+    }
+  }
+
+  const finalBlocks: string[] = [];
+  for (let i = 0; i < active.length; i += 1) {
+    const item = active[i]!;
+    const quota = allocated[i]!;
+    if (item.blockBytes <= quota || item.res.availability !== 'ready') {
+      finalBlocks.push(item.block);
+      continue;
+    }
+    const targetTextBytes = Math.max(64, quota - item.overheadBytes);
+    const reproj = await provider.project({ slice: item.slice, maxBytes: targetTextBytes });
+    const rerendered = renderSliceBlock(item.slice, reproj);
+    if (rerendered) {
+      finalBlocks.push(rerendered.block);
+    }
+  }
+
+  if (finalBlocks.length === 0) return '';
+  let combined = finalBlocks.join('\n\n');
   if (Buffer.byteLength(combined, 'utf8') > MAX_ROLE_CONTEXT_TOTAL_BYTES) {
     let acc = '';
     let bytes = 0;

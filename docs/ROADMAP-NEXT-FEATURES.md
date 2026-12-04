@@ -8,6 +8,31 @@
 
 ---
 
+## 当前开发进度与待办总表（Living Plan — 防走丢清单）
+
+> 无论正在审阅文档、修改文风还是暂停切换分支，看这一张表就能立刻接上“当前做到哪了、下一步该干啥”。
+>
+> **分支与包联动命名规范**：统一采用 `<type>/<pkg-scope>-<topic>` 格式（`ca` = `code-analysis` · `graph` = `workbench-graph` · `epic` = `roles-epic` · `gate` = `quality-gate` · `ui` = `workbench-ui` · `host` = DSH Host/全栈），从分支名即可一眼看出改了哪些大模块。
+
+### 已完成基线
+- [x] `main`（`4c5e0df`）：M1–M5 五包底座落地；Worktree 重启恢复与缺失目录 Fail-Closed 修复（`roles-epic`）；`lines/archived` 真实分页与 `unavailable` 诚实态修复（`workbench-ui`）；[PRODUCT.md](PRODUCT.md) 与 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md) 初版落地。
+- [x] 仓外 `../.eval-bench/`：修复 `cordis.patch.yml` 路径查找（Fail-Fast）与 A/B 单变量对照提示，11/11 tests 通过。
+
+### Track 0：基线已封版（已提交至 `main`）
+- [x] **语义层容量与动态上下文**：`MAX_ROLE_CONTEXT_TOTAL_BYTES` 提升至 `12 KiB` 并改为注水式动态重分配；P2 阈值放宽为单模块 `12` 条 / `16 KiB`、`observed` `16` 条；5 包单测 **83/83 通过**。
+- [x] **4 层 Repo Harness + 活 `.workbench/` 自举**：更新 [AGENTS.md](../AGENTS.md)、[RUNBOOK.md](RUNBOOK.md)、7 条真实示范笔记（含 2 条 `code-analysis` 引擎选型与工具钩子维护注记），并通过 `lintKnowledge`（`clean`）。
+- [x] **模块导读与文风打磨**：已按“做什么/为什么 → 内部数据结构 → 对外与联动 → 标准主线与因果行为（末尾归纳不变量）”统一重写 5 篇 [modules/*.md](modules/workbench-graph.md) 与 [CODE-WALKTHROUGH.md](CODE-WALKTHROUGH.md)，底层细节收口到 `ARCHITECTURE.md` §4.3 与 `.workbench/notes/`，全库补齐 19 张 Mermaid 图解。
+- [x] **顶层架构文档收口（方案 A）**：已将 [ARCHITECTURE.md](ARCHITECTURE.md) 升级为唯一全系统白皮书 + 6 表 DDL 唯一真源 + 「核心工程巧思与技术选型」；将 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md) 瘦身为跨包双图联动专题，并清理重复 DDL 与未落地第 7 章草案。
+- [x] **提交 Track 0 基线**：已于 `main` 提交封版基线，并切出 Track 1 特性分支 `feat/graph-epic-ui-worktree-overlay` 准备开始功能开发。
+
+### Track 1–4：后续特性开发队列（按顺序/契约并行推进）
+- [ ] **Track 1 — `feat/graph-epic-ui-worktree-overlay`（下一开发重点｜涉及 `workbench-graph` / `roles-epic` / `workbench-ui` + `code-analysis` 雷达）**：`1 Base + N Worktree Overlays`（零新表）、零 Token 导出符号碰撞雷达、`shared_contracts` 切片、`epic_plan(steer_node)` 与 UI Overlay 高亮（详见第 2 章）。
+- [ ] **Track 2 — `feat/ca-graph-epic-scribe-invalidation`（涉及 `code-analysis` / `workbench-graph` / `roles-epic`）**：声明级签名指纹 + 1-hop 依赖传播记账 + 阶段收口 / Pre-PR Scribe `<= 16 KiB` 批整理（详见第 3 章）。
+- [ ] **Track 3 — `feat/host-gate-dsh-e2e` + A/B 实测（涉及 `DSH Host` / `quality-gate` / 评测脚本）**：真实 DSH Host CLI + `cordis.patch.yml` 端到端进程集成验证，并实跑 `.eval-bench` 对照 vs 实验组验证工具净收益（详见第 4 章）。
+- [ ] **Track 4 — `feat/graph-ui-memory-skill-loop`（涉及 `workbench-graph` / `workbench-ui`）**：实现 `KnowledgeMemorySource` 接入外部记忆、Eval-to-Skill 一键审批落盘 `.workbench/skills/`、接入历史 DSH 会话归档源（替换 `withoutArchivedAt` 的 `unavailable`）（详见第 5 章）。
+
+---
+
 ## 0. 全局架构原则：确定性代码层 vs LLM Agent 层
 
 经过 M1–M5 的落地与多轮审查加固，`dsh-workbench` 确立如下分层与低噪音节拍红线，后续 4 个特性分支均严格遵守：
@@ -34,16 +59,26 @@
 
 ## 1. 特性分支规划与开发顺序
 
-按依赖关系建议依次或契约先行并行推进以下 4 条 `<type>/<topic>` 分支：
+```mermaid
+flowchart LR
+  MAIN["main (4c5e0df)\nM1-M5 + 3项稳定性加固"] --> T0["Track 0 (当前收尾)\n12 KiB 上下文 + 文档/Harness + L2 笔记"]
+  T0 --> B1["Branch 1: feat/graph-epic-ui-worktree-overlay\n(workbench-graph + roles-epic + workbench-ui + ca雷达)"]
+  B1 --> B2["Branch 2: feat/ca-graph-epic-scribe-invalidation\n(code-analysis + workbench-graph + roles-epic)"]
+  B1 --> B3["Branch 3: feat/host-gate-dsh-e2e\n(DSH Host + quality-gate + .eval-bench A/B)"]
+  B2 --> B4["Branch 4: feat/graph-ui-memory-skill-loop\n(workbench-graph + workbench-ui)"]
+  B3 --> B4
+```
 
-1. `feat/worktree-arch-overlay` — **1 Base + N Worktree 架构叠加层与事件驱动语义协作**
-2. `feat/scribe-semantic-invalidation` — **符号指纹 + 1-hop 传播与 Scribe 语义失效批处理**
-3. `feat/dsh-host-e2e` — **真实 DSH Host（`dsh` CLI + `cordis.patch.yml`）端到端集成测试**
-4. `feat/memory-knowledge-integration` — **`KnowledgeMemorySource` 记忆融合、周期反思与 Eval-to-Skill 闭环**
+按依赖关系建议依次或契约先行并行推进以下 4 条 `<type>/<pkg-scope>-<topic>` 分支：
+
+1. `feat/graph-epic-ui-worktree-overlay` — **1 Base + N Worktree 架构叠加层与事件驱动语义协作**
+2. `feat/ca-graph-epic-scribe-invalidation` — **符号指纹 + 1-hop 传播与 Scribe 语义失效批处理**
+3. `feat/host-gate-dsh-e2e` — **真实 DSH Host（`dsh` CLI + `cordis.patch.yml`）端到端集成测试**
+4. `feat/graph-ui-memory-skill-loop` — **`KnowledgeMemorySource` 记忆融合、周期反思与 Eval-to-Skill 闭环**
 
 ---
 
-## 2. Branch 1：`feat/worktree-arch-overlay`
+## 2. Branch 1：`feat/graph-epic-ui-worktree-overlay`
 
 ### 2.1 目标与核心问题
 多 Worker 在各自独立的 `git worktree`（`wb/<id>`）内并发修改代码时：
@@ -51,6 +86,22 @@
 - **必须**解决信息孤岛冲突：A Worker 在 Worktree-A 修改公共导出签名或架构边界时，B Worker 在 Worktree-B 如何零轮询地感知并避免无用功或语义冲突。
 
 ### 2.2 架构设计：1 Base + N Overlays + 共享契约笔记
+
+```mermaid
+flowchart TB
+  MAIN["main (Base 层 .workbench/)\nline_ref = 'HEAD'"] -->|"派发隔离分支"| WTA["Worktree A (wb/<epic>-nodeA)"]
+  MAIN -->|"派发隔离分支"| WTN["Worktree B (wb/<epic>-nodeB)"]
+  WTA -->|"增量符号/边界 -> line_ref Overlay"| OV["workbench_knowledge_files\n(1 Base + N Overlays, 零新表)"]
+  WTN -->|"增量符号/边界 -> line_ref Overlay"| OV
+  WTA -->|"改动已导出符号"| RADAR["零 Token 碰撞雷达\n(code-analysis captureFileGraph + externalSymbols)"]
+  WTN -->|"改动已导出符号"| RADAR
+  RADAR -->|"OverlayCollisionEvent"| ADV["Advisor: epic_plan(steer_node)"]
+  CONTRACTS["contracts_json + shared_contracts 切片\n(仅非 Reviewer 实时可见)"] -.->|"受控语义同步"| WTA
+  CONTRACTS -.->|"受控语义同步"| WTN
+  ADV -->|"steer 纠偏"| WTN
+  WTA -->|"mergeWorktree + line_merged 清理 Overlay"| MAIN
+```
+
 1. **数据落点（零新表）**：
    - **Base 层**：主工作线（`line_ref = 'HEAD'` 或主分支名）保存在 `workbench_knowledge_files` 与 `.workbench/architecture.json` + `.workbench/modules/*.json`。
    - **Overlay 层**：每个活跃 Worktree（`lineRef = 'wb/<epicPrefix>-<nodeId>'`）的增量符号变化、临时接口变更与状态摘要通过既有 `line_ref` 维度写入 `workbench_knowledge_files`（或进程内只读叠加投影），**不直接污染主工作线 `.workbench/` 文件**；在 `handleNodeOutcome` 合并主干后随 `reconcile(..., { trigger: 'line_merged' })` 清理 Overlay 视图并将沉淀笔记归入主线。
@@ -85,7 +136,7 @@
 
 ---
 
-## 3. Branch 2：`feat/scribe-semantic-invalidation`
+## 3. Branch 2：`feat/ca-graph-epic-scribe-invalidation`
 
 ### 3.1 目标与核心问题
 当前 M2 知识漂移检测（`reconcile-ops.ts`）以整文件 `blobSha` 对比作为唯一依据：
@@ -127,7 +178,7 @@
 
 ---
 
-## 4. Branch 3：`feat/dsh-host-e2e`
+## 4. Branch 3：`feat/host-gate-dsh-e2e`
 
 ### 4.1 目标与核心问题
 目前 `dsh-workbench` 的 5 包单测主要通过真实 `Cordis Context` 配合轻量端口验证；尚缺针对真实 **DSH Host 二进制 / CLI + `cordis.patch.yml` Bundle 加载流程** 的端到端集成测试，需要真实验证：
@@ -149,7 +200,7 @@
 
 ---
 
-## 5. Branch 4：`feat/memory-knowledge-integration`
+## 5. Branch 4：`feat/graph-ui-memory-skill-loop`
 
 ### 5.1 目标与核心问题
 `workbench-graph/src/context-projection.ts` 已预留 `KnowledgeMemorySource` 接口与 `registerMemorySource` 扩展点，M5-D 已实现 `trace-exporter.ts` 的 `exportEpicEvalBundle` 与 `EvalSkillCandidate` 结构化提取。本阶段将打通“跨会话记忆检索 + 周期反思 + Eval-to-Skill 进化闭环”：

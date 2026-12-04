@@ -1,0 +1,41 @@
+{
+  "dependsOn": [
+    {
+      "reason": "调用工作区 diff 与重复检测作为确定性门禁 Grader",
+      "to": "code-analysis"
+    },
+    {
+      "reason": "共享 workbench_gate_runs 表并调用 compareArchitecture 做正式-观测检查",
+      "to": "workbench-graph"
+    }
+  ],
+  "id": "quality-gate",
+  "interfaces": [
+    {
+      "description": "Cordis tools/pre-execute 拦截与 tools.guard 守卫",
+      "id": "index",
+      "paths": [
+        "packages/quality-gate/src/index.ts"
+      ]
+    },
+    {
+      "description": "QualityGateService 验证链编排",
+      "id": "gate-service",
+      "paths": [
+        "packages/quality-gate/src/gate-service.ts"
+      ]
+    },
+    {
+      "description": "reduceVerification 双轴归约与 canRelease 放行门禁",
+      "id": "status-reducer",
+      "paths": [
+        "packages/quality-gate/src/status-reducer.ts"
+      ]
+    }
+  ],
+  "name": "Quality Gate (Pre-PR 门禁与盲审隔离)",
+  "paths": [
+    "packages/quality-gate"
+  ],
+  "responsibility": "拦截 gh pr create / git push、编排三层验证与返工上限升级、管理 K3 未知副作用复核，并在四层防线上隔离 Reviewer 访问 .workbench/。"
+}

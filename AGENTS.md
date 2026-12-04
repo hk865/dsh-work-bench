@@ -2,6 +2,11 @@
 
 所有在 `/home/hyh001/projects/agent-platform/dsh-workbench` 中开发的工程师与 AI Agent 必须严格遵守以下全部规则，违者禁止合入。
 
+> **L0–L3 仓库导航地图**：
+> - **L1 工程文档**：[docs/README.md](./docs/README.md)（Diátaxis 导航） · [产品原则](./docs/PRODUCT.md) · [系统架构](./docs/ARCHITECTURE.md) · [端到端导读](./docs/CODE-WALKTHROUGH.md) · [模块手册](./docs/modules/) · [排障手册](./docs/RUNBOOK.md) · [演进路线](./docs/ROADMAP-NEXT-FEATURES.md)
+> - **L2 语义层**：[.workbench/](./.workbench/architecture.json)（正式模块图与微型 ADR/Pitfall/Tradeoff/Flow 注记）
+> - **L3 规程与门禁**：`packages/roles-epic/src/role-skills.ts`、[.workbench/skills/doc-and-semantics-style.md](./.workbench/skills/doc-and-semantics-style.md)、`packages/quality-gate`、`graph_lint`
+
 ---
 
 ## 0. 目录边界与上游只读原则
@@ -26,7 +31,7 @@
 
 ## 2. 铁律 2 — 极简存储原则（共享单 SQLite + WAL + FTS5）
 - **单库复用**：通过 `dsh-superagent` 的 `ctx.orchestrator.store.db`（Node 内置 `node:sqlite` `DatabaseSync`）与 `store.atomic()` 共享 `<stateDir>/orchestrator.sqlite`，使用 `WAL` 模式 + `FTS5 trigram` 虚表（跨进程依赖上游 `proper-lockfile`）。
-- **表结构克制**：采用「核心关系列 + JSON 扩展列」设计，新增总表严控 **≤ 4–6 张**（规划 5 张 `workbench_*`：`workbench_knowledge_files`、`workbench_notes_fts`、`workbench_arch_snapshots`、`workbench_epics`、`workbench_gate_runs`）。
+- **表结构克制**：采用「核心关系列 + JSON 扩展列」设计，新增总表严格维持 **6 张表（`schema v3`）**：`workbench_knowledge_files`、`workbench_notes_fts`、`workbench_arch_snapshots`、`workbench_epics`、`workbench_gate_runs`、`workbench_code_files`。
 - **零侵入既有 Schema**：严禁 `ALTER` 或改写 `dsh-superagent` 原有的 9 张表（`AddColumns` 会比对 `sqlite_master` `sql`），严禁覆盖 `kv['schema']`（Workbench 元信息使用 `kv['workbench-schema']`）。
 - **单测存储一致**：所有单元与集成测试一律使用真实 `node:sqlite` `:memory:` 数据库，严禁维护第二套手写内存存储后端。
 
@@ -34,8 +39,8 @@
 
 ## 3. 铁律 3 — 模型工具与上下文红线
 - **单轮工具上限**：任意模型轮次暴露的工具总数严控 **≤ 15 个**。
-  - 独立角色 Preset（秘书 / 参谋 / 书记 / 审阅者）每轮仅挂载 6–9 个最小必需工具；
-  - Worker 会话上新增的 Workbench 工具总数不超过 **5 个**（`code_symbols`、`workspace_diff`、`graph_look`、`graph_find`、`note_record`），按需配合 `deferLoading` 或精简 Preset / PTC 模式控制单轮可见工具数不超红线。
+  - 独立角色 Preset（秘书 / 参谋 / 书记 / 审阅者）按白名单挂载 **6–10 个**工具（含渐进披露 `skill` 及角色专属 `graph_lint`/`graph_maintain`/`epic_plan`）；
+  - Worker 会话上新增的 Workbench 工具总数不超过 **5 个**（`code_symbols`、`workspace_diff`、`graph_look`、`graph_find`、`note_record`），配合可信闭包与精简输出控制单轮负载。
 - **参数严格扁平**：工具 Schema 遵守 `@deepseek-ai/dsh-tools` 契约，所有入参字段保持扁平原始类型或简单枚举，严禁深层嵌套 `oneOf`/`union`。
 - **上下文闭包注入**：`repo`、`ticketId`、`branch`、`workspaceRoot`、`sessionId` 等已知运行时上下文由插件闭包自动注入，严禁要求模型在工具参数中重复传入。
 - **输出有界**：所有代码符号查询、Diff、重复代码报告与门禁 `stderr` 透传必须执行确定性字节/条数上限截断与游标分页，严禁把未裁剪的大文件或长日志灌入上下文。

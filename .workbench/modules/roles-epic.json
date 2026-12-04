@@ -1,0 +1,48 @@
+{
+  "dependsOn": [
+    {
+      "reason": "派发与结算时捕获工作区 startTreeOid/endTreeOid",
+      "to": "code-analysis"
+    },
+    {
+      "reason": "复用共享 SqlStore 并经 RoleContextProvider 注入非 Reviewer 尾部上下文",
+      "to": "workbench-graph"
+    }
+  ],
+  "id": "roles-epic",
+  "interfaces": [
+    {
+      "description": "EpicDagService 与零表变更 StoredDagEnvelopeV2",
+      "id": "epic-service",
+      "paths": [
+        "packages/roles-epic/src/epic-service.ts"
+      ]
+    },
+    {
+      "description": "EpicDispatcher 原子占位与重启可恢复结算",
+      "id": "dispatcher",
+      "paths": [
+        "packages/roles-epic/src/dispatcher.ts"
+      ]
+    },
+    {
+      "description": "GitWorktreeManager 隔离工作树与合并回滚",
+      "id": "worktree-manager",
+      "paths": [
+        "packages/roles-epic/src/worktree-manager.ts"
+      ]
+    },
+    {
+      "description": "五角色行为与写作契约 Skill 注册器",
+      "id": "role-skills",
+      "paths": [
+        "packages/roles-epic/src/role-skills.ts"
+      ]
+    }
+  ],
+  "name": "Roles & Epic DAG (五角色与并行调度)",
+  "paths": [
+    "packages/roles-epic"
+  ],
+  "responsibility": "维护 5 类角色预设与行为 Skill、Epic DAG 状态机、并发占位、GitWorktreeManager 写隔离、重启恢复与 askReadOnly/interveneSafepoint。"
+}

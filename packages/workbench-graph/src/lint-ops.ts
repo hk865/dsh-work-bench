@@ -124,8 +124,8 @@ export async function runLintKnowledge(
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? host.defaultLineRef;
     const maxNoteBodyBytes = opts.maxNoteBodyBytes ?? 4096;
-    const maxModuleNotes = opts.maxModuleNotes ?? 8;
-    const maxModuleTotalBytes = opts.maxModuleTotalBytes ?? 8192;
+    const maxModuleNotes = opts.maxModuleNotes ?? 12;
+    const maxModuleTotalBytes = opts.maxModuleTotalBytes ?? 16384;
 
     const reconcileReport = await host.reconcile(realRoot, { lineRef, trigger: 'manual' }, signal);
     const catalog = await host.loadArchitecture(realRoot, signal);

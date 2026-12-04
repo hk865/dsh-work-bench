@@ -1,0 +1,44 @@
+{
+  "dependsOn": [
+    {
+      "reason": "消费 ProjectFileGraphV1、符号查询与 gitBlobId 支撑 formal-diff 与漂移核验",
+      "to": "code-analysis"
+    }
+  ],
+  "id": "workbench-graph",
+  "interfaces": [
+    {
+      "description": "SQLite schema v3 严格 6 表定义与共享复用",
+      "id": "schema",
+      "paths": [
+        "packages/workbench-graph/src/schema.ts"
+      ]
+    },
+    {
+      "description": ".workbench/ 规范编解码与 Tarjan 消环",
+      "id": "codec",
+      "paths": [
+        "packages/workbench-graph/src/codec.ts"
+      ]
+    },
+    {
+      "description": "RoleContextProvider 受控切片投影",
+      "id": "context-projection",
+      "paths": [
+        "packages/workbench-graph/src/context-projection.ts"
+      ]
+    },
+    {
+      "description": "图谱读写与 Scribe 维护工具",
+      "id": "tools",
+      "paths": [
+        "packages/workbench-graph/src/tools.ts"
+      ]
+    }
+  ],
+  "name": "Workbench Graph (架构图、笔记与 6 表索引)",
+  "paths": [
+    "packages/workbench-graph"
+  ],
+  "responsibility": "管理 .workbench/ Git 真源目录、SQLite 6 表持久化与 FTS5 检索、正式-观测架构比对、确定性 Doc Linter 与受控上下文投影。"
+}

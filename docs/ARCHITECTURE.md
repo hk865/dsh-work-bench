@@ -1,6 +1,8 @@
 # `dsh-workbench` 架构设计与上游契约对齐
 
-> 状态：**M0 上游源码核验基线 + `fix/m1-m2-core`（Batch 1–3）同步更新** —— 文档中引用的上游文件路径、符号名、配置键、SQL DDL 与源码行号均直接核对自 `/home/hyh001/projects/agent-platform/refs/deepseek-harness`、`/home/hyh001/projects/agent-platform/refs/dsh-superagent-prototype` 与 `/home/hyh001/projects/agent-platform/refs/coding-platform`，SQLite Schema 与控制平面已同步当前仓库实现（无猜测 API）。
+> **基线状态**：`main`（commit `4c5e0df`）+ Track 0 容量、文档与 Skill 收口（M1–M5 五包全部落地，SQLite `schema v3` 严格 6 表，83/83 单测通过）。
+>
+> **定位**：本文是整个项目的**唯一架构与技术细节白皮书**——统一沉淀 DSH/Superagent 宿主接入契约、SQLite 6 表 DDL 唯一真源，以及底层**核心工程巧思与技术选型**（双图跨包联动状态机见 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)，单包心智逻辑导读见 `docs/modules/*.md`，后续特性演进见 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)）。引用自 `/home/hyh001/projects/agent-platform/refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 的宿主接口均经过源码实查。
 
 ---
 
@@ -90,6 +92,29 @@
 - **既有 9 张表**（`src/app/store.ts:30-44,64,71-87`）：`kv`（内含 `'schema' = 11`）、`trigger`、`disposition`、`thread`、`ticket`、`decision`、`outbox`、`trigger_thread`、`effect`（包含生成列与部分索引；启动时会在 `L107-111` 通过比对 `sqlite_master` 的 `sql` 文本校验结构）。
 
 ### 2.3 五个非侵入扩展接入点（严禁修改参考仓源码）
+
+```mermaid
+flowchart LR
+  subgraph DSH["上游宿主与可选编排器 (refs 只读)"]
+    RUNTIME["DSH Runtime\ntools / systemPrompt / sessions / skills / presets / webServer"]
+    SUPER["dsh-superagent (可选)\norchestrator.store.db + worker-<ticketId>"]
+  end
+
+  subgraph WB["dsh-workbench 五大非侵入接入点"]
+    P1["1. 共享 SQLite\ngetSqlStore() 复用 store.db + atomic()"]
+    P2["2. PR 出口拦截\ntools/pre-execute 替代 before_pr"]
+    P3["3. 绕过 tools.restrict()\nagent/created 直接挂 own.candidates"]
+    P4["4. 避开 Router complete:true\n独立 Presets 92-95 + systemPrompt.context()"]
+    P5["5. 独立 Web 前缀与 Slot\n/workbench (loopback+token) + client Slot"]
+  end
+
+  SUPER -.-> P1
+  RUNTIME --> P2
+  RUNTIME --> P3
+  RUNTIME --> P4
+  RUNTIME --> P5
+```
+
 1. **共享 SQLite（`store.db` + `store.atomic()`）**：
    - `Runtime` 通过 `super(ctx, 'orchestrator')` 暴露自身（`src/app/runtime.ts:88`）。虽然 TS 类型声明将 `ctx.orchestrator` 收窄为 `SourceHost`，但运行时对象实际上就是 `Runtime`，内部持有 `readonly store: { db: DatabaseSync; atomic: <T>(op: () => T) => T }`。
    - `workbench-graph` 注入 `['orchestrator']`，通过类型化适配器接口读取 `(ctx.orchestrator as OrchestratorRuntimeInternal).store`（单测下可直接传入 `:memory:` `DatabaseSync`），初始化 `workbench_*` 扩展表，并将版本号保存在 `kv['workbench-schema']`（当前版本 `3`，绝不改动上游 9 张表及 `kv['schema']`）。
@@ -111,6 +136,14 @@
 ## 3. 共享 SQLite 扩展 Schema（`schema v3`，严格 6 张表，≤ 6 红线）
 
 与 [packages/workbench-graph/src/schema.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/schema.ts) 保持 100% 一致。所有表全部遵循**「核心关系列 + JSON 扩展列」**原则，运行在 `<stateDir>/orchestrator.sqlite`（单测为 `:memory:`），开启 `WAL` 与 `FTS5 trigram`：
+
+```mermaid
+erDiagram
+  workbench_knowledge_files ||--o| workbench_notes_fts : "doc_id == rowid (notes)"
+  workbench_knowledge_files }o--o{ workbench_code_files : "repo_key + basisFiles"
+  workbench_arch_snapshots ||--o{ workbench_epics : "baseArchSnapshotId / archSnapshotId"
+  workbench_epics ||--o{ workbench_gate_runs : "node.ticketId -> ticket_id"
+```
 
 ```sql
 -- 1. 受跟踪的 .workbench/ 明文知识文件元数据与 gitBlobId 标脏状态（doc_id 与 FTS rowid 严格绑定）
@@ -218,18 +251,36 @@ CREATE TABLE IF NOT EXISTS workbench_code_files (
 
 ## 4. 五插件架构、工具预算与控制平面设计
 
-### 4.1 插件依赖拓扑
-```text
-DSH Runtime ('tools' / 'systemPrompt' / 'sessions' / 'skills' / 'agentPresets')
-  ├──► @dsh-workbench/code-analysis   (M1：多语言只读静态分析 + Git + 重复检测 + L1/L2 缓存)
-  ├──► @dsh-workbench/workbench-graph (M2：知识/记忆/分支锚点基础设施 + 只读投影端口 + ReconcileScheduler)
-  ├──► @dsh-workbench/roles-epic      (M3a：纯角色切面/Scoped SKILL/工作线上下文复用 + 轻量 Epic DAG，不耦合知识存储)
-  ├──► @dsh-workbench/quality-gate    (M3b：三层 Eval 门禁 + 双轴纯函数状态归约 + K3 + 独立盲审触发)
-  └──► @dsh-workbench/workbench-ui    (M4：IDE 四区弹性工作台 SPA + /workbench API/SSE，消费统一归约词典)
+### 4.1 插件依赖与运行时交互拓扑
 
-可选外部桥接：dsh-superagent ('orchestrator')
-  └─ 无 Superagent 时 Workbench 在纯本地 DSH IDE 模式下独立运行（自动回退本地 SQLite）；
-     同驻时复用 orchestrator.store.db，并通过可选 ticketId 对接 GitHub / 飞书等外部工单流。
+```mermaid
+flowchart TB
+  DSH["DSH Runtime\n(tools / systemPrompt / sessions / skills / presets / webServer)"]
+  SUP["可选外部桥接: dsh-superagent\n(同驻共享 orchestrator.store.db; 无则自动回退本地 SQLite)"]
+  EVAL["仓外评测: ../.eval-bench\n(--patch dsh-workbench/cordis.patch.yml)"]
+
+  CA["@dsh-workbench/code-analysis (M1)\nTS/Py/C++ 静态图 + L1 LRU + 隔离 TreeProbe"]
+  WG["@dsh-workbench/workbench-graph (M2)\n.workbench/ 真源 + 6 表库 + RoleContextProvider"]
+  RE["@dsh-workbench/roles-epic (M3a)\n5 角色 + Epic DAG + Dispatcher + Worktree"]
+  QG["@dsh-workbench/quality-gate (M3b)\nPre-PR 门禁 + K3 + 双轴归约 + Reviewer 守卫"]
+  UI["@dsh-workbench/workbench-ui (M4)\nAdapter 投影 + /workbench HTTP/SSE + Eval 导出"]
+
+  CA -->|"ProjectFileGraphV1 / PathBoundary / gitBlobId"| WG
+  WG -->|"SqlCodeIndexStore (第6张表 L2 写穿)"| CA
+  WG -->|"getSqlStore() + 12 KiB ContextProvider + 图工具"| RE
+  CA -->|"captureWorktreeTreeOid()"| RE
+  WG -->|"getSqlStore() + compareArchitecture() + 盲审屏蔽"| QG
+  CA -->|"duplicateCheck + 盲审 strict/exclude"| QG
+  QG -->|"GateRun verdict -> handleNodeOutcome()"| RE
+  WG -->|"语义链 / verifyNote / traceDiff"| UI
+  RE -->|"onEpicEvent -> SSE / WorkScope"| UI
+  QG -->|"gateRuns / unknownReviews"| UI
+  CA -->|"ObservedGraph / probe diffstat"| UI
+
+  DSH -.->|"Cordis Context & Lifecycle"| CA
+  DSH -.->|"tools / systemPrompt / sessions / webServer"| RE
+  SUP -.->|"ticketId / orchestrator.store"| WG
+  EVAL -.->|"A/B 实验组加载 Bundle"| UI
 ```
 
 ### 4.2 工具预算与契约纪律（每轮暴露 `≤ 15` 个工具）
@@ -239,28 +290,39 @@ DSH Runtime ('tools' / 'systemPrompt' / 'sessions' / 'skills' / 'agentPresets')
   3. `graph_look`（M2）：查看架构总览、指定模块职责/依赖或具体文件归属（不直读业务源码，但可结合 M1 结构信息）。
   4. `graph_find`（M2）：基于模块元数据（优先走 SQLite）+ FTS5 trigram（短词触发词表混合降级检索）快速检索模块与知识笔记。
   5. `note_record`（M2）：把架构结论或踩坑笔记原子写回 `.workbench/notes/`（自动生成稳定前缀 + 更新 `workbench_knowledge_files` 与 FTS5）。
-- **独立角色 Preset 工具限制**：4 个独立预设（`order: 92–95`）每轮只开放 **6–9 个**必要工具，远低于 `15` 个红线。
+- **独立角色 Preset 工具限制**：4 个独立预设（`order: 92–95`）每轮只开放 **6–10 个**必要工具（含渐进式披露 `skill` 工具），远低于 `15` 个红线。
 
-### 4.3 检索加速与一致性控制平面（`fix/m1-m2-core` Batch 1–3）
-1. **M1 分层索引与防复活缓存（`code-analysis`）**：
-   - **单文件快路径**：传入明确单文件 `path` 查询 TS/Python/C++ 时直接定位解析，跳过整仓扫描；大仓 C++ 传入目录 `prefix` 时跳过无关目录的超大文件。
-   - **L1 有界工作集 LRU + L2 SQLite 写穿**：通过内存有界 `WorkingSetCodeIndex` 与 `workbench_code_files`（由 `workbench-graph` 经 `CodeIndexStore` 端口提供并随插件卸载安全关闭 `markClosed()`）形成两级缓存，每次命中均需通过 `PathBoundary` 读取实际文件并用 SHA-256 与文件元信息比对校验（避免外部软链替换或删除后返回过期事实），做到 `cache-off` / `cold` / `LRU` / `SQLite` 四路输出严格等价。
-   - **失效代次防晚到复活**：按工作区（`workspaceInvalidationGen`）与路径（上限 4096 的 `pathInvalidationGen`）推进失效代次。监听 Cordis `'tools/result'` 事件，对写文件工具精确 `invalidatePath`，对 `bash`/`pwsh` 全工作区失效。若在失效前启动的慢速解析于失效后才返回，代次校验失败后禁止写入 L1/L2。
-   - **策略模式（`freshnessMode` & `writeThrough`）**：支持 `cache_first`、`hybrid`（默认）、`strict`；其中对 `dsh-workbench-reviewer` / `reviewer-*` 工具通过可信闭包强制锁定 `strict`（绕过一切 L1/L2 读写）。
+### 4.3 核心工程巧思、底层技术选型与控制平面
+1. **M1 轻量静态引擎选型与“顺手维护缓存”机制（`code-analysis`）**：
+   - **为什么不用重型 IDE LSP 常驻集群**：多 Worktree 并行跑短寿命 Worker 时，为每个工作树起 `tsserver` / `pyright` / `clangd` 进程集群会导致内存暴涨、冷启动慢且易残余孤儿进程。因此按三门语言分别采用可控轻引擎：**TypeScript** 内嵌 `typescript` 编译器 + `typescript-light-scan.ts`（单文件直走快路径）；**Python** 使用 `python3 -I -S` 隔离站点包运行标准库 `ast`（`scripts/python-source-query.py`，零外部依赖）；**C++** 同样以 `python3 -I -S` 跑 `scripts/cpp-source-query.py` 动态加载 `libclang.so.1` 并存进专用 `CppSourceIndex`，可随 `service.close()` 同步干净卸载。
+   - **借 `tools/pre-execute` & `tools/result` 顺手维护语言缓存**（`code-analysis/src/index.ts#L172-L245`）：
+     - **读即预热**：成功调用 `read` / `read_file` / `view_file` / `cat` 后记录访问并在后台异步 `warmPathCache`，紧接着的 `code_symbols` 直接命中；
+     - **写分级失效**：写普通源码只做单路径 `invalidatePath`；改到 `package.json`、`tsconfig.json`、`pyproject.toml`、`compile_commands.json`、`CMakeLists.txt` 自动升级为全工作区 `invalidateWorkspace`；
+     - **Shell 夹心增量探脏**：`bash`/`pwsh` 执行前先在 `tools/pre-execute` 隔离拍 `preShellTrees`，执行后在 `tools/result` 跑 `probeDirtyPaths`（隔离 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + 只读 `GIT_ALTERNATE_OBJECT_DIRECTORIES`）算 `git diff-tree`，超 `BASH_PROBE_MAX_INCREMENTAL_PATHS = 200` 路径或异常则退回 `full_fallback`，**零污染真实 `.git/objects`**。
+   - **L1 有界 LRU + L2 SQLite 四路等价 & 防复活**：`WorkingSetCodeIndex` 与 `workbench_code_files` 每次命中必经 `PathBoundary` 实核 `blob_sha` 与元信息，做到 `cache-off` / `cold` / `LRU` / `SQLite` 四路等价；内部推进 `workspaceInvalidationGen` 与上限 `4096` 的 `pathInvalidationGen`，拒绝滞后异步解析写脏新缓存；对 Reviewer 闭包锁定 `strict + excludeKnowledgeDir`。
 
-2. **M2 受控 Git 探针与调度收敛器（`workbench-graph`）**：
-   - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`LANG=C`/`LANGUAGE=C`、`GIT_OPTIONAL_LOCKS=0`），按 NUL 字节与字段计数解析 `branch.oid`、`branch.head` 及类型 `1`/`2`(重命名同时收录新旧双路径)/`u`/`?` 变更记录；非 Git 仓库通过 `computeKnowledgeDirFingerprint` 对 `.workbench/` 下各层受跟踪文件收集 `(relPath, size, mtimeMs)` 生成指纹。
-   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维度维护 `requestedGen` / `appliedGen` 与唯一 `inFlight` 扫描。`hybrid` 在无 pending 线索时 **0 磁盘 / 0 Git I/O**；触发 `'tools/result'`（写入 `.workbench/` 或执行 shell）或 Worker `'agent/status' === 'idle'` 时探测并合并对账，运行期间若产生新写入自动补跑下一代（连续失败上限 `3` 次）；单请求中止仅拒绝调用方自身等待，不打断共享后台扫描；`strict` 会等待先发在途扫描结束并强制启动一轮覆盖当前时间点的新扫描。
-   - **Reviewer 运行时双隔离**（`workbench-graph/src/index.ts`）：检测到 Reviewer 角色后，**既不挂载 M2 知识库工具，也不注入 `dsh-workbench-stale-knowledge` 上下文**，同时通过 `WeakSet` 防止重复 `agent/created` 多次注册，停机时先停定时器与事件监听，等待 `scheduler.close()` 收敛后再关闭数据库。
+2. **M2 Git 明文真源、受控探针、混合检索与体检阈值（`workbench-graph`）**：
+   - **为什么 `.workbench/` 放 Git、SQLite 只做可重建索引**：规范 ASCII JSON 与“一笔记一文件”支持多人/多机分布式协作与未来 Git 原生三方合并（二进制 SQLite 不可合并）；支撑现行分支与 Worktree 并发版本管理（`line_ref`）；让知识改动与代码改动在 Commit / PR / Eval 轨迹中并排呈现归因。
+   - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`GIT_OPTIONAL_LOCKS=0`）解析变更与重命名；非 Git 仓库按 `(relPath, size, mtimeMs)` 生成指纹。
+   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维护 `requestedGen` / `appliedGen` 与唯一 `inFlight`。`hybrid` 在无 pending 时 **0 磁盘 / 0 Git I/O**（为高频只读延迟主动放弃对绕过钩子改盘的瞬时强一致）；触发 `tools/result`（写入 `.workbench/`）或 Worker `agent/status === 'idle'` 时探测合并，运行期间有新写入自动闭环补跑（连错上限 3 次）；`strict` 等在途结束后实盘重扫。
+   - **中英文混合召回与中文适配体检阈值**：`runFind` 对 `>= 3` 字符走 FTS5 `trigram` + 加权 `bm25(0, 0, anchor:4, topic:6, conclusion:2, body:1)`，对 `< 3` 字符短词走精确子串过滤，统一按 `matchTier > fieldTier > intraScore` 排序；P2 默认阈值已调优为**单条正文 `4096 B`（硬读取上限 `4 MiB`）、单模块 `12` 条 / `16384 B`、未复核 `observed` 草稿 `16` 条**（适配阶段收口 Scribe 批整理），且 `classifyFragmentedModule` 仅数归属于本模块的子目录（排除外部文档引用）防误拆。
+   - **Reviewer 隔离与停机顺序**（`workbench-graph/src/index.ts`）：对 Reviewer 既不注册图工具也不注入上下文（`RoleContextProvider` 先于读取返回 `restricted`）；停机先摘监听与定时器、等 `scheduler.close()` 收敛再关库。
 
-3. **M3 质量门禁 Fail-Closed 控制面（`quality-gate`）**：
-   - 正式架构比较强制使用 `{ persistSnapshot: false, freshnessMode: 'strict' }`；重复检测强制 `{ includeDuplicates: true, freshnessMode: 'strict' }`。
-   - 引入结构化判定 `GateCheckOutcome`（`disabled | not_applicable | passed | failed`）：启用了检查但依赖服务不可用、检测被拒绝或中断、工作区不可访问、`.workbench/` 半初始化或 `HEAD` 曾提交过 `architecture.json` 后被删除，一律判定 `failed` 禁止放行；仅在确认空/未初始化或非 Git 仓库场景明确标记 `not_applicable`。
-   - `tools/pre-execute` 遇调用信号中止返回 `{ kind: 'cancel' }`，绝不把人工中止记作失败次数写入 `workbench_gate_runs`。
+3. **M3a `12 KiB` 注水式上下文、并发占位与 Worktree 重启恢复（`roles-epic`）**：
+   - **`12 KiB` 注水式动态上下文分配**（`roles-epic/src/index.ts` `MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288`）：两轮探测——返回 `unavailable` / `restricted` / empty 的切片退让出零预算；总和超 `12 KiB` 时保全短切片，剩余配额均分重投影，并按 Unicode 码点安全裁剪 UTF-8。
+   - **首个 `await` 前占位 & 重启 Fail-Closed**：`dispatchRunnable` 在首个异步 I/O 前同步锁入 `claimedNodeKeys`；显式 `worktree` 建树失败绝不回退共享目录；`recordNodeAttemptStart` 将 `repoRoot`、`worktreeId`、`worktreePath` 持久化进 `attempts[]`；结算经 `resolveWorktreeBindingForSettlement` 三层恢复，遇冲突立即 `git merge --abort` 升级 `escalated`，目录失踪但 `isBranchMergedOrAbsent` 检出未合入提交则 Fail-Closed 标 `blocked`。
+
+4. **M3b 质量门禁 Fail-Closed 控制面（`quality-gate`）**：
+   - 正式架构比较强制 `{ persistSnapshot: false, freshnessMode: 'strict' }`；重复检测强制 `{ includeDuplicates: true, freshnessMode: 'strict' }`。
+   - 结构化判定 `GateCheckOutcome`（`disabled | not_applicable | passed | failed`）：依赖不可用、半初始化或 `HEAD` 曾提交 `architecture.json` 后被删一律判 `failed` 阻断；`tools/pre-execute` 遇中止返回 `{ kind: 'cancel' }`，不写入虚假失败记录。
+
+5. **M4 双轨增量 Eval Trace 与诚实 UI 投影（`workbench-ui`）**：
+   - **双轨增量导出**（`trace-exporter.ts` `exportEpicEvalBundle`）：无冗余汇集“项目侧”（`startTreeOid..endTreeOid` 经隔离 `getWorkspaceProbeGitEnv` 统计 diffstat + `compareArchitecture` 前后架构差异）与“Agent 侧”（`RunStepStore` + `unknownReviews` + DSH `session.v4.jsonl`），并抽取 `rework_pattern` / `unknown_side_effect` / `concurrency_overlap` 候选。
+   - **SSE 背压与状态诚实原则**：`WorkbenchChangeFeed`（512 条游标重放、最多 4 路流、`429` 限流、64 KiB 背压）；`lines/archived` 真实游标分页（1..200），尚未接入外部历史会话归档源的 `withoutArchivedAt` 明确返回 `{ status: 'unavailable', reason }`，绝不伪造 `exact: 0`。
 
 ### 4.4 M3–M4 角色边界、上下文接力与 IDE 双面板定位
 - **角色的四维职责拆分（对抗 Context 暴增与 Lost-in-the-middle）**：
-  - 拆角色不是拟人化排班机，而是为了做**上下文切面压缩 + 注意力防火墙 + 盲审隔离**。每个角色必须同时明确：**① 可见信息面（Context Slice）**、**② 通信层级（`Secretary / Advisor / Scribe` 负责向人聚合发“请你决定”，`Worker / Reviewer` 只出折叠的“请知悉”免打扰）**、**③ 行为契约（Scoped `SKILL.md` 承担约 90% 行为规范）**与 **④ 工具集与模型适配（6–9 个最小工具）**。
+  - 拆角色不是拟人化排班机，而是为了做**上下文切面压缩 + 注意力防火墙 + 盲审隔离**。每个角色必须同时明确：**① 可见信息面（Context Slice）**、**② 通信层级（`Secretary / Advisor / Scribe` 负责向人聚合发“请你决定”，`Worker / Reviewer` 只出折叠的“请知悉”免打扰）**、**③ 行为契约（Scoped `SKILL.md` 承担约 90% 行为规范）**与 **④ 工具集与模型适配（6–10 个最小工具）**。
   - **独立运行与解耦原则**：`roles-epic` **绝不维护任何知识库/记忆存储**，也不强制依赖 `dsh-superagent`；仅通过极薄的会话绑定只读投影端口 `RoleContextProvider`（宿主绑定 `{ role, repoKey, workspaceRoot, ticketId, sessionId }`，读取传入 `{ slice, maxBytes, cursor? }`，严格按 UTF-8 字节预算裁剪并带 `sourceVersion` / `availability` / `truncated`）消费上下文，Reviewer 在选源阶段即物理排除 `.workbench/` 并从干净上下文启动。
 - **三层上下文接力（复用感知 vs. 长上下文衰减）**：
   - **同 Session 内热复用**：依赖 DSH 原生 `compaction-tool-result-pruner` + `compaction-basic` 修剪早期大工具输出，并把动态焦点的 `systemPrompt.context(...)` 投射在对话尾部，保护 KV Prefix Cache；
@@ -273,6 +335,20 @@ DSH Runtime ('tools' / 'systemPrompt' / 'sessions' / 'skills' / 'agentPresets')
   - **`Workbench`（`/workbench`）**：专注本地开发者主交互面（指令与裁决汇流）、可控多窗格与双图大窗格（对齐 `refs/coding-platform` `b297b2d0` 四区弹性布局）、角色协作与 PR 前门禁；二者需要联调外部工单时仅通过可选 `ticketId` 互链，不互相替代，也不在前端自造第二套工单队列或冲突状态词。
 
 ### 4.5 双轴纯函数状态归约、Git 分支锚点与三层 Eval 契约
+
+```mermaid
+flowchart LR
+  GIT["Git 分支与工作树\n(main Base / wb/<id> Worktree)"] -->|"采集 Anchor (branch, headOid, dirty)"| FRESH{"Anchor 比对\ncurrent / stale / unknown"}
+  G1["1. 确定性 Grader\n(单测 / 构建 / formal_diff / Invariant)"] --> RED["reduceVerification\n(conclusion x freshness x coverage)"]
+  G2["2. 盲审 Model Judge\n(严格屏蔽 .workbench/)"] --> RED
+  K3["K3 运行窗追踪\n(unknownCallReview)"] --> GATE{"canRelease\n全部过关?"}
+  FRESH --> GATE
+  RED --> GATE
+  G3["3. Human Gate\n(超3轮 escalate / 高风险审批, 绑定 Anchor)"] --> GATE
+  GATE -->|"通过"| ALLOW["放行 Merge / PR"]
+  GATE -->|"阻断"| DENY["deny / escalated (保留现场)"]
+```
+
 - **双轴纯函数归约（零新 SQLite 表，对齐 `dsh-superagent` `stage.ts` 与 CI/CD Check Runs）**：
   - 数据库只存客观运行事实，UI、`graph_look` / `graph_find`、`roles-epic` 与 `quality-gate` 共用同一组纯函数，彻底拆开**任务执行进度（`lifecycle`）**与**验证证据健康（`verification`）**：
     - **`lifecycle(facts)`**：Ticket 复用 `ticketStage(ticket)`；Epic 节点严格区分**`runnable`（上游依赖已满足、等待启动）**与 **`ready`（Worker 已提交交付请求）**，消除 `ready` 二义性。重跑门禁或架构扫描绝不改写任务执行阶段；
@@ -303,7 +379,7 @@ DSH Runtime ('tools' / 'systemPrompt' / 'sessions' / 'skills' / 'agentPresets')
 
 ---
 
-## 6. M1–M4 职责边界定稿与契约先行并行演进路线
+## 6. M1–M4 五包职责边界
 
 | 阶段 / 包 | 最终职责定位 | 严格排除项（零串层） |
 |---|---|---|
@@ -313,13 +389,4 @@ DSH Runtime ('tools' / 'systemPrompt' / 'sessions' / 'skills' / 'agentPresets')
 | **M3b** `quality-gate` | **三层 Eval 门禁 + 双轴状态归约核**：共享 `lifecycle × verification` 与 `canRelease`、确定性/可插拔领域检查器、K3 采集、独立 Reviewer 会话触发、最多 3 轮返工与两级 Rescue | 不改写 Epic 任务状态，不允许模型自评豁免确定性失败 |
 | **M4** `workbench-ui` | **IDE 四区弹性工作台**：承接 `refs/coding-platform`（`b297b2d0` 及后续优化）前端布局、`/workbench` 聚合 API/SSE、消费统一归约词典 | 不复制 `Superagent` `/orchestrator` 运维列表，前端不自造状态语义 |
 
-### 契约先行 + 无冲突并行分支节奏
-1. **基线**：`fix/m1-m2-core`（已完成 M1/M2/M3 Gate Batch 1–3 与本文档基线）。
-2. **Phase 1（先定公共契约，单分支）—— `feat/m2-knowledge-memory-ports`**：
-   - 仅改 `packages/workbench-graph`：导出共享 `Anchor` / `freshness` 对比原语，为 `workbench_arch_snapshots` 落盘 `anchor`，提供面向角色的只读 `RoleContextProvider` 投影端口（含 Reviewer 物理过滤 `.workbench/`），并预留领域 `Memory / Knowledge` 挂载端口。
-3. **Phase 2（彻底解耦、真正无冲突双线并行）**：
-   - **`feat/m3-roles-skills-context`**（仅改 `packages/roles-epic`）：消费 Phase 1 的只读投影契约，落地 4 角色中文 `SKILL.md`、尾部动态 `systemPrompt.context`、清理 `presets.ts:68`、修全监听清理与 `askReadOnly`/`interveneSafepoint` 回执；
-   - **`feat/m3-quality-gate-runtime`**（仅改 `packages/quality-gate`）：消费 Phase 1 的 `Anchor` 契约，落地双轴纯函数状态归约（含先算 `summary` 再折叠）、三层 `GraderOutcome` 与可插拔 `InvariantChecker`、K3 运行时采集与独立 Reviewer 会话接线；
-   - *随后 `feat/m3-epic-scribe-wiring`*（仅改 `packages/roles-epic`）：接通 Epic `plan_only -> execute`（纯本地 DSH + 可选 `ticketId` 桥接 Superagent）及 Scribe 核对，完成真模型 E2E。
-4. **Phase 3（等 Claude 前端收口后汇合）—— `feat/m4-workbench-ui`**：
-   - 期间所有分支**严禁触碰 `packages/workbench-ui`**；待 UI 定稿再合入新底座对齐 `/workbench/api/*` 与双轴归约词典。
+> **当前进展与下一阶段特性规划**（Worktree Overlay、符号指纹与阶段收口 Scribe、真实 DSH E2E、记忆与 Skill 闭环）统一维护在 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) 顶部的 Living Plan 清单中；模块级入门逻辑导读见 [docs/modules/](README.md)。

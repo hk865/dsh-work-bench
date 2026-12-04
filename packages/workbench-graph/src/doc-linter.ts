@@ -80,11 +80,11 @@ export interface KnowledgeLintOptions {
   readonly minUnownedFiles?: number;
   /** P2：单条笔记正文最大字节数（默认 4096）。 */
   readonly maxNoteBodyBytes?: number;
-  /** P2：单模块最多关联笔记数（默认 8）。 */
+  /** P2：单模块最多关联笔记数（默认 12）。 */
   readonly maxModuleNotes?: number;
-  /** P2：单模块聚合笔记最大字节数（默认 8192）。 */
+  /** P2：单模块聚合笔记最大字节数（默认 16384）。 */
   readonly maxModuleTotalBytes?: number;
-  /** P2：`observed` 未复核一线草稿堆积提示阈值（默认 6）。 */
+  /** P2：`observed` 未复核一线草稿堆积提示阈值（默认 16）。 */
   readonly maxObservedNotes?: number;
 }
 
@@ -188,7 +188,7 @@ export function evaluateKnowledgeDrift(
   const minStaleNotes = input.options?.minStaleNotes ?? 3;
   const minStaleRatio = input.options?.minStaleRatio ?? 0.25;
   const minUnownedFiles = input.options?.minUnownedFiles ?? 5;
-  const maxObservedNotes = input.options?.maxObservedNotes ?? 6;
+  const maxObservedNotes = input.options?.maxObservedNotes ?? 16;
 
   const highPriorityStaleCount = input.changedBasisNotes.filter(note =>
     HIGH_PRIORITY_KINDS.has(note.kind),
