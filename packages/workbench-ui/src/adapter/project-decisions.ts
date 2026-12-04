@@ -1,0 +1,472 @@
+/**
+ * `@dsh-workbench/workbench-ui` 人工待决策卡队列与知识告警投影函数。
+ */
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import * as path from 'node:path';
+import { promisify } from 'node:util';
+import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
+import type { GateRunRecord, UnknownCallReviewRecord } from '@dsh-workbench/quality-gate';
+import type {
+  EpicDagNode,
+  EpicNodeDisposition,
+  EpicNodeRun,
+  EpicNodeStatus,
+  EpicRecord,
+  EpicStatus,
+  RolesEpicService,
+} from '@dsh-workbench/roles-epic';
+import type {
+  KnowledgeDriftReport,
+  LoadedArchitectureCatalog,
+  ModuleFileV1,
+  SemanticFlowRecord,
+  SemanticLinkRecord,
+} from '@dsh-workbench/workbench-graph';
+import type {
+  AdoptedArchitecture,
+  ModuleDefinition,
+} from '../contracts/architecture-catalog.js';
+import type {
+  CodeGraphEdge,
+  CodeGraphNode,
+  ObservedCaptureRef,
+} from '../contracts/architecture-inspection.js';
+import type { ArchitectureObservationStateV1 } from '../contracts/architecture-observation.js';
+import type {
+  ArchitectureFileHitV1,
+  ArchitectureFindResultV1,
+  ArchitectureGroupV1,
+  ArchitectureModuleHitV1,
+  ArchitectureWorkScopeV1,
+} from '../contracts/architecture-search.js';
+import type { VersionPin } from '../contracts/core/identity.js';
+import type {
+  DecisionOptionV1,
+  DecisionSourceV1,
+  DecisionSubjectV1,
+  NoticeCategoryV1,
+  NoticePositionV1,
+} from '../contracts/goal-decisions.js';
+import type { CoreScope } from '../contracts/host-http.js';
+import type { KnowledgeCommitStatus } from '../contracts/knowledge.js';
+import {
+  isSemanticRelation,
+  type LinkEndRequestV1,
+  type LinkEvidenceStoredV1,
+  type LinkVerificationV1,
+  type NoteAnchorV1,
+  type SemanticRelationV1,
+} from '../contracts/note.js';
+import type {
+  AcceptanceObligation,
+  Disposition,
+  Phase,
+  PlanRevisionSnapshot,
+  PlanStage,
+  PlanTaskAssignment,
+  RuntimeTask,
+  TaskDispositionChangeV1,
+} from '../contracts/plan.js';
+import type { PlatformDutyV1 } from '../contracts/platform-duty.js';
+import type { QueryJobRef, QueryRoundKind } from '../contracts/query-job.js';
+import type { RoleLineDutyV1 } from '../contracts/role-line-duties.js';
+import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES } from '../contracts/role-line-duties.js';
+import type { SemanticEndV1, SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '../contracts/semantic-layer.js';
+import type { TaskGraph, TaskRow } from '../contracts/task-graph.js';
+import type {
+  LineControlV1,
+  LineNameV1,
+  LineOwnStateV1,
+  LineRowV1,
+  LineStatusV1,
+  WorkLineDetailV1,
+  WorkLineListV1,
+} from '../contracts/work-line.js';
+import type { UncommittedFileV1 } from '../contracts/workspace-files.js';
+
+import {
+  buildDefaultRoleLimits,
+  cursorFromIso,
+  dutyForRoleName,
+  dutyTitleCn,
+  gateFeedbackText,
+  makeGoalRef,
+  mapEpicToDisplayPhase,
+  mapNodeStatusToPhase,
+  MAX_LIST_FILES,
+  MAX_READ_FILE_BYTES,
+  nodeSummaryText,
+  presetSessionId,
+  sha256Hex,
+  SKIP_WALK_DIRS,
+  type CachedFileGraph,
+  type UiCommandRun,
+  type UiRequestRound,
+  type UiRequestThread,
+  type UiRuleRecord,
+  type WorkspaceRegistration,
+} from './shared.js';
+
+/**
+ * 构建真实待决策卡队列与知识通知列表（涵盖草案确认、声明重叠、Gate 失败与知识漂移笔记）。
+ */
+export function projectDecisionQueue(params: {
+  scope: CoreScope;
+  epics: readonly EpicRecord[];
+  gateRunsByEpic: ReadonlyMap<string, readonly GateRunRecord[]>;
+  lintReport: KnowledgeDriftReport | null;
+  rolesEpic?: RolesEpicService;
+  unknownReviews?: readonly UnknownCallReviewRecord[];
+  answeredCards: ReadonlyMap<string, { optionId: string; text: string; respondedAt: string }>;
+  seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>>;
+}): {
+  waitingAnswer: Array<Record<string, unknown>>;
+  answeredPendingApplication: Array<Record<string, unknown>>;
+  history: Array<Record<string, unknown>>;
+  notices: Array<Record<string, unknown>>;
+  counts: {
+    waitingAnswer: number;
+    answeredPendingApplication: number;
+    notices: Partial<Record<NoticeCategoryV1, number>>;
+  };
+  countsComplete: boolean;
+  nextCursor: string | null;
+  sourceCursor: unknown;
+  seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>>;
+  displayToken: string | null;
+  capabilities: Array<{ source: string; availability: 'available' }>;
+} {
+  const { scope, epics, gateRunsByEpic, lintReport, rolesEpic, unknownReviews = [], answeredCards, seenThrough } = params;
+  const waitingAnswer: Array<Record<string, unknown>> = [];
+  const history: Array<Record<string, unknown>> = [];
+  const notices: Array<Record<string, unknown>> = [];
+  const nowIso = new Date().toISOString();
+
+  const buildCard = (card: {
+    cardKey: string;
+    source: DecisionSourceV1;
+    subject: DecisionSubjectV1;
+    openedAt: string;
+    options: DecisionOptionV1[];
+    objects: Array<Record<string, unknown>>;
+    taskRef?: { projectId: string; goalId: string; taskId: string } | null;
+    runRef?: { aggregateType: 'Run'; projectId: string; goalId: string; runId: string } | null;
+    requestRef?: QueryJobRef | null;
+    actions?: string[];
+  }) => {
+    const answered = answeredCards.get(card.cardKey);
+    const base = {
+      cardKey: card.cardKey,
+      source: card.source,
+      state: answered ? 'applied' : 'waiting_answer',
+      subject: card.subject,
+      senderSessionRef: { projectId: scope.projectId, sessionId: presetSessionId('adviser') },
+      requestRef: card.requestRef ?? null,
+      objects: card.objects,
+      options: card.options,
+      answer: answered
+        ? {
+            decision: {
+              selection:
+                answered.optionId === 'other'
+                  ? { kind: 'other' }
+                  : { kind: 'option', optionId: answered.optionId },
+            },
+            respondedAt: answered.respondedAt,
+            bodyRef: null,
+          }
+        : null,
+      answerMessageRef: null,
+      application: answered ? { appliedAt: answered.respondedAt } : null,
+      openedAt: card.openedAt,
+      taskRef: card.taskRef ?? null,
+      runRef: card.runRef ?? null,
+      readOnly: false,
+      actions: card.actions ?? [],
+    };
+    if (answered) history.push(base);
+    else waitingAnswer.push(base);
+  };
+
+  for (const epic of epics) {
+    const goalRef = makeGoalRef(scope.projectId, epic.id);
+    const subject: DecisionSubjectV1 = { kind: 'goal', goalRef };
+    const goalPin: VersionPin = { ref: goalRef, revision: Math.max(1, epic.revision ?? 1) };
+
+    // 1. 草案 Epic 等待人确认并派工
+    if (epic.status === 'draft' || epic.status === 'awaiting_confirm') {
+      const proposalRef = {
+        aggregateType: 'PlanProposal' as const,
+        projectId: scope.projectId,
+        workspaceId: scope.workspaceId,
+        proposalId: `proposal-${epic.id}`,
+      };
+      buildCard({
+        cardKey: `epic-draft:${epic.id}`,
+        source: {
+          kind: 'candidate',
+          key: `candidate:${epic.id}`,
+          subject,
+          pins: [goalPin, { ref: proposalRef, revision: Math.max(1, epic.revision ?? 1) }],
+        },
+        subject,
+        openedAt: epic.updatedAt,
+        requestRef: {
+          aggregateType: 'QueryJob',
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
+          queryJobId: `q-${epic.id}-plan`,
+        },
+        objects: [
+          {
+            kind: 'aggregate',
+            pin: { ref: proposalRef, revision: Math.max(1, epic.revision ?? 1) },
+            label: `计划草案 · ${epic.title}（${epic.nodes.length} 个任务）`,
+          },
+        ],
+        options: [
+          { id: 'confirm_epic', label: '确认草案并准备派工', effect: 'apply' },
+          { id: 'cancel_epic', label: '退回/取消草案', effect: 'reject' },
+        ],
+      });
+    }
+
+    // 2. 同批节点声明路径重叠预警
+    const overlaps = rolesEpic ? rolesEpic.detectClaimOverlaps(epic.nodes) : [];
+    if (overlaps.length > 0 && epic.status !== 'cancelled' && epic.status !== 'done') {
+      const overlapTargets = [...new Set(overlaps.map((o) => o.target))];
+      buildCard({
+        cardKey: `epic-overlap:${epic.id}`,
+        source: {
+          kind: 'goal_conflict',
+          key: `goal-conflict:${epic.id}`,
+          subject,
+          pins: [goalPin],
+        },
+        subject,
+        openedAt: epic.updatedAt,
+        objects: overlapTargets.slice(0, 6).map((t) => ({
+          kind: 'file',
+          workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
+          path: t,
+          digest: null,
+          label: `并发声明冲突：${t}`,
+        })),
+        options: [
+          { id: 'serialize_batches', label: '串行化重叠批次', effect: 'apply' },
+          { id: 'ack_overlap', label: '忽略并继续执行', effect: 'defer' },
+        ],
+      });
+    }
+
+    // 3. QualityGate 失败、自动返工封顶或升级卡
+    const gates = gateRunsByEpic.get(epic.id) ?? [];
+    const latestGate = gates.at(-1);
+    if (latestGate && (latestGate.verdict === 'retry' || latestGate.verdict === 'escalated')) {
+      const gateTask = { projectId: scope.projectId, goalId: epic.id, taskId: '__epic_gate__' };
+      const runRef = {
+        aggregateType: 'Run' as const,
+        projectId: scope.projectId,
+        goalId: epic.id,
+        runId: latestGate.id,
+      };
+      const isReworkCap = latestGate.evidence['stopReason'] === 'auto_rework_cap_reached';
+      buildCard({
+        cardKey: `gate-fail:${epic.id}:${latestGate.id}`,
+        source: {
+          kind: 'goal_cause',
+          key: `goal-cause:${epic.id}:${latestGate.attempt}`,
+          subject,
+          pins: [goalPin, { ref: runRef, revision: latestGate.attempt }],
+        },
+        subject,
+        openedAt: latestGate.createdAt,
+        taskRef: gateTask,
+        runRef,
+        actions: ['reverify', 'requeue'],
+        objects: [
+          {
+            kind: 'aggregate',
+            pin: { ref: runRef, revision: latestGate.attempt },
+            label: isReworkCap
+              ? `自动返工达上限（第 ${latestGate.attempt} 轮）：${gateFeedbackText(latestGate)}`
+              : `质量门禁未通过（第 ${latestGate.attempt} 次）：${gateFeedbackText(latestGate)}`,
+            ...(isReworkCap ? { stopReason: 'auto_rework_cap_reached' } : {}),
+          },
+        ],
+        options: [
+          { id: 'reverify_gate', label: '重新运行 Pre-PR 检查', effect: 'apply' },
+          { id: 'defer_gate', label: '暂缓处理', effect: 'defer' },
+        ],
+      });
+    }
+  }
+
+  // 3b. 未知副作用复核卡（open / held / resolved）
+  for (const rev of unknownReviews) {
+    const gid = rev.epicId ?? epics[0]?.id ?? 'default';
+    const goalRef = makeGoalRef(scope.projectId, gid);
+    const subject: DecisionSubjectV1 = { kind: 'goal', goalRef };
+    const runRef = {
+      aggregateType: 'Run' as const,
+      projectId: scope.projectId,
+      goalId: gid,
+      runId: rev.runId,
+    };
+    const isResolvedOnStore = rev.status === 'resolved';
+    const cardKey = `unknown-review:${rev.runId}`;
+    if (isResolvedOnStore && !answeredCards.has(cardKey)) {
+      // 持久化层已被直接裁决（如经 executions/resolve-unknown），归入历史列表避免继续滞留待答。
+      history.push({
+        cardKey,
+        source: { kind: 'goal_cause', key: cardKey, subject, pins: [{ ref: runRef, revision: 1 }] },
+        state: 'applied',
+        subject,
+        senderSessionRef: { projectId: scope.projectId, sessionId: presetSessionId('adviser') },
+        requestRef: null,
+        objects: rev.observations.map((o) => ({ kind: 'observation', label: `${o.kind}: ${o.summary}` })),
+        options: [
+          { id: 'approve', label: '确认无副作用并批准放行', effect: 'apply' },
+          { id: 'rework', label: '打回返工清理副作用', effect: 'apply' },
+          { id: 'hold', label: '暂缓处理（Hold）', effect: 'defer' },
+        ],
+        answer: {
+          decision: { selection: { kind: 'option', optionId: rev.decision ?? 'approve' } },
+          respondedAt: rev.resolvedAt ?? rev.updatedAt,
+          bodyRef: null,
+        },
+        answerMessageRef: null,
+        application: { appliedAt: rev.resolvedAt ?? rev.updatedAt },
+        openedAt: rev.createdAt,
+        taskRef: rev.nodeId ? { projectId: scope.projectId, goalId: gid, taskId: rev.nodeId } : null,
+        runRef,
+        readOnly: false,
+        actions: ['resolve_unknown'],
+      });
+      continue;
+    }
+
+    buildCard({
+      cardKey,
+      source: {
+        kind: 'goal_cause',
+        key: cardKey,
+        subject,
+        pins: [{ ref: runRef, revision: 1 }],
+      },
+      subject,
+      openedAt: rev.createdAt,
+      taskRef: rev.nodeId ? { projectId: scope.projectId, goalId: gid, taskId: rev.nodeId } : null,
+      runRef,
+      actions: ['resolve_unknown'],
+      objects: [
+        ...rev.observations.map((o) => ({
+          kind: 'observation',
+          label: `${o.kind}: ${o.summary}`,
+        })),
+        {
+          kind: 'status',
+          label: rev.status === 'held' ? '当前已暂缓（Hold），仍阻塞最终放行' : '等待人工确认 K3 未知副作用',
+        },
+      ],
+      options: [
+        { id: 'approve', label: '确认无副作用并批准放行', effect: 'apply' },
+        { id: 'rework', label: '打回返工清理副作用', effect: 'apply' },
+        { id: 'hold', label: '暂缓处理（Hold）', effect: 'defer' },
+      ],
+    });
+  }
+
+  // 4. 知识库漂移 / 陈旧笔记复核卡与通知
+  if (lintReport) {
+    const projectSubject: DecisionSubjectV1 = {
+      kind: 'project',
+      projectRef: { projectId: scope.projectId },
+    };
+    const seenStaleIds = new Set<string>();
+    for (const issue of lintReport.p1Drift.changedBasisNotes) {
+      if (seenStaleIds.has(issue.noteId)) continue;
+      seenStaleIds.add(issue.noteId);
+      const notePin: VersionPin = {
+        ref: { aggregateType: 'NoteHead' as const, projectId: scope.projectId, noteId: issue.noteId },
+        revision: 1,
+      };
+      buildCard({
+        cardKey: `note-stale:${issue.noteId}`,
+        source: {
+          kind: 'note_review',
+          key: `note-review:${issue.noteId}`,
+          subject: projectSubject,
+          pins: [notePin],
+        },
+        subject: projectSubject,
+        openedAt: nowIso,
+        objects: [
+          {
+            kind: 'file',
+            workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
+            path: issue.path,
+            digest: null,
+            label: `笔记依据文件变更（${issue.changedPaths.join(', ')}）`,
+          },
+        ],
+        options: [
+          { id: 'verify_note', label: '确认笔记仍有效并刷新基线', effect: 'apply' },
+          { id: 'defer_note', label: '稍后交由书记员更新', effect: 'defer' },
+        ],
+      });
+      notices.push({
+        itemKey: `note_review:${issue.noteId}`,
+        summary: `笔记「${issue.noteId}」所依据的源码已发生变更（${issue.changedPaths.join('、')}）`,
+        subject: projectSubject,
+        category: 'note_review',
+        noticeKind: 'knowledge_reverted',
+        actions: [{ kind: 'verify' }],
+        objects: [],
+        rework: null,
+        memberViews: [],
+      });
+    }
+
+    for (const broken of lintReport.p0Broken.brokenAnchors) {
+      notices.push({
+        itemKey: `note_broken:${broken.noteId}`,
+        summary: `笔记「${broken.noteId}」锚点异常：${broken.reason}`,
+        subject: projectSubject,
+        category: 'project_notice',
+        noticeKind: 'knowledge_conflict',
+        actions: [],
+        objects: [],
+        rework: null,
+        memberViews: [],
+      });
+    }
+  }
+
+  return {
+    waitingAnswer,
+    answeredPendingApplication: [],
+    history,
+    notices,
+    counts: {
+      waitingAnswer: waitingAnswer.length,
+      answeredPendingApplication: 0,
+      notices: notices.length > 0 ? { note_review: notices.length } : {},
+    },
+    countsComplete: true,
+    nextCursor: null,
+    sourceCursor: cursorFromIso(nowIso),
+    seenThrough,
+    displayToken: `tok-${Date.now()}`,
+    capabilities: [
+      { source: 'candidate', availability: 'available' },
+      { source: 'goal_conflict', availability: 'available' },
+      { source: 'goal_cause', availability: 'available' },
+      { source: 'note_review', availability: 'available' },
+      { source: 'action_release', availability: 'available' },
+    ],
+  };
+}
+

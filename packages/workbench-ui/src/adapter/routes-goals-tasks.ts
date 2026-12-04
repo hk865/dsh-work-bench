@@ -1,0 +1,653 @@
+/**
+ * `@dsh-workbench/workbench-ui` Goals / Tasks / Graph 路由处理器。
+ */
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
+import type { GateRunRecord } from '@dsh-workbench/quality-gate';
+import type { EpicRecord } from '@dsh-workbench/roles-epic';
+import type { LoadedArchitectureCatalog } from '@dsh-workbench/workbench-graph';
+import type { NoticeCategoryV1, NoticePositionV1 } from '../contracts/goal-decisions.js';
+import type { CoreScope } from '../contracts/host-http.js';
+import type { QueryJobRef } from '../contracts/query-job.js';
+import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
+import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
+import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
+import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
+import { projectActivityForEpic } from './project-activity.js';
+import { projectDecisionQueue } from './project-decisions.js';
+import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
+import type { AdapterRouteContext } from './route-context.js';
+import {
+  asRec,
+  asStr,
+  cursorFromIso,
+  dutyForRoleName,
+  dutyTitleCn,
+  gateFeedbackText,
+  makeGoalRef,
+  mapNodeStatusToPhase,
+  okCommitted,
+  okReady,
+  presetSessionId,
+  reject,
+  sha256Hex,
+  type AdapterResponse,
+  type UiCommandRun,
+  type UiRequestRound,
+  type UiRequestThread,
+  type UiRuleRecord,
+  type WorkspaceRegistration,
+} from './shared.js';
+import { collectGitUncommitted, collectKnowledgeGitStatus, listWorkspaceFilesSafe, readWorkspaceFileSafe, saveWorkspaceFileSafe } from './workspace-io.js';
+
+export async function handleGoalsTasksRoute(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  ws: WorkspaceRegistration,
+  route: string,
+  input: Record<string, unknown>,
+): Promise<AdapterResponse | null> {
+  switch (route) {
+      // Goals & Epics
+      // -------------------------------------------------------------------
+      case 'goals/list': {
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const goals = epics.map((epic, i) =>
+          projectEpicToGoalRow(scope, epic, i + 1, ctx.collectGatesForEpic(epic), i),
+        );
+        return okReady({
+          goals,
+          sourceCursor: cursorFromIso(new Date().toISOString()),
+        });
+      }
+
+      case 'goals/read': {
+        const goalId = asStr(input.goalId) || asStr(asRec(input.goalRef).goalId);
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const idx = epics.findIndex((e) => e.id === goalId);
+        if (idx < 0) return reject(404, 'not_found', `目标 ${goalId} 不存在`);
+        const epic = epics[idx]!;
+        const autonomy = ctx.goalAutonomy.get(epic.id) ?? 'after_plan_confirmation';
+        return okReady({
+          goal: {
+            ref: makeGoalRef(scope.projectId, epic.id),
+            objective: epic.objective ? `${epic.title}\n\n${epic.objective}` : epic.title,
+            revision: Math.max(1, epic.revision ?? 1),
+            workspaceRef: {
+              aggregateType: 'Workspace',
+              projectId: scope.projectId,
+              workspaceId: scope.workspaceId,
+            },
+            settings: {
+              schemaVersion: 1,
+              autonomy,
+              order: idx,
+              waitForGoalRef: null,
+              parallelRisks: [],
+            },
+          },
+          ordinal: idx + 1,
+        });
+      }
+
+      case 'goals/display': {
+        const goalRef = asRec(input.goalRef);
+        const goalId = asStr(goalRef.goalId) || asStr(input.goalId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, goalId);
+        if (!epic) return reject(404, 'not_found', `目标 ${goalId} 不存在`);
+        return okReady(projectEpicToGoalDisplay(scope, epic, gates));
+      }
+
+      case 'goals/delivery': {
+        const goalRef = asRec(input.goalRef);
+        const goalId = asStr(goalRef.goalId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, goalId);
+        if (!epic) return reject(404, 'not_found', `目标 ${goalId} 不存在`);
+        const secretary = { projectId: scope.projectId, sessionId: presetSessionId('secretary') };
+        const graph = projectEpicToTaskGraph(scope, epic, gates);
+        const nodes = graph.tasks.map((t) => ({
+          task: {
+            taskId: t.definition.taskId,
+            title: t.definition.title,
+            taskKind: t.definition.taskKind,
+            requirementLevel: t.definition.requirementLevel,
+            disposition: t.disposition,
+            phase: t.effectivePhase,
+          },
+          reduction:
+            t.effectivePhase === 'satisfied'
+              ? { revision: 1, phase: 'satisfied', reducedAt: epic.updatedAt }
+              : null,
+          runs: t.execution ? [t.execution] : [],
+          files: (t.definition.plannedFiles ?? []).map((p) => ({
+            path: p,
+            blob: null,
+            sharedWithGoalRefs: [],
+          })),
+          review: epic.status === 'done' ? { review: { kind: 'committed' as const } } : null,
+          pending: false,
+          draft: null,
+        }));
+        return okReady({
+          goal: {
+            revision: Math.max(1, epic.revision ?? 1),
+            workspaceRef: { projectId: scope.projectId, workspaceId: scope.workspaceId },
+            settings: { autonomy: ctx.goalAutonomy.get(epic.id) ?? 'after_plan_confirmation' },
+            objective: epic.objective ? `${epic.title}\n\n${epic.objective}` : epic.title,
+          },
+          phaseRevision: 1,
+          acceptance: epic.status === 'done' ? { kind: 'accepted', acceptedAt: epic.updatedAt } : null,
+          nodes,
+          secretary,
+        });
+      }
+
+      case 'goals/conflicts': {
+        const epics = ctx.listEpicsForWorkspace(ws);
+        return okReady({
+          cards: [],
+          footprintCompleteness: epics.map((e) => ({
+            goalRef: makeGoalRef(scope.projectId, e.id),
+            complete: true,
+          })),
+        });
+      }
+
+      case 'goals/overlap-gates': {
+        const goalFilter = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
+        const epics = ctx.listEpicsForWorkspace(ws).filter((e) => !goalFilter || e.id === goalFilter);
+        const gates: Array<Record<string, unknown>> = [];
+        for (const epic of epics) {
+          const rawGates = ctx.rolesEpic?.listOverlapGates?.(epic.id, ws.root) ?? [];
+          for (const g of rawGates) {
+            const candidateNode = epic.nodes.find((n) => n.id === g.candidateNodeId);
+            const moduleId = candidateNode?.moduleId ?? 'root';
+            gates.push({
+              gateId: g.gateId,
+              epicId: g.epicId,
+              candidateNodeId: g.candidateNodeId,
+              conflictingNodeIds: g.conflictingNodeIds,
+              status: g.status,
+              createdAt: g.createdAt,
+              releasedAt: g.releasedAt ?? null,
+              ref: {
+                aggregateType: 'ModuleOverlapGate',
+                projectId: scope.projectId,
+                goalId: epic.id,
+                taskId: g.candidateNodeId,
+                moduleId,
+              },
+              revision: 1,
+              waiting: { projectId: scope.projectId, goalId: epic.id, taskId: g.candidateNodeId },
+              moduleId,
+              running: g.conflictingNodeIds.map((tid) => ({
+                task: { projectId: scope.projectId, goalId: epic.id, taskId: tid },
+              })),
+              noteRequest: null,
+              release:
+                g.status === 'released'
+                  ? {
+                      releasedAt: g.releasedAt ?? null,
+                      releasedBy: g.releasedBy ?? 'human',
+                      reason: g.resolution ?? '',
+                    }
+                  : null,
+            });
+          }
+        }
+        return okReady({ gates });
+      }
+
+      case 'goals/overlap-release': {
+        const ref = asRec(input.ref ?? input.gateRef);
+        const epicId = asStr(input.goalId ?? input.epicId ?? ref.goalId);
+        let gateId = asStr(input.gateId);
+        const candidateTaskId = asStr(input.taskId ?? ref.taskId);
+        if (!gateId && epicId && candidateTaskId && ctx.rolesEpic) {
+          const matched = ctx.rolesEpic
+            .listOverlapGates(epicId, ws.root)
+            .find((g) => g.candidateNodeId === candidateTaskId && g.status === 'open');
+          gateId = matched?.gateId ?? '';
+        }
+        const released =
+          ctx.rolesEpic && epicId && gateId
+            ? ctx.rolesEpic.releaseOverlapGate(epicId, gateId, {
+                releasedBy: asStr(input.releasedBy) || 'human',
+                resolution: asStr(input.reason ?? input.resolution),
+                workspaceRoot: ws.root,
+              })
+            : null;
+        if (released) {
+          ctx.emitChange(scope.projectId, ['goals', 'tasks']);
+        }
+        return {
+          httpStatus: 200,
+          body: {
+            status: 'released',
+            value: {
+              released: Boolean(released),
+              ...(released ? { gate: released } : {}),
+            },
+          },
+        };
+      }
+
+      case 'goals/adviser-queue':
+        return okReady({
+          ref: {
+            aggregateType: 'GoalAdviserQueue',
+            projectId: scope.projectId,
+            workspaceId: scope.workspaceId,
+          },
+          revision: 1,
+          schemaVersion: 1,
+          entries: [],
+        });
+
+      case 'goals/reorder': {
+        const goalOrder = Array.isArray(input.goalOrder) ? input.goalOrder : [];
+        goalOrder.forEach((ref, idx) => {
+          const gid = asStr(asRec(ref).goalId);
+          if (gid) ctx.goalOrderOverride.set(gid, idx);
+        });
+        ctx.emitChange(scope.projectId, ['goals']);
+        return okCommitted({ reordered: true });
+      }
+
+      case 'goals/settings/set': {
+        const goalRef = asRec(input.goalRef);
+        const gid = asStr(goalRef.goalId);
+        const autonomy = asStr(asRec(input.settings).autonomy);
+        if (gid && (autonomy === 'every_step' || autonomy === 'after_plan_confirmation')) {
+          ctx.goalAutonomy.set(gid, autonomy);
+        }
+        ctx.emitChange(scope.projectId, ['goals']);
+        return okCommitted({ updated: true });
+      }
+
+      case 'goals/control': {
+        const goalRef = asRec(input.goalRef);
+        const gid = asStr(goalRef.goalId);
+        const kind = asStr(input.kind);
+        if (ctx.rolesEpic && gid && kind === 'cancel') {
+          ctx.rolesEpic.cancelEpic(gid);
+          ctx.emitChange(scope.projectId, ['goals', 'tasks', 'executions']);
+        }
+        return okCommitted({
+          fanOut: { problem: null, runs: [], continuations: [] },
+        });
+      }
+
+      case 'goals/confirm-draft': {
+        const idx = typeof input.index === 'number' ? input.index : 0;
+        const roundRef = asRec(input.round);
+        const qid = asStr(roundRef.queryJobId);
+        let createdEpic: EpicRecord | null = null;
+        for (const t of ctx.requestThreads) {
+          const r = t.rounds.find((x) => x.queryJobId === qid);
+          const draftItem = r?.goalCardDrafts[idx];
+          if (r && draftItem && ctx.rolesEpic) {
+            createdEpic = ctx.rolesEpic.createEpic({
+              repoKey: path.resolve(ws.root),
+              title: draftItem.draft.objective,
+              objective: draftItem.draft.completion.join('\n'),
+              nodes: [
+                {
+                  id: 'task-1',
+                  title: draftItem.draft.objective,
+                  assigneeRole: 'worker',
+                  dependsOn: [],
+                },
+              ],
+            });
+            draftItem.confirmedGoalRef = makeGoalRef(scope.projectId, createdEpic.id);
+            break;
+          }
+        }
+        if (createdEpic) {
+          ctx.emitChange(scope.projectId, ['goals', 'tasks']);
+          return okCommitted({ goalRef: makeGoalRef(scope.projectId, createdEpic.id) });
+        }
+        return okCommitted({ confirmed: true });
+      }
+
+      case 'goals/accept-delivery':
+      case 'goals/accept-partial': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const epic = ctx.rolesEpic?.getEpic(gid);
+        if (epic && ctx.rolesEpic) {
+          for (const n of epic.nodes) {
+            if (n.status !== 'done') {
+              ctx.rolesEpic.updateNodeStatus(epic.id, n.id, 'done');
+            }
+          }
+          ctx.emitChange(scope.projectId, ['goals', 'tasks']);
+        }
+        return okCommitted({ accepted: true });
+      }
+
+      case 'goals/copy-draft':
+        return okReady({
+          draft: { objective: '继续完善交付成果', completion: [], autonomy: 'after_plan_confirmation' },
+        });
+
+      case 'goals/copy-confirm':
+        return okCommitted({ copied: true });
+
+      // -------------------------------------------------------------------
+      // Tasks & Graph
+      // -------------------------------------------------------------------
+      case 'tasks/query': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, gid);
+        if (!epic) return reject(404, 'not_found', '该目标尚未制定执行计划');
+        return okReady(projectEpicToTaskGraph(scope, epic, gates));
+      }
+
+      case 'tasks/timeline': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, gid);
+        if (!epic) return okReady({ tasks: [] });
+        const graph = projectEpicToTaskGraph(scope, epic, gates);
+        return okReady({
+          tasks: graph.tasks.map((t) => ({
+            taskRef: t.ref,
+            events: [
+              {
+                at: epic.updatedAt,
+                phase: t.effectivePhase,
+                disposition: t.disposition,
+              },
+            ],
+          })),
+        });
+      }
+
+      case 'tasks/requeue': {
+        const triple = asRec(input.taskRef ?? input.task);
+        const gid = asStr(triple.goalId);
+        const tid = asStr(triple.taskId);
+        if (ctx.rolesEpic && gid && tid) {
+          ctx.rolesEpic.updateNodeStatus(gid, tid, 'pending');
+          ctx.emitChange(scope.projectId, ['tasks', 'executions']);
+        }
+        return okCommitted({ requeued: true });
+      }
+
+      case 'tasks/hold/release': {
+        const triple = asRec(input.taskRef);
+        const gid = asStr(triple.goalId);
+        const tid = asStr(triple.taskId);
+        if (ctx.rolesEpic && gid && tid) {
+          const epic = ctx.rolesEpic.getEpic(gid);
+          const node = epic?.nodes.find((n) => n.id === tid);
+          if (node && node.status === 'blocked') {
+            ctx.rolesEpic.updateNodeStatus(gid, tid, 'pending');
+            ctx.emitChange(scope.projectId, ['tasks']);
+          }
+        }
+        return okCommitted({ released: true });
+      }
+
+      case 'graph/detail': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const nodeSpec = asRec(input.node);
+        const taskId = asStr(asRec(nodeSpec.ref).taskId);
+        const section = asStr(input.section) || 'summary';
+        const { epic, gates } = ctx.getEpicAndGates(ws, gid);
+        const graph = epic ? projectEpicToTaskGraph(scope, epic, gates) : null;
+        const row = graph?.tasks.find((t) => t.definition.taskId === taskId) ?? null;
+
+        if (section === 'participants') {
+          const epicNode = epic?.nodes.find((n) => n.id === taskId);
+          const duty = epicNode ? dutyForRoleName(epicNode.assigneeRole) : 'reviewer';
+          const sid = epicNode?.sessionId || epicNode?.lineRef || presetSessionId(duty);
+          return okReady({
+            items: [
+              {
+                key: { projectId: scope.projectId, sessionId: sid },
+                name: { source: 'duty_only', primary: duty, extraCount: 0, ordinal: null, tasks: [], goalRef: null, complete: true },
+                status: { own: row?.effectivePhase === 'running' ? 'working' : 'standby', bucket: 'working' },
+                via: 'claimed',
+                duty,
+              },
+            ],
+            nextCursor: null,
+          });
+        }
+        if (section === 'risks') {
+          const overlaps = epic && ctx.rolesEpic ? ctx.rolesEpic.detectClaimOverlaps(epic.nodes) : [];
+          const items = overlaps
+            .filter((o) => o.nodeA === taskId || o.nodeB === taskId)
+            .map((o) => {
+              const otherId = o.nodeA === taskId ? o.nodeB : o.nodeA;
+              const other = epic?.nodes.find((n) => n.id === otherId);
+              return {
+                task: { projectId: scope.projectId, goalId: gid, taskId: otherId },
+                title: other?.title ?? otherId,
+                phase: other ? mapNodeStatusToPhase(other.status) : 'pending',
+                shared: { kind: 'file', path: o.target, certainty: 'planned' },
+              };
+            });
+          return okReady({ items, nextCursor: null });
+        }
+        const epicNode = epic?.nodes.find((n) => n.id === taskId);
+        if (section === 'executions') {
+          const items = (epicNode?.attempts ?? []).map((att, idx) => ({
+            runRef: {
+              aggregateType: 'Run' as const,
+              projectId: scope.projectId,
+              goalId: gid,
+              runId: att.runId || `run-${gid}-${taskId}-${idx + 1}`,
+            },
+            revision: idx + 1,
+            problem: att.status === 'failed' ? (att.summary || '执行失败') : null,
+          }));
+          return okReady({ items, nextCursor: null });
+        }
+        if (section === 'anomalies') {
+          const isAnomalous =
+            epicNode &&
+            (epicNode.status === 'failed' ||
+              epicNode.status === 'blocked' ||
+              epicNode.status === 'awaiting_decision') &&
+            (Boolean(epicNode.statusReason) || (epicNode.attempts ?? []).some((a) => a.status === 'failed'));
+          if (!isAnomalous || !epicNode) {
+            return okReady({ items: [], nextCursor: null });
+          }
+          const lastFailed = [...(epicNode.attempts ?? [])].reverse().find((a) => a.status === 'failed');
+          const recordedAt = lastFailed?.finishedAt ?? lastFailed?.startedAt ?? epic!.updatedAt;
+          const sid = epicNode.sessionId || epicNode.lineRef || presetSessionId(dutyForRoleName(epicNode.assigneeRole));
+          const claimPaths = epicNode.claimPaths ?? [];
+          return okReady({
+            items: [
+              {
+                anchor: {
+                  cause: 'archive_interrupted',
+                  archivedBy: { kind: 'platform' },
+                  recordedAt,
+                  changedFiles:
+                    claimPaths.length > 0
+                      ? { status: 'partial', confirmed: [], possible: claimPaths, omitted: 0, source: 'worktree' }
+                      : { status: 'not_entered' },
+                },
+                line: {
+                  key: { projectId: scope.projectId, sessionId: sid },
+                  name: { primary: epicNode.statusReason || lastFailed?.summary || '异常中断' },
+                },
+                problem: epicNode.statusReason || lastFailed?.summary || null,
+                pickedUpBy: null,
+              },
+            ],
+            nextCursor: null,
+          });
+        }
+
+        const planned = row?.definition.plannedFiles ?? [];
+        const executedFiles = planned.map((p) => ({
+          runRef: row?.execution ?? { aggregateType: 'Run', projectId: scope.projectId, goalId: gid, runId: `run-${gid}-${taskId}` },
+          path: p,
+          workspaceId: scope.workspaceId,
+          certainty: epicNode?.status === 'done' ? ('definite' as const) : ('possible' as const),
+        }));
+        const duty = epicNode ? dutyForRoleName(epicNode.assigneeRole) : 'executor';
+        const sid = epicNode?.sessionId || epicNode?.lineRef || presetSessionId(duty);
+        const noteQuery = epicNode?.moduleId || taskId;
+        let nodeNotes: Record<string, unknown> = { status: 'not_available', reason: 'no_note_anchor' };
+        if (ctx.workbenchGraph && epicNode) {
+          try {
+            const foundNotes = await ctx.workbenchGraph.find(ws.root, noteQuery, { kind: 'note', limit: 6 });
+            if (foundNotes.hits.length > 0) {
+              const items = [];
+              for (const h of foundNotes.hits) {
+                const decoded = await ctx.readDecodedNoteSafe(ws.root, h.path);
+                const isFresh = h.verifyState !== 'needs_verification';
+                items.push({
+                  noteId: h.id,
+                  version: 1,
+                  storedState: 'accepted',
+                  kind: decoded?.kind === 'link' || decoded?.kind === 'flow' || decoded?.kind === 'understanding' || decoded?.kind === 'decision' ? decoded.kind : 'understanding',
+                  label: `${h.title}${h.verifyState ? ` · ${h.verifyState}` : ''}`,
+                  topic: decoded?.topic ?? h.title,
+                  topicKey: decoded?.topic ?? h.title,
+                  conclusion: decoded?.conclusion ?? (h.snippet || h.subtitle || ''),
+                  anchor: decoded?.anchor ?? (epicNode.moduleId ? { kind: 'module', moduleId: epicNode.moduleId } : { kind: 'file', path: (epicNode.claimPaths ?? [])[0] ?? '' }),
+                  extraAnchors: decoded?.extraAnchors ?? [],
+                  source: { kind: 'platform' },
+                  goalId: gid,
+                  confirmedByUser: false,
+                  freshness: isFresh ? 'fresh' : 'stale',
+                  changedFiles: [],
+                  staleReasons: [],
+                  sourceUnavailable: false,
+                  invalid: false,
+                  conflicting: false,
+                  overQuota: false,
+                  currentEligible: isFresh,
+                  crossGoal: false,
+                  anchorStatus: 'live',
+                  anchorRetiredReasons: [],
+                  retiredExtraAnchors: [],
+                });
+              }
+              nodeNotes = {
+                status: 'available',
+                understanding: null,
+                items,
+                next: null,
+                complete: !foundNotes.hasMore,
+              };
+            }
+          } catch {
+            // 读取任务关联注记失败时回退为 no_note_anchor，避免阻塞详情面板。
+          }
+        }
+        return okReady({
+          section: 'summary',
+          task: row
+            ? {
+                task: row.definition,
+                disposition: row.disposition,
+                workspaceId: scope.workspaceId,
+                responsibleNow: [
+                  {
+                    key: { projectId: scope.projectId, sessionId: sid },
+                    duty,
+                    name: {
+                      source: 'duty_only',
+                      primary: duty,
+                      extraCount: 0,
+                      ordinal: null,
+                      tasks: [],
+                      goalRef: makeGoalRef(scope.projectId, gid),
+                      complete: true,
+                    },
+                  },
+                ],
+                owners: [],
+                responsibility: 'has_responsibility',
+                actualFiles: {
+                  availability: 'available',
+                  value: executedFiles,
+                  possiblyIncomplete: false,
+                  sourceCursor: null,
+                },
+                participation: {
+                  complete: true,
+                  executions: (epicNode?.attempts ?? []).length,
+                  checks: gates.length,
+                  consultations: 0,
+                },
+                holds: [],
+                holdRelease: null,
+                dispatch: null,
+                stop: null,
+                notes: nodeNotes,
+              }
+            : null,
+          notes: nodeNotes,
+          workspaceId: scope.workspaceId,
+          mainWorkspaceId: scope.workspaceId,
+        });
+      }
+
+      case 'graph/hover': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, gid);
+        const loaded = await ctx.loadCatalogSafe(ws);
+        const graph = epic ? projectEpicToTaskGraph(scope, epic, gates) : null;
+        return okReady({
+          goalRef: makeGoalRef(scope.projectId, gid),
+          groups: [],
+          tasks: (graph?.tasks ?? []).map((t) => ({
+            task: t.ref,
+            planRef: graph!.plan.ref,
+            title: t.definition.title,
+            phase: t.effectivePhase,
+            phaseCause: t.phaseCause ?? null,
+            disposition: t.disposition,
+            display: { neverRanTerminal: null, anomaly: null, attention: null },
+            module: t.definition.scope.kind === 'module'
+              ? { projectId: scope.projectId, moduleId: t.definition.scope.moduleRef }
+              : null,
+            owners: [],
+            participatedLines: { status: 'exact', value: 1 },
+          })),
+          modules: (loaded?.modules ?? []).map((m) => ({
+            module: { projectId: scope.projectId, moduleId: m.id },
+            parent: null,
+            undivided: true,
+            name: m.name || m.id,
+            paths: [...m.paths],
+            responsibility: m.responsibility || `${m.id} 模块`,
+            maintainer: { status: 'none' },
+            unfinishedTasks: { status: 'exact', value: 0 },
+            workingLines: { status: 'exact', value: 0 },
+            lines: { status: 'exact', value: 0 },
+            changedByLines: { availability: 'available', value: { status: 'exact', value: 0 }, possiblyIncomplete: false, sourceCursor: null },
+            files: { availability: 'available', value: [], possiblyIncomplete: false, sourceCursor: null },
+          })),
+          files: { availability: 'available', value: [], possiblyIncomplete: false, sourceCursor: null },
+          noteCounts: [],
+          problems: [],
+          sourceCursor: cursorFromIso(new Date().toISOString()),
+        });
+      }
+
+      case 'nodes/commit':
+      case 'nodes/rework': {
+        const gid = asStr(asRec(input.goalRef ?? asRec(input.taskRef)).goalId);
+        const tid = asStr(asRec(input.taskRef).taskId);
+        if (ctx.rolesEpic && gid && tid) {
+          ctx.rolesEpic.updateNodeStatus(gid, tid, route === 'nodes/commit' ? 'done' : 'pending');
+          ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+        }
+        return okCommitted({ updated: true });
+      }
+
+      // -------------------------------------------------------------------
+    default:
+      return null;
+  }
+}

@@ -1,0 +1,994 @@
+/**
+ * `@dsh-workbench/workbench-ui` Lines / Sessions / Executions / Reviews / Verification / Files / Traces / Commands 路由处理器。
+ */
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
+import type { GateRunRecord } from '@dsh-workbench/quality-gate';
+import type { EpicRecord } from '@dsh-workbench/roles-epic';
+import type { LoadedArchitectureCatalog } from '@dsh-workbench/workbench-graph';
+import type { NoticeCategoryV1, NoticePositionV1 } from '../contracts/goal-decisions.js';
+import type { CoreScope } from '../contracts/host-http.js';
+import type { QueryJobRef } from '../contracts/query-job.js';
+import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
+import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
+import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
+import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
+import { projectActivityForEpic } from './project-activity.js';
+import { projectDecisionQueue } from './project-decisions.js';
+import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
+import type { AdapterRouteContext } from './route-context.js';
+import {
+  asRec,
+  asStr,
+  cursorFromIso,
+  dutyForRoleName,
+  dutyTitleCn,
+  gateFeedbackText,
+  makeGoalRef,
+  mapNodeStatusToPhase,
+  okCommitted,
+  okReady,
+  presetSessionId,
+  reject,
+  sha256Hex,
+  type AdapterResponse,
+  type UiCommandRun,
+  type UiRequestRound,
+  type UiRequestThread,
+  type UiRuleRecord,
+  type WorkspaceRegistration,
+} from './shared.js';
+import { collectGitUncommitted, collectKnowledgeGitStatus, listWorkspaceFilesSafe, readWorkspaceFileSafe, saveWorkspaceFileSafe } from './workspace-io.js';
+
+export async function handleExecutionsRoute(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  ws: WorkspaceRegistration,
+  route: string,
+  input: Record<string, unknown>,
+): Promise<AdapterResponse | null> {
+  switch (route) {
+      // Work Lines / Members / Sessions / Controls / Messages
+      // -------------------------------------------------------------------
+      case 'lines/list': {
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const { list } = projectWorkLinesList(scope, epics, ctx.pinnedSessions, ctx.rolesEpic);
+        return okReady(list);
+      }
+
+      case 'lines/read': {
+        const key = asRec(input.key);
+        const sessionId = asStr(key.sessionId);
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const { detailsBySessionId } = projectWorkLinesList(scope, epics, ctx.pinnedSessions, ctx.rolesEpic);
+        const found = detailsBySessionId.get(sessionId);
+        if (!found) {
+          return reject(404, 'not_found', `未找到工作线 ${sessionId}`);
+        }
+        return okReady(found);
+      }
+
+      case 'lines/page': {
+        const section = asStr(input.section) || 'executions';
+        const key = asRec(input.key);
+        const sessionId = asStr(key.sessionId);
+        const nowIso = new Date().toISOString();
+        const cursor = cursorFromIso(nowIso);
+        if (section === 'executions') {
+          const epics = ctx.listEpicsForWorkspace(ws);
+          const items: Array<Record<string, unknown>> = [];
+          for (const e of epics) {
+            for (const n of e.nodes) {
+              const sid = n.sessionId || n.lineRef || presetSessionId(dutyForRoleName(n.assigneeRole));
+              if (sid !== sessionId) continue;
+              const attempts = n.attempts ?? [];
+              const lastAttempt = attempts.at(-1);
+              items.push({
+                kind: 'execution',
+                session: { projectId: scope.projectId, sessionId: sid },
+                generation: 1,
+                runRef: {
+                  aggregateType: 'Run',
+                  projectId: scope.projectId,
+                  goalId: e.id,
+                  runId: lastAttempt?.runId || `run-${e.id}-${n.id}-${Math.max(1, attempts.length)}`,
+                },
+                revision: 1,
+                task: { projectId: scope.projectId, goalId: e.id, taskId: n.id },
+                startedAt: attempts[0]?.startedAt ?? e.createdAt,
+                status: n.status === 'active' ? 'running' : 'ended',
+                outcome: n.status === 'done' ? 'completed' : n.status === 'failed' ? 'failed' : null,
+                checks: [],
+              });
+            }
+          }
+          return okReady({ section: 'executions', segments: [], scope: 'indexed', items, nextCursor: null, sourceCursor: cursor });
+        }
+        return okReady({ section, items: [], nextCursor: null, sourceCursor: cursor });
+      }
+
+      case 'lines/archived':
+        return okReady({
+          rows: [],
+          nextCursor: null,
+          sourceCursor: cursorFromIso(new Date().toISOString()),
+          withoutArchivedAt: { status: 'exact', value: 0 },
+        });
+
+      case 'lines/pin': {
+        const add = Array.isArray(input.add) ? input.add : [];
+        const remove = Array.isArray(input.remove) ? input.remove : [];
+        for (const r of add) {
+          const sid = asStr(asRec(r).sessionId);
+          if (sid) ctx.pinnedSessions.add(sid);
+        }
+        for (const r of remove) {
+          const sid = asStr(asRec(r).sessionId);
+          if (sid) ctx.pinnedSessions.delete(sid);
+        }
+        ctx.emitChange(scope.projectId, ['sessions']);
+        return okCommitted({ pinned: [...ctx.pinnedSessions] });
+      }
+
+      case 'role-lines/read': {
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const { list } = projectWorkLinesList(scope, epics, ctx.pinnedSessions, ctx.rolesEpic);
+        return okReady({
+          rows: list.rows.map((row) => ({
+            row,
+            creator: { kind: 'platform', label: 'DSH Workbench' },
+          })),
+        });
+      }
+
+      case 'role-lines/allocation': {
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const { list } = projectWorkLinesList(scope, epics, ctx.pinnedSessions, ctx.rolesEpic);
+        const duties: Record<string, { holders: unknown[] }> = {
+          secretary: { holders: [] },
+          adviser: { holders: [] },
+          scribe: { holders: [] },
+          reviewer: { holders: [] },
+          executor: { holders: [] },
+        };
+        for (const r of list.rows) {
+          if (duties[r.duty]) duties[r.duty]!.holders.push(r.key);
+        }
+        return okReady({ duties });
+      }
+
+      case 'role-lines/operations':
+        return okReady([]);
+
+      case 'projects/role-limits':
+        return okReady({ ...ctx.roleLimits });
+
+      case 'projects/role-limits/set': {
+        const open = asRec(input.open);
+        for (const duty of ROLE_LINE_DUTIES) {
+          if (typeof open[duty] === 'number' && Number.isFinite(open[duty])) {
+            ctx.roleLimits.open[duty] = Math.max(1, Math.round(open[duty] as number));
+          }
+        }
+        ctx.roleLimits.revision += 1;
+        ctx.emitChange(scope.projectId, ['project']);
+        return okCommitted({ ...ctx.roleLimits });
+      }
+
+      case 'sessions/read': {
+        const sessionId = asStr(input.sessionId) || asStr(asRec(input.sessionRef).sessionId);
+        return okReady({
+          ref: { projectId: scope.projectId, sessionId },
+          revision: 1,
+          lifecycle: 'active',
+        });
+      }
+
+      case 'sessions/facts':
+        return okReady({ waits: [] });
+
+      case 'sessions/history':
+        return okReady({ items: [] });
+
+      case 'sessions/archive-line':
+      case 'sessions/archive-release':
+      case 'sessions/archive-continue':
+      case 'sessions/reactivate': {
+        const sessionRef = asRec(input.sessionRef ?? input);
+        return okReady({
+          state: 'archived',
+          message: '操作已提交',
+          session: { ref: sessionRef, revision: 1, lifecycle: 'active' },
+          requeueRefusals: [],
+        });
+      }
+
+      case 'secretaries/handoff':
+        return okCommitted({ handedOff: true });
+
+      case 'controls/read':
+        return okReady({ state: 'settled' });
+
+      case 'controls/submit': {
+        const runRef = asRec(input.runRef);
+        const kind = asStr(input.kind);
+        const gid = asStr(runRef.goalId);
+        const runId = asStr(runRef.runId);
+        const epic = ctx.rolesEpic && gid ? ctx.rolesEpic.getEpic(gid) : null;
+        if (epic && ctx.rolesEpic) {
+          const matchedNode = epic.nodes.find(
+            (n) => runId.includes(n.id) || (n.attempts ?? []).some((a) => a.runId === runId),
+          );
+          if (matchedNode) {
+            if (kind === 'cancel' || kind === 'pause') {
+              ctx.rolesEpic.updateNodeStatus(epic.id, matchedNode.id, 'blocked');
+            } else if (kind === 'resume') {
+              ctx.rolesEpic.updateNodeStatus(epic.id, matchedNode.id, 'active');
+            }
+            if (matchedNode.sessionId) {
+              await ctx.rolesEpic
+                .interveneSafepoint({ agentId: matchedNode.sessionId, instruction: `用户触发控制动作：${kind}` })
+                .catch(() => undefined);
+            }
+            ctx.emitChange(scope.projectId, ['executions', 'sessions', 'tasks']);
+          }
+        }
+        return okCommitted({ accepted: true });
+      }
+
+      case 'messages/read':
+        return okReady({ createdAt: new Date().toISOString() });
+
+      case 'messages/view':
+      case 'messages/body': {
+        const mid = asStr(asRec(input.messageRef ?? input).messageId);
+        const text = ctx.messageBodies.get(mid);
+        if (text === undefined) return reject(404, 'not_found', '暂无该消息正文');
+        return okReady({ text });
+      }
+
+      case 'messages/send': {
+        const recipient = asRec(input.recipient);
+        const sessionId = asStr(recipient.sessionId);
+        const text = asStr(input.text).trim();
+        const msgId = `msg-${Date.now()}`;
+        ctx.messageBodies.set(msgId, text);
+        if (ctx.rolesEpic && sessionId && text) {
+          await ctx.rolesEpic.interveneSafepoint({ agentId: sessionId, instruction: text }).catch(() => undefined);
+        }
+        ctx.emitChange(scope.projectId, ['messages', 'sessions']);
+        return {
+          httpStatus: 200,
+          body: { status: 'committed', sendStatus: 'sent', value: { messageId: msgId } },
+        };
+      }
+
+      case 'workflow/driver-read':
+        return reject(404, 'not_found', '当前目标未挂接自动驱动器');
+
+      case 'workflow/driver-start':
+        return okReady({ started: true });
+
+      case 'workflow/waits':
+        return okReady({ waits: [] });
+
+      case 'host/reconcile-report':
+        return okReady({
+          sessions: [],
+          runs: [],
+          queries: [],
+          checks: [],
+          controls: [],
+          reviews: [],
+          fanOut: [],
+          redriveGoals: [],
+          interruptedGoals: [],
+          problems: [],
+          lease: 'owned',
+          leaseRow: '当前工作台实例持有宿主租约',
+          resumeOnStartup: ctx.settingsState.automation.resumeOnStartup,
+        });
+
+      // -------------------------------------------------------------------
+      // Executions / Verification / Activity / Files / Commands
+      // -------------------------------------------------------------------
+      case 'executions/list': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const { epic } = ctx.getEpicAndGates(ws, gid);
+        const items: Array<Record<string, unknown>> = [];
+        for (const n of epic?.nodes ?? []) {
+          const attempts = n.attempts ?? [];
+          if (attempts.length === 0 && n.status !== 'active' && n.status !== 'done') continue;
+          const startedAt = attempts[0]?.startedAt ?? epic!.createdAt;
+          items.push({
+            run: {
+              ref: {
+                aggregateType: 'Run',
+                projectId: scope.projectId,
+                goalId: epic!.id,
+                runId: attempts.at(-1)?.runId || `run-${epic!.id}-${n.id}-${Math.max(1, attempts.length)}`,
+              },
+              task: { projectId: scope.projectId, goalId: epic!.id, taskId: n.id },
+              startedAt,
+            },
+          });
+        }
+        return okReady({ items, nextCursor: null });
+      }
+
+      case 'executions/read': {
+        const runRef = asRec(input);
+        const gid = asStr(runRef.goalId);
+        const runId = asStr(runRef.runId);
+        const { epic } = ctx.getEpicAndGates(ws, gid);
+        const node =
+          epic?.nodes.find((n) => runId.includes(n.id) || (n.attempts ?? []).some((a) => a.runId === runId)) ?? null;
+        const attempts = node?.attempts ?? [];
+        return okReady({
+          run: {
+            ref: runRef,
+            task: { projectId: scope.projectId, goalId: gid, taskId: node?.id ?? 'task-1' },
+            roleBinding: {
+              schemaVersion: 1,
+              bindingId: 'bind-worker',
+              templateId: 'worker',
+              templateRevision: '1',
+              bindingVersion: 1,
+              policyRevision: '1',
+            },
+            startedAt: attempts[0]?.startedAt ?? epic?.createdAt ?? new Date().toISOString(),
+            endedAt: attempts.at(-1)?.finishedAt ?? null,
+            outcome: node?.status === 'done' ? 'completed' : node?.status === 'failed' ? 'failed' : null,
+          },
+        });
+      }
+
+      case 'executions/steps': {
+        const ref = asRec(input.ref);
+        const runId =
+          asStr(input.runId)
+          || asStr(ref.runId)
+          || asStr(asRec(ref.runRef).runId)
+          || asStr(asRec(ref.queryRunRef).queryRunId);
+        const after = typeof input.after === 'number' ? input.after : null;
+        const limit = Math.min(Math.max(1, Number(input.limit ?? RUN_STEPS_PAGE_LIMIT) || RUN_STEPS_PAGE_LIMIT), RUN_STEPS_PAGE_LIMIT);
+        const recorded = runId ? ctx.runStepStore.getEntry(runId, ws.root) : null;
+        const matchedAttempt = runId ? ctx.findAttemptByRunId(ws, runId) : null;
+        if (!recorded && !matchedAttempt) {
+          return okReady({ kind: 'not_entered', steps: [], next: null, runningFrom: null });
+        }
+        const allSteps = recorded?.steps ?? [];
+        const filtered = after === null ? allSteps : allSteps.filter((s) => s.position > after);
+        const page = filtered.slice(0, limit);
+        const lastReturned = page.at(-1)?.position ?? null;
+        const next = filtered.length > limit && lastReturned !== null ? lastReturned : null;
+        const nowIso = new Date().toISOString();
+        const summary: RunStepsSummaryV1 = recorded?.summary ?? {
+          startedAt: matchedAttempt?.run.startedAt ?? nowIso,
+          lastAt: matchedAttempt?.run.finishedAt ?? matchedAttempt?.run.startedAt ?? nowIso,
+          live: matchedAttempt?.run.status === 'running',
+          reads: 0,
+          changedFiles: { definite: 0, possible: 0, possiblyIncomplete: false },
+          commands: 0,
+        };
+        return okReady({
+          kind: 'steps',
+          summary,
+          steps: page,
+          next,
+          runningFrom: summary.live ? lastReturned : null,
+          omitted: 0,
+          capacityExceeded: false,
+        });
+      }
+
+      case 'executions/history': {
+        const items: Array<Record<string, unknown>> = [];
+        for (const epic of ctx.listEpicsForWorkspace(ws)) {
+          for (const node of epic.nodes) {
+            for (const run of node.attempts ?? []) {
+              items.push({
+                runRef: { aggregateType: 'Run', projectId: scope.projectId, goalId: epic.id, runId: run.runId },
+                taskId: node.id,
+                sessionId: run.sessionId,
+                attempt: run.attempt,
+                status: run.status,
+                startedAt: run.startedAt,
+                finishedAt: run.finishedAt,
+              });
+            }
+          }
+        }
+        return okReady({ items, nextCursor: null });
+      }
+
+      case 'executions/brief': {
+        const ref = asRec(input.runRef ?? input.ref);
+        const runId = asStr(input.runId) || asStr(ref.runId);
+        const found = runId ? ctx.findAttemptByRunId(ws, runId) : null;
+        if (!found) {
+          return reject(404, 'not_found', '暂无交接简报');
+        }
+        const recorded = ctx.runStepStore.getEntry(found.run.runId, ws.root);
+        const ticketId = found.node.ticketId ?? `${found.epic.id.slice(0, 12)}-${found.node.id}`;
+        const chain = ctx.qualityGate?.listVerificationChain({
+          ticketId,
+          repoKey: found.epic.repoKey,
+          epicId: found.epic.id,
+          nodeId: found.node.id,
+          workspaceRoot: ws.root,
+        })?.rounds ?? [];
+        const latestRound = chain.at(-1) ?? null;
+        const unknownReview = found.run.gateRunId
+          ? ctx.qualityGate?.getUnknownCallReview(found.run.gateRunId, ws.root) ?? null
+          : null;
+        const brief = {
+          version: 1,
+          goalId: found.epic.id,
+          goalTitle: found.epic.title,
+          taskId: found.node.id,
+          taskTitle: found.node.title,
+          runId: found.run.runId,
+          attempt: found.run.attempt,
+          sessionId: found.run.sessionId,
+          status: found.run.status,
+          summary: found.run.summary ?? found.node.statusReason ?? `${found.node.title} (${found.run.status})`,
+          startTreeOid: found.run.startTreeOid ?? null,
+          endTreeOid: found.run.endTreeOid ?? null,
+          archSnapshotId: found.run.archSnapshotId ?? null,
+          stepsCount: recorded?.steps.length ?? 0,
+          latestVerification: latestRound,
+          unknownCallReview: unknownReview,
+          startedAt: found.run.startedAt,
+          finishedAt: found.run.finishedAt,
+        };
+        return okReady({
+          brief,
+          digest: sha256Hex(JSON.stringify(brief)),
+        });
+      }
+
+      case 'executions/running-commands': {
+        const running = [...ctx.commands.values()]
+          .filter((c) => c.state === 'running' || c.state === 'stopping')
+          .map((c) => ({
+            commandId: c.commandId,
+            commandPreview: c.command,
+            workspaceId: ws.workspaceId,
+            startedAt: c.startedAt,
+            stopping: c.state === 'stopping',
+            run: {
+              kind: 'run',
+              runRef: { aggregateType: 'Run', projectId: scope.projectId, goalId: 'default', runId: c.commandId },
+              taskId: 'default',
+            },
+            sessionRef: { projectId: scope.projectId, sessionId: presetSessionId('executor') },
+          }));
+        return okReady({ items: running });
+      }
+
+      case 'unknown-call-reviews/read': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId);
+        const review = runId && ctx.qualityGate ? ctx.qualityGate.getUnknownCallReview(runId, ws.root) : null;
+        if (!review) return reject(404, 'not_found', '找不到对应的未知副作用复核单');
+        return okReady({ review });
+      }
+
+      case 'unknown-call-reviews/list': {
+        const statusFilter = asStr(input.status) as 'open' | 'held' | 'resolved' | '';
+        const reviews = ctx.qualityGate
+          ? ctx.qualityGate.listUnknownCallReviews({
+              workspaceRoot: ws.root,
+              ...(asStr(input.ticketId) ? { ticketId: asStr(input.ticketId) } : {}),
+              ...(asStr(input.epicId) ? { epicId: asStr(input.epicId) } : {}),
+              ...(statusFilter ? { status: statusFilter } : {}),
+            })
+          : [];
+        return okReady({ reviews });
+      }
+
+      case 'executions/resolve-unknown': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId) || asStr(asRec(input.runRef).runId);
+        const decisionRaw = asStr(input.decision || asRec(input.disposition).choice);
+        const decision = decisionRaw === 'rework' ? 'rework' : 'approve';
+        const reason = asStr(input.reason || input.attestation || input.note);
+        const resolved =
+          runId && ctx.qualityGate
+            ? ctx.qualityGate.resolveUnknownCallReview(runId, {
+                decision,
+                ...(reason ? { reason } : {}),
+                resolvedBy: asStr(input.resolvedBy) || 'human',
+                workspaceRoot: ws.root,
+              })
+            : null;
+        ctx.emitChange(scope.projectId, ['other', 'executions', 'goals']);
+        return okCommitted({ resolved: Boolean(resolved), ...(resolved ? { review: resolved } : {}) });
+      }
+
+      case 'unknown-call-reviews/hold': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId);
+        const held =
+          runId && ctx.qualityGate
+            ? ctx.qualityGate.holdUnknownCallReview(runId, {
+                reason: asStr(input.reason),
+                workspaceRoot: ws.root,
+              })
+            : null;
+        ctx.emitChange(scope.projectId, ['other', 'executions']);
+        return okCommitted({ held: Boolean(held), ...(held ? { review: held } : {}) });
+      }
+
+      case 'unknown-call-reviews/release-hold': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId);
+        const released =
+          runId && ctx.qualityGate
+            ? ctx.qualityGate.releaseHoldUnknownCallReview(runId, {
+                reason: asStr(input.reason),
+                workspaceRoot: ws.root,
+              })
+            : null;
+        ctx.emitChange(scope.projectId, ['other', 'executions']);
+        return okCommitted({ released: Boolean(released), ...(released ? { review: released } : {}) });
+      }
+
+      case 'completion-policies/read':
+        return okReady({
+          policy: {
+            content: {
+              requirementKinds: ['command', 'invariant'],
+              minimumRequiredRequirementsPerObligation: 1,
+            },
+          },
+        });
+
+      case 'verification/installed-checks':
+        return okReady({
+          checks: ws.checks.map((c) => ({
+            checkId: c.checkId,
+            command: c.command,
+            cwd: '.',
+            timeoutMs: 120_000,
+          })),
+        });
+
+      case 'verification/round': {
+        const roundRefInput = asRec(input.roundRef);
+        const taskRefInput = asRec(input.taskRef);
+        const gid = asStr(asRec(input.goalRef).goalId) || asStr(taskRefInput.goalId) || asStr(roundRefInput.goalId);
+        const taskIdFilter = asStr(taskRefInput.taskId) || asStr(roundRefInput.taskId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, gid);
+        if (!epic) return reject(404, 'not_found', '找不到对应目标的验证轮次');
+
+        const chainFromGate = ctx.qualityGate?.listVerificationChain({
+          ticketId: epic.id,
+          repoKey: epic.repoKey,
+          epicId: epic.id,
+          ...(taskIdFilter && taskIdFilter !== '__epic_gate__' ? { nodeId: taskIdFilter } : {}),
+          workspaceRoot: ws.root,
+        })?.rounds ?? [];
+
+        const effectiveRounds =
+          chainFromGate.length > 0
+            ? chainFromGate
+            : gates.map((g, idx) => ({
+                runId: g.id,
+                ticketId: g.ticketId,
+                attempt: g.attempt,
+                ordinal: idx + 1,
+                predecessorRunId: idx > 0 ? gates[idx - 1]!.id : null,
+                verdict: g.verdict,
+                k3Effects: g.k3Effects,
+                stopReason: g.evidence['stopReason'] === 'auto_rework_cap_reached' ? 'auto_rework_cap_reached' : null,
+                escalated: g.verdict === 'escalated',
+                createdAt: g.createdAt,
+                outcomes: [],
+                feedback: gateFeedbackText(g),
+                review: null,
+              }));
+
+        const latestGate = gates.at(-1) ?? null;
+        const latestRound = effectiveRounds.at(-1) ?? null;
+        const reqState =
+          latestRound === null
+            ? epic.status === 'done'
+              ? 'pass'
+              : 'pending'
+            : latestRound.verdict === 'pass'
+              ? 'pass'
+              : 'fail';
+        const effectiveTaskId = taskIdFilter || '__epic_gate__';
+        const headRoundRef = {
+          aggregateType: 'VerificationRound' as const,
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
+          goalId: epic.id,
+          taskId: effectiveTaskId,
+          runId: latestRound?.runId ?? `round-${epic.id}`,
+        };
+
+        return okReady({
+          roundRef: headRoundRef,
+          displayStatus: latestRound ? 'completed' : 'incomplete',
+          outcome: reqState === 'pending' ? null : reqState,
+          checks: latestRound
+            ? [
+                {
+                  checkId: latestRound.runId,
+                  phase: 'after',
+                  outcome: latestRound.verdict === 'pass' ? 'pass' : 'fail',
+                  incompleteCause: null,
+                  command: 'Pre-PR QualityGate',
+                  reason: latestRound.feedback ?? null,
+                },
+              ]
+            : [],
+          gaps: latestRound?.stopReason === 'auto_rework_cap_reached' ? [{ code: 'auto_rework_cap_reached' }] : [],
+          chain: {
+            ordinal: latestRound?.ordinal ?? 0,
+            autoCount: effectiveRounds.length,
+            reverify: null,
+            rounds: effectiveRounds.map((r) => ({
+              ordinal: r.ordinal,
+              runId: r.runId,
+              predecessorRunId: r.predecessorRunId,
+              verdict: r.verdict,
+              stopReason: r.stopReason,
+              escalated: r.escalated,
+              roundRef: {
+                aggregateType: 'VerificationRound' as const,
+                projectId: scope.projectId,
+                workspaceId: scope.workspaceId,
+                goalId: epic.id,
+                taskId: effectiveTaskId,
+                runId: r.runId,
+              },
+              status: 'finalized' as const,
+              outcome: r.verdict === 'pass' ? 'pass' : 'fail',
+              counts: {
+                total: Math.max(1, r.outcomes.length),
+                pass: r.verdict === 'pass' ? Math.max(1, r.outcomes.length) : r.outcomes.filter((o) => o.status === 'passed').length,
+                fail: r.verdict === 'pass' ? 0 : Math.max(1, r.outcomes.filter((o) => o.status === 'failed').length),
+              },
+            })),
+          },
+          delivery: {
+            obligations: [
+              {
+                obligationId: `obl-${epic.id}`,
+                title: `${epic.title} · 构建与单元测试门禁`,
+                requirementLevel: 'required',
+                taskIds: epic.nodes.map((n) => n.id),
+              },
+            ],
+            requirements: [
+              {
+                obligationId: `obl-${epic.id}`,
+                obligationTitle: `${epic.title} · 质量检查`,
+                requirementId: `req-${epic.id}-1`,
+                requirementLevel: 'required',
+                kind: 'command',
+                description: latestGate ? gateFeedbackText(latestGate) : '待执行 Pre-PR 确定性质量门禁',
+                state: reqState,
+                checks: latestGate
+                  ? [
+                      {
+                        roundOrdinal: latestRound?.ordinal ?? latestGate.attempt,
+                        checkId: latestGate.id,
+                        outcome: latestGate.verdict === 'pass' ? 'pass' : 'fail',
+                        incompleteCause: null,
+                        reportRef: null,
+                        executor: 'system',
+                        command: 'Pre-PR QualityGate',
+                      },
+                    ]
+                  : [],
+              },
+            ],
+            summary: {
+              obligations: 1,
+              requirements: 1,
+              pass: reqState === 'pass' ? 1 : 0,
+              fail: reqState === 'fail' ? 1 : 0,
+              inconclusive: 0,
+              pending: reqState === 'pending' ? 1 : 0,
+              missing: 0,
+              rounds: effectiveRounds.length,
+            },
+          },
+        });
+      }
+
+      case 'verification/reverify': {
+        const gid = asStr(asRec(input.goalRef ?? input.taskRef).goalId);
+        if (ctx.qualityGate && gid) {
+          await ctx.qualityGate
+            .evaluatePrePrGate({
+              ticketId: gid,
+              workspaceRoot: ws.root,
+              runFormalDiff: false,
+              runDuplicateCheck: false,
+            })
+            .catch(() => undefined);
+          ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+        }
+        return okCommitted({ reverified: true });
+      }
+
+      case 'activity/track': {
+        const gid = asStr(asRec(input.goalRef).goalId);
+        const { epic, gates } = ctx.getEpicAndGates(ws, gid);
+        if (!epic) {
+          return okReady({
+            bars: [],
+            hostRestarts: [],
+            queriesIncluded: true,
+            from: asStr(input.from),
+            to: asStr(input.to),
+            next: null,
+            unplaced: { runs: 0, rounds: 0, gateRounds: 0 },
+          });
+        }
+        const from = asStr(input.from) || epic.createdAt;
+        const to = asStr(input.to) || new Date().toISOString();
+        return okReady(
+          projectActivityForEpic({
+            scope,
+            epic,
+            gateRuns: gates,
+            requests: ctx.requestThreads,
+            from,
+            to,
+          }).track,
+        );
+      }
+
+      case 'activity/calendar': {
+        const scopeIn = asRec(input.scope);
+        const gid = asStr(asRec(scopeIn.goalRef).goalId);
+        const from = asStr(input.from) || new Date(Date.now() - 86_400_000).toISOString();
+        const to = asStr(input.to) || new Date().toISOString();
+        const gran = input.granularity === 'day' ? 'day' : 'hour';
+        const { epic, gates } = gid ? ctx.getEpicAndGates(ws, gid) : { epic: null, gates: [] };
+        if (!epic) {
+          return okReady({ granularity: gran, cells: [], windows: [{ granularity: gran, from, to }] });
+        }
+        return okReady(
+          projectActivityForEpic({
+            scope,
+            epic,
+            gateRuns: gates,
+            requests: ctx.requestThreads,
+            from,
+            to,
+            granularity: gran,
+          }).calendar,
+        );
+      }
+
+      case 'activity/runs': {
+        const refs = Array.isArray(input.runRefs) ? input.runRefs : [];
+        return okReady({
+          runs: refs.map((r) => ({
+            runRef: r,
+            status: 'counted',
+            readings: { usage: { tokens: 1200, complete: true } },
+          })),
+        });
+      }
+
+      case 'activity/backfill':
+        return okReady({ backfilled: true });
+
+      case 'files/list': {
+        const listed = await listWorkspaceFilesSafe(ws.root);
+        return okReady(listed);
+      }
+
+      case 'files/read': {
+        const rel = asStr(input.path);
+        if (!rel) return reject(400, 'invalid', '缺少文件路径参数');
+        try {
+          const data = await readWorkspaceFileSafe(ws.root, rel);
+          return okReady(data);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('越界') || msg.includes('非法')) {
+            return reject(403, 'forbidden', msg);
+          }
+          return reject(404, 'not_found', msg);
+        }
+      }
+
+      case 'files/save': {
+        if (!ws.writeAllowed) {
+          return reject(403, 'forbidden', '当前工作区已关闭写权限');
+        }
+        const rel = asStr(input.path);
+        const content = typeof input.content === 'string' ? input.content : null;
+        if (!rel || content === null) {
+          return reject(400, 'invalid', '缺少 path 或 content');
+        }
+        try {
+          const expectedDigest = asStr(input.expectedDigest) || null;
+          const saved = await saveWorkspaceFileSafe(ws.root, rel, content, expectedDigest);
+          ctx.emitChange(scope.projectId, ['architecture', 'tasks']);
+          return okReady(saved);
+        } catch (err) {
+          const code = (err as Error & { code?: string }).code;
+          if (code === 'revision_conflict') {
+            return reject(409, 'revision_conflict', (err as Error).message);
+          }
+          return reject(403, 'forbidden', err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case 'files/uncommitted': {
+        const requestedPaths = Array.isArray(input.paths)
+          ? input.paths.filter((p): p is string => typeof p === 'string')
+          : undefined;
+        const result = await collectGitUncommitted(ws.root, requestedPaths);
+        return okReady(result);
+      }
+
+      case 'files/external-symbols': {
+        const relPath = asStr(input.path).trim();
+        if (!relPath) {
+          return okReady({
+            status: 'not_found',
+            path: '',
+            language: 'unknown',
+            totalExports: 0,
+            importerCount: 0,
+            unreferencedExportCount: 0,
+            symbols: [],
+          });
+        }
+        if (!ctx.codeAnalysis) {
+          return okReady({
+            status: 'unsupported',
+            path: relPath,
+            language: 'unknown',
+            totalExports: 0,
+            importerCount: 0,
+            unreferencedExportCount: 0,
+            symbols: [],
+          });
+        }
+        const cached = await ctx.getOrCaptureFileGraph(ws);
+        const result = await ctx.codeAnalysis.listFileExternalSymbols(ws.root, relPath, {
+          ...(cached ? { fileGraph: cached.graph } : {}),
+        });
+        return okReady(result);
+      }
+
+      case 'traces/export': {
+        const gid = asStr(asRec(input.goalRef).goalId) || asStr(input.epicId) || ctx.listEpicsForWorkspace(ws)[0]?.id || '';
+        if (!gid) return reject(404, 'not_found', '找不到可供导出轨迹的 Epic 目标');
+        const bundle = await exportEpicEvalBundle(
+          {
+            rolesEpic: ctx.rolesEpic,
+            qualityGate: ctx.qualityGate,
+            codeAnalysis: ctx.codeAnalysis,
+            workbenchGraph: ctx.workbenchGraph,
+            getRunSteps: (runId, root) => ctx.runStepStore.getEntry(runId, root ?? ws.root)?.steps ?? [],
+          },
+          {
+            epicId: gid,
+            workspaceRoot: ws.root,
+            projectId: scope.projectId,
+            redactSecrets: input.redactSecrets !== false,
+          },
+        );
+        const fmt = asStr(input.format).toLowerCase();
+        if (fmt === 'jsonl') {
+          return okReady({
+            format: 'jsonl',
+            content: formatEvalBundleJsonl(bundle),
+            bundle,
+          });
+        }
+        return okReady(bundle);
+      }
+
+      case 'commands/read': {
+        const cmdId = asStr(input.commandId);
+        const found = cmdId ? ctx.commands.get(cmdId) : [...ctx.commands.values()].at(-1);
+        if (!found) {
+          return okReady({
+            state: 'settled',
+            stdout: '',
+            stderr: '',
+            outputTruncated: false,
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            cancelled: false,
+            error: null,
+            executionMs: null,
+          });
+        }
+        return okReady({
+          state: found.state,
+          stdout: found.stdout,
+          stderr: found.stderr,
+          outputTruncated: false,
+          exitCode: found.exitCode,
+          signal: null,
+          timedOut: false,
+          cancelled: false,
+          error: null,
+          executionMs: found.executionMs,
+        });
+      }
+
+      case 'commands/start': {
+        if (!ws.commandsAllowed) {
+          return reject(403, 'forbidden', '工作区已禁用命令执行');
+        }
+        const checkId = asStr(input.checkId);
+        const spec = ws.checks.find((c) => c.checkId === checkId);
+        if (!spec) {
+          return reject(404, 'not_found', `未安装检查项 ${checkId}`);
+        }
+        const commandId = `cmd-${randomUUID().slice(0, 8)}`;
+        const startedAt = new Date().toISOString();
+        const startMs = Date.now();
+        const entry: UiCommandRun = {
+          commandId,
+          checkId,
+          command: spec.command,
+          cwd: '.',
+          state: 'running',
+          stdout: '',
+          stderr: '',
+          exitCode: null,
+          startedAt,
+          executionMs: null,
+        };
+        ctx.commands.set(commandId, entry);
+        ctx.emitChange(scope.projectId, ['command']);
+
+        execFile(
+          '/bin/sh',
+          ['-c', spec.command],
+          { cwd: ws.root, timeout: 60_000, maxBuffer: 1024 * 1024 },
+          (err, stdout, stderr) => {
+            entry.state = 'settled';
+            entry.stdout = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+            entry.stderr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+            entry.exitCode = err && typeof (err as { code?: unknown }).code === 'number'
+              ? ((err as { code: number }).code)
+              : err
+                ? 1
+                : 0;
+            entry.executionMs = Date.now() - startMs;
+            ctx.emitChange(scope.projectId, ['command']);
+          },
+        );
+        return okReady({ commandId, handle: { commandId } });
+      }
+
+      case 'commands/stop': {
+        const cmdId = asStr(input.commandId);
+        const entry = ctx.commands.get(cmdId);
+        if (entry && entry.state === 'running') {
+          entry.state = 'settled';
+        }
+        return okReady({ stopped: true });
+      }
+
+      case 'materials/open':
+        return okReady({ body: '' });
+
+      case 'network/read':
+        return okReady({ entries: [] });
+
+    default:
+      return null;
+  }
+}
