@@ -303,27 +303,63 @@ export async function runProjectWorktreeOverlay(
     : realRoot;
 
   const codeAnalysis = host.getCodeAnalysis();
+  const claimPaths = normalizeRelPaths(input.claimPaths);
+  let changedPaths = normalizeRelPaths(input.changedPaths);
+  let deletedPaths: string[] = [];
+
+  // 若调用方未显式指定 changedPaths，即使已声明 claimPaths，也优先用轻量 git status 探针捕捉真实改动，避免漏报越界文件。
+  if (input.changedPaths === undefined) {
+    try {
+      if (typeof codeAnalysis.listWorktreeChangedPaths === 'function') {
+        const fastRes = await codeAnalysis.listWorktreeChangedPaths(worktreePath, { excludeKnowledgeDir: true });
+        if (fastRes.status === 'ready') {
+          changedPaths = normalizeRelPaths(fastRes.changedPaths);
+          deletedPaths = normalizeRelPaths(fastRes.deletedPaths);
+        }
+      } else {
+        const diffRes = await codeAnalysis.analyzeWorkspaceDiff(
+          worktreePath,
+          { excludeKnowledgeDir: true, includeDuplicates: false },
+          signal,
+        );
+        if (diffRes.status === 'ready' && diffRes.changes.length > 0) {
+          const active: string[] = [];
+          const deleted: string[] = [];
+          for (const ch of diffRes.changes) {
+            if (ch.kind === 'deleted') {
+              deleted.push(ch.path);
+            } else {
+              active.push(ch.path);
+            }
+          }
+          changedPaths = normalizeRelPaths(active);
+          deletedPaths = normalizeRelPaths(deleted);
+        }
+      }
+    } catch {
+      // 非 Git 工作区或探测失败时保守保持空变更集。
+    }
+  }
+
   let fileGraph: ProjectFileGraphV1 | null = null;
   try {
-    const graphRes = await codeAnalysis.captureFileGraph(worktreePath, {}, signal);
+    const graphRes =
+      worktreePath !== realRoot && typeof codeAnalysis.captureIncrementalFileGraph === 'function'
+        ? await codeAnalysis.captureIncrementalFileGraph(
+            worktreePath,
+            {
+              baseWorkspaceRoot: realRoot,
+              changedPaths,
+              deletedPaths,
+            },
+            signal,
+          )
+        : await codeAnalysis.captureFileGraph(worktreePath, {}, signal);
     if (graphRes.status === 'ready') {
       fileGraph = graphRes.value;
     }
   } catch {
     fileGraph = null;
-  }
-
-  const claimPaths = normalizeRelPaths(input.claimPaths);
-  let changedPaths = normalizeRelPaths(input.changedPaths);
-  if (input.changedPaths === undefined && claimPaths.length === 0) {
-    try {
-      const diffRes = await codeAnalysis.analyzeWorkspaceDiff(worktreePath, { excludeKnowledgeDir: true }, signal);
-      if (diffRes.status === 'ready' && diffRes.changes.length > 0) {
-        changedPaths = normalizeRelPaths(diffRes.changes.map(c => c.path));
-      }
-    } catch {
-      // 非 Git 工作区或探测失败时保守保持空变更集。
-    }
   }
 
   const filesToInspect = resolveFilesToInspect(changedPaths, claimPaths, fileGraph);

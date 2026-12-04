@@ -10,8 +10,8 @@
     "packages/code-analysis/src/workspace/cpp-source-index.ts"
   ],
   "basisHashes": {
-    "packages/code-analysis/src/index.ts": "0fc78ab338f782aaa9fbbfd25eff13fe34d8dc1f",
-    "packages/code-analysis/src/service.ts": "bc8d10ae6b86517b1a38faff3b525ad315b6757d",
+    "packages/code-analysis/src/index.ts": "0ad4326ce4a94bf84fafcc144ac20a4b3d8e621d",
+    "packages/code-analysis/src/service.ts": "b474a4719fc4197460fe7a96db8c83db8bd1aa71",
     "packages/code-analysis/src/workspace/cpp-source-index.ts": "93c80ae06fdfd7e7c650842138d424f5d8e1efc4"
   },
   "conclusion": "多 Worktree 并发短会话场景优先进程可控性与低内存开销，放弃跨工程常驻 LSP 状态同步。",
@@ -19,7 +19,7 @@
   "kind": "decision",
   "topic": "多语言静态分析采用内嵌 TS 编译器 + 隔离常驻 ast/libclang，而非重型 IDE LSP 集群",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T15:40:08.456Z",
+  "updatedAt": "2026-12-04T17:50:58.925Z",
   "updatedBy": "scribe"
 }
 ---

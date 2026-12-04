@@ -1261,3 +1261,150 @@ describe('M5-A 工具驱动增量缓存观察与非破坏性 tree OID 捕获', (
     }
   }, 20_000);
 });
+
+describe('M1 文件图失效缓存、内容哈希共享与增量 Worktree 图', () => {
+  async function createTsCacheFixture(): Promise<{ repo: string; service: CodeAnalysisService }> {
+    const repo = await mkdtemp(join(tmpdir(), 'dsh-wb-fg-cache-'));
+    await runGit(repo, ['init']);
+    await runGit(repo, ['config', 'user.name', 'Test User']);
+    await runGit(repo, ['config', 'user.email', 'test@example.com']);
+    await mkdir(join(repo, 'src'), { recursive: true });
+    await writeFile(
+      join(repo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext' }, include: ['src/**/*.ts'] }),
+      'utf8',
+    );
+    await writeFile(join(repo, 'README.md'), '# test repo\n', 'utf8');
+    await writeFile(
+      join(repo, 'src/math.ts'),
+      'export function addNumbers(a: number, b: number): number {\n  return a + b;\n}\n',
+      'utf8',
+    );
+    await writeFile(
+      join(repo, 'src/app.ts'),
+      "import { addNumbers } from './math.js';\nexport function computeTotal(x: number, y: number): number {\n  return addNumbers(x, y) * 2;\n}\n",
+      'utf8',
+    );
+    await runGit(repo, ['add', '.']);
+    await runGit(repo, ['commit', '-m', 'init fixture']);
+    return { repo, service: new CodeAnalysisService() };
+  }
+
+  it('captureFileGraph 命中失效代次缓存，外部改盘即失效，且 invalidatePath/invalidateWorkspace 生效', async () => {
+    const { repo, service } = await createTsCacheFixture();
+    try {
+      const fg1 = await service.captureFileGraph(repo);
+      expect(fg1.status).toBe('ready');
+      expect(service.getFileGraphCacheStats().misses).toBe(1);
+
+      // 同一工作区未改文件重复读取应命中 hybrid 新鲜度校验缓存。
+      const fg2 = await service.captureFileGraph(repo);
+      expect(fg2.status).toBe('ready');
+      expect(service.getFileGraphCacheStats().hits).toBe(1);
+
+      // cache_first 直接命中缓存且零递增 misses。
+      const fg3 = await service.captureFileGraph(repo, { freshnessMode: 'cache_first', prefix: 'src' });
+      expect(fg3.status).toBe('ready');
+      if (fg3.status === 'ready') {
+        expect(fg3.value.nodes.every(n => n.path.startsWith('src/'))).toBe(true);
+      }
+      expect(service.getFileGraphCacheStats().hits).toBe(2);
+
+      // 外部直接修改磁盘新增导入边，hybrid 模式通过 git status + lstat 立即感知并重算。
+      await writeFile(
+        join(repo, 'src/math.ts'),
+        [
+          "import { computeTotal } from './app.js';",
+          'export function addNumbers(a: number, b: number): number {',
+          '  void computeTotal;',
+          '  return a + b;',
+          '}',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const fg4 = await service.captureFileGraph(repo);
+      expect(fg4.status).toBe('ready');
+      expect(service.getFileGraphCacheStats().misses).toBe(2);
+      if (fg4.status === 'ready') {
+        expect(fg4.value.edges.some(e => e.from === 'src/math.ts' && e.to === 'src/app.ts')).toBe(true);
+      }
+
+      // 工具触发 invalidatePath / invalidateWorkspace 后必然清除并重算。
+      service.invalidatePath(repo, 'src/math.ts');
+      await service.captureFileGraph(repo, { freshnessMode: 'cache_first' });
+      expect(service.getFileGraphCacheStats().misses).toBe(3);
+
+      service.invalidateWorkspace(repo);
+      await service.captureFileGraph(repo, { freshnessMode: 'cache_first' });
+      expect(service.getFileGraphCacheStats().misses).toBe(4);
+    } finally {
+      await service.close();
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('listFileExternalSymbols 跨 Worktree 共享内容哈希事实缓存，captureIncrementalFileGraph 增量修补且遇配置变更保守回退', async () => {
+    const { repo, service } = await createTsCacheFixture();
+    const wt = `${repo}-wt-cache`;
+    await runGit(repo, ['worktree', 'add', '-b', 'wt/cache-test', wt]);
+    try {
+      // 包含 README.md 时 baseGraph.complete 为 false，但增量修补仍必须直接命中缓存且不触发全仓回退。
+      const baseGraph = await service.captureFileGraph(repo);
+      expect(baseGraph.status).toBe('ready');
+      if (baseGraph.status !== 'ready') throw new Error('baseGraph failed');
+      expect(baseGraph.value.complete).toBe(false);
+      const graphMissesAfterBase = service.getFileGraphCacheStats().misses;
+
+      const extMain = await service.listFileExternalSymbols(repo, 'src/math.ts', { fileGraph: baseGraph.value });
+      expect(extMain.status).toBe('ready');
+      expect(extMain.symbols.some(s => s.name === 'addNumbers')).toBe(true);
+      const hitsBeforeWt = service.getExternalSymbolCacheStats().hits;
+
+      // 在 Worktree 中新增一个导入 src/math.ts 的文件 src/extra.ts 并删除 src/app.ts，同时写一条应被 excludeKnowledgeDir 忽略的笔记。
+      await mkdir(join(wt, '.workbench/notes'), { recursive: true });
+      await writeFile(join(wt, '.workbench/notes/tmp.md'), '# ignored note\n', 'utf8');
+      await writeFile(
+        join(wt, 'src/extra.ts'),
+        "import { addNumbers } from './math.js';\nexport const EXTRA = addNumbers(1, 2);\n",
+        'utf8',
+      );
+      await rm(join(wt, 'src/app.ts'));
+
+      const fastChanged = await service.listWorktreeChangedPaths(wt, { excludeKnowledgeDir: true });
+      expect(fastChanged.status).toBe('ready');
+      expect(fastChanged.changedPaths).toEqual(['src/extra.ts']);
+      expect(fastChanged.deletedPaths).toEqual(['src/app.ts']);
+
+      const incRes = await service.captureIncrementalFileGraph(wt, {
+        baseWorkspaceRoot: repo,
+        changedPaths: fastChanged.changedPaths,
+        deletedPaths: fastChanged.deletedPaths,
+      });
+      expect(incRes.status).toBe('ready');
+      if (incRes.status !== 'ready') throw new Error('incRes failed');
+      // 关键断言：不得因 README.md 导致回退扫描，fileGraphCacheStats.misses 必须保持不变。
+      expect(service.getFileGraphCacheStats().misses).toBe(graphMissesAfterBase);
+      expect(incRes.value.nodes.some(n => n.path === 'src/extra.ts')).toBe(true);
+      expect(incRes.value.nodes.some(n => n.path === 'src/app.ts')).toBe(false);
+      expect(incRes.value.edges.some(e => e.from === 'src/extra.ts' && e.to === 'src/math.ts')).toBe(true);
+      expect(incRes.value.edges.some(e => e.from === 'src/app.ts')).toBe(false);
+
+      // 查询 Worktree 内未修改的 src/math.ts，其目标文件与未改依赖方的 AST 事实直接跨 Worktree 命中缓存。
+      const extWt = await service.listFileExternalSymbols(wt, 'src/math.ts', { fileGraph: incRes.value });
+      expect(extWt.status).toBe('ready');
+      expect(service.getExternalSymbolCacheStats().hits).toBeGreaterThan(hitsBeforeWt);
+
+      // 变更 tsconfig.json 时必须保守回退全仓扫描而不使用不安全增量修补。
+      const cfgFallback = await service.captureIncrementalFileGraph(wt, {
+        baseWorkspaceRoot: repo,
+        changedPaths: ['tsconfig.json'],
+      });
+      expect(cfgFallback.status).toBe('ready');
+    } finally {
+      await service.close();
+      await rm(wt, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 20_000);
+});

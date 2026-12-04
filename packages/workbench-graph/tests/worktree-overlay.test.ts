@@ -417,4 +417,54 @@ describe('Worktree 叠加层、零 Token 碰撞雷达与共享契约切片', () 
     expect(paged2.availability).toBe('ready');
     expect(paged1.text + paged2.text).toContain('ttl 可选参数');
   });
+
+  it('即使节点声明了 claimPaths，未显式传 changedPaths 时仍自动探测越界 Git 改动并复用 M1 Base 图与符号缓存', async () => {
+    // Worktree B 仅在调度层认领 src/billing/invoice.ts，但实际施工越界改了 src/auth/session.ts 且未传 changedPaths。
+    await writeFile(
+      join(wtA, 'src/auth/session.ts'),
+      'export interface SessionToken { id: string; tag: string }\nexport function issueToken(userId: string): SessionToken {\n  return { id: userId, tag: "a" };\n}\n',
+      'utf8',
+    );
+    await writeFile(
+      join(wtB, 'src/auth/session.ts'),
+      'export interface SessionToken { id: string; tag: number }\nexport function issueToken(userId: string): SessionToken {\n  return { id: userId, tag: 2 };\n}\n',
+      'utf8',
+    );
+
+    const ovA = await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/epic1-nodeA',
+      worktreePath: wtA,
+      epicId: 'epic-1',
+      nodeId: 'nodeA',
+      moduleId: 'auth',
+      claimPaths: ['src/auth/session.ts'],
+    });
+    const ovB = await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/epic1-nodeB',
+      worktreePath: wtB,
+      epicId: 'epic-1',
+      nodeId: 'nodeB',
+      moduleId: 'billing',
+      claimPaths: ['src/billing/invoice.ts'],
+    });
+
+    expect(ovA.changedPaths).toContain('src/auth/session.ts');
+    // 关键防漏报断言：虽只声明了 src/billing/invoice.ts，仍必须自动扫到越界修改的 src/auth/session.ts。
+    expect(ovB.changedPaths).toContain('src/auth/session.ts');
+    expect(ovB.touchedSymbols.some(s => s.symbolName === 'issueToken')).toBe(true);
+
+    // 验证第二次投影主仓 Base 文件图与共享符号事实缓存命中。
+    expect(codeAnalysis.getFileGraphCacheStats().hits).toBeGreaterThanOrEqual(1);
+    expect(codeAnalysis.getExternalSymbolCacheStats().hits).toBeGreaterThanOrEqual(1);
+
+    const report = graph.detectOverlayCollisions(repo, { epicId: 'epic-1' });
+    expect(
+      report.collisions.some(c => c.kind === 'exported_symbol_conflict' && c.symbolName === 'issueToken'),
+    ).toBe(true);
+    expect(
+      report.collisions.some(c => c.kind === 'boundary_file_conflict' && c.target === 'src/auth/session.ts'),
+    ).toBe(true);
+  });
 });
