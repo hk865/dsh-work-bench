@@ -18,7 +18,8 @@
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "test:e2e": "vitest run tests/e2e"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.5-alpha.1",
