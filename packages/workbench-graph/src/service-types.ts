@@ -42,7 +42,9 @@ export const VERIFY_REASON_PRIORITY: readonly PendingVerifyReason[] = [
 
 export const BASIS_PENDING_REASONS = new Set<PendingVerifyReason>(['basis_changed', 'basis_missing', 'basis_unbaselined']);
 
-export const CURRENT_CODEC_REV = 4;
+export const CURRENT_CODEC_REV = 5;
+
+export const MAX_SCRIBE_BATCH_BYTES = 16 * 1024;
 
 export const KNOWLEDGE_DENIED_PREFIXES = ['.git', '.workbench/local', '.env'] as const;
 
@@ -416,7 +418,109 @@ export interface IndexedNoteSummary extends NoteRoutingCard {
   blobSha: string;
   anchor: NoteAnchorV1 | null;
   basisHashes: Record<string, string>;
+  basisSymbolDigests?: Record<string, Record<string, string>>;
+  implOnlyChangedPaths?: string[];
   verifyReasons: PendingVerifyReason[];
+}
+
+/** 符号声明级变更摘要（用于 Suspect 账本与 Scribe 收口批次展示）。 */
+export interface SymbolSignatureDeltaItem {
+  readonly filePath: string;
+  readonly added: readonly string[];
+  readonly removed: readonly string[];
+  readonly modified: readonly string[];
+}
+
+export type SuspectNoteReason =
+  | 'direct_signature_change'
+  | 'one_hop_dependency_signature_change'
+  | 'basis_missing'
+  | 'basis_changed'
+  | 'basis_unbaselined'
+  | 'broken_anchor';
+
+/** 确定性 1-hop 疑似漂移账本条目（零 LLM Token）。 */
+export interface SuspectNoteEntry {
+  readonly noteId: string;
+  readonly path: string;
+  readonly kind: NoteKindV1;
+  readonly anchorStr: string;
+  readonly conclusion: string;
+  readonly trustState?: NoteTrustState;
+  readonly hopDistance: 0 | 1;
+  readonly reason: SuspectNoteReason;
+  readonly changedPaths: readonly string[];
+  readonly propagatedFrom?: string;
+  readonly symbolDelta?: SymbolSignatureDeltaItem;
+}
+
+/** 节点内实时记录尚未复核的一线 `observed` 草稿条目。 */
+export interface ObservedDraftEntry {
+  readonly noteId: string;
+  readonly path: string;
+  readonly kind: NoteKindV1;
+  readonly anchorStr: string;
+  readonly conclusion: string;
+  readonly updatedBy?: string;
+  readonly updatedAt?: string;
+}
+
+/** 零 Token Suspect Notes 账本报告（含纯实现改动降级计数，不触发 LLM 唤醒）。 */
+export interface SuspectLedgerReport {
+  readonly repoKey: string;
+  readonly lineRef: string;
+  readonly symbolSignatureDeltas: readonly SymbolSignatureDeltaItem[];
+  readonly suspectNotes: readonly SuspectNoteEntry[];
+  readonly oneHopSuspectCount: number;
+  readonly observedDrafts: readonly ObservedDraftEntry[];
+  readonly implOnlyNoteCount: number;
+  readonly generatedAt: string;
+}
+
+export type ScribeInvalidationTrigger =
+  | 'phase_completed'
+  | 'epic_completed'
+  | 'pre_pr'
+  | 'backlog_threshold'
+  | 'p0_contract_break'
+  | 'manual';
+
+export interface ScribeInvalidationBatchOptions {
+  readonly trigger?: ScribeInvalidationTrigger;
+  readonly lineRef?: string;
+  readonly phaseId?: string;
+  readonly epicId?: string;
+  readonly maxBytes?: number;
+  readonly suspectThreshold?: number;
+  readonly observedThreshold?: number;
+  /** 可选 Git 基准引用或提交 OID（用于检出阶段/目标期间已提交的 1-hop 上游变更，默认 `HEAD`）。 */
+  readonly baseRef?: string;
+  /** 可选外部传入的声明签名变化摘要（透传给 `detectSuspectNotes` 触发 1-hop 传播）。 */
+  readonly extraSymbolDeltas?: readonly SymbolSignatureDeltaItem[];
+  /** 可选实际源码扫描目录（如未合入前的 Worker worktree 路径）；主仓库根仍用于解析 `repoKey` 与读取 SQLite 笔记。 */
+  readonly scanWorkspaceRoot?: string;
+}
+
+/** 仅在阶段收口 / Pre-PR / 阈值命中时拼装的 `<= 16 KiB` 紧凑 Scribe 批整理上下文。 */
+export interface ScribeInvalidationBatch {
+  readonly trigger: ScribeInvalidationTrigger;
+  readonly shouldWakeScribe: boolean;
+  readonly reason: string;
+  readonly lineRef: string;
+  readonly phaseId?: string;
+  readonly epicId?: string;
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+  readonly truncated: boolean;
+  /** 截断前全量计数（即使首个条目超限被裁，前端仍可展示真实积压规模）。 */
+  readonly totalDeltaCount: number;
+  readonly totalSuspectCount: number;
+  readonly totalObservedCount: number;
+  readonly symbolSignatureDeltas: readonly SymbolSignatureDeltaItem[];
+  readonly suspectNotes: readonly SuspectNoteEntry[];
+  readonly observedDrafts: readonly ObservedDraftEntry[];
+  readonly promptText: string;
+  readonly createdAt: string;
 }
 
 

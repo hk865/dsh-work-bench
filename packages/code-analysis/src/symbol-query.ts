@@ -267,7 +267,7 @@ export async function executeSymbolQuery(
     opts: SymbolQueryOptions = {},
     signal?: AbortSignal,
   ): Promise<SymbolQueryResult> {
-    const entry = await host.ensureWorkspace(workspaceRoot);
+    const entry = await host.ensureWorkspace(workspaceRoot, { excludeKnowledgeDir: Boolean(opts.excludeKnowledgeDir) });
     const ctx = host.callContext(entry, signal);
     const detectedLanguage = opts.language ?? detectLanguage(opts.path);
     const operation = opts.operation ?? 'symbols';

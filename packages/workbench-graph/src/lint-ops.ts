@@ -8,7 +8,9 @@ import { promisify } from 'node:util';
 import {
   CodeAnalysisService,
   PathBoundary,
+  diffSymbolSignatureMaps,
   gitBlobId,
+  type FileSymbolSignatureMapResult,
   type FreshnessMode,
   type ProjectFileGraphV1,
   type SymbolQueryResult,
@@ -238,9 +240,23 @@ export async function runLintKnowledge(
     const liveBasis = await computeBasisHashes(realRoot, [...allBasisPaths]);
     const missingSet = new Set(liveBasis.missing);
     const errorMap = new Map(liveBasis.errors.map(e => [e.path, e.reason]));
+    const codeAnalysis = host.getCodeAnalysis();
+    const liveSigCache = new Map<string, FileSymbolSignatureMapResult>();
+    const getLiveSymbolMap = async (relPath: string): Promise<FileSymbolSignatureMapResult | null> => {
+      if (typeof codeAnalysis.computeSymbolSignatureMap !== 'function') return null;
+      if (liveSigCache.has(relPath)) return liveSigCache.get(relPath)!;
+      try {
+        const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
+        liveSigCache.set(relPath, res);
+        return res;
+      } catch {
+        return null;
+      }
+    };
     const missingBasisFiles: MissingBasisIssue[] = [];
     const basisAccessErrors: BasisAccessErrorIssue[] = [];
     const changedBasisNotes: ChangedBasisIssue[] = [];
+    const implOnlyBasisNotes: ChangedBasisIssue[] = [];
     const unbaselinedBasisNotes: UnbaselinedBasisIssue[] = [];
     const staleBasisNoteIds = new Set<string>();
 
@@ -249,6 +265,7 @@ export async function runLintKnowledge(
       let hasAccessError = false;
       const noteUnbaselined: string[] = [];
       const noteChanged: string[] = [];
+      const noteImplOnly: string[] = [];
 
       for (const bp of note.basisFiles) {
         if (missingSet.has(bp)) {
@@ -275,6 +292,17 @@ export async function runLintKnowledge(
           staleBasisNoteIds.add(note.noteId);
           noteUnbaselined.push(bp);
         } else if (actual !== undefined && actual !== expected) {
+          const baselineSyms = note.basisSymbolDigests?.[bp];
+          if (baselineSyms && Object.keys(baselineSyms).length > 0) {
+            const liveSymRes = await getLiveSymbolMap(bp);
+            if (liveSymRes?.status === 'ready') {
+              const diff = diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName);
+              if (!diff.changed) {
+                noteImplOnly.push(bp);
+                continue;
+              }
+            }
+          }
           staleBasisNoteIds.add(note.noteId);
           noteChanged.push(bp);
         }
@@ -282,6 +310,14 @@ export async function runLintKnowledge(
 
       if (noteUnbaselined.length > 0) {
         unbaselinedBasisNotes.push({ noteId: note.noteId, path: note.path, basisPaths: noteUnbaselined });
+      }
+      if (!hasMissing && !hasAccessError && noteImplOnly.length > 0 && noteChanged.length === 0) {
+        implOnlyBasisNotes.push({
+          noteId: note.noteId,
+          path: note.path,
+          kind: note.kind,
+          changedPaths: noteImplOnly,
+        });
       }
       if (!hasMissing && !hasAccessError && (noteChanged.length > 0 || note.verifyReasons.includes('basis_changed'))) {
         changedBasisNotes.push({
@@ -410,6 +446,7 @@ export async function runLintKnowledge(
       brokenAnchors,
       missingBasisFiles,
       changedBasisNotes,
+      implOnlyBasisNotes,
       unbaselinedBasisNotes,
       basisAccessErrors,
       unownedSourceFiles: unownedSourceFiles.sort(),

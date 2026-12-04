@@ -264,6 +264,9 @@ export {
   captureWorktreeTreeOid,
   cleanupWorkspaceProbeEnv,
   CodeAnalysisService,
+  computeSymbolSignatureMapFromBytes,
+  computeSymbolSurfaceDigest,
+  diffSymbolSignatureMaps,
   getWorkspaceProbeGitEnv,
   gitBlobId,
   messageOf,
@@ -276,12 +279,15 @@ export {
   type FileGraphCacheStats,
   type FileGraphOptions,
   type FileGraphResult,
+  type FileSymbolSignatureMapResult,
   type FreshnessMode,
   type GitBlobInfo,
   type IncrementalFileGraphOptions,
   type SymbolOperation,
   type SymbolQueryOptions,
   type SymbolQueryResult,
+  type SymbolSignatureDiff,
+  type SymbolSignatureEntry,
   type WorkspaceDiffChange,
   type WorkspaceDiffOptions,
   type WorkspaceDiffResult,
@@ -309,6 +315,10 @@ export {
   type WorkingSetCodeIndexOptions,
 } from './workspace/working-set-index.js';
 export { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
+export {
+  extractQuickFileImports,
+  type ExtractedImportSpecifier,
+} from './external-symbols.js';
 export type {
   ExternalSymbolReferenceSite,
   ExternalSymbolSummary,

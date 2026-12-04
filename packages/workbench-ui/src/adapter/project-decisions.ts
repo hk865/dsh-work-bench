@@ -445,6 +445,60 @@ export function projectDecisionQueue(params: {
     }
   }
 
+  // 5. Scribe 阶段收口 / Pre-PR 紧凑批整理就绪通知（严格限定在当前工作区 Epics 范围内）
+  const rawScribeBatches = (
+    rolesEpic as
+      | {
+          listScribeBatches?: () => ReadonlyArray<{
+            epicId: string;
+            phaseId?: string;
+            trigger: string;
+            batch: {
+              truncated?: boolean;
+              totalDeltaCount?: number;
+              totalSuspectCount?: number;
+              totalObservedCount?: number;
+              suspectNotes?: readonly unknown[];
+              observedDrafts?: readonly unknown[];
+              symbolSignatureDeltas?: readonly unknown[];
+              totalBytes?: number;
+            };
+          }>;
+        }
+      | undefined
+  )?.listScribeBatches?.();
+  if (Array.isArray(rawScribeBatches) && rawScribeBatches.length > 0) {
+    const wsEpicIds = new Set(epics.map((e) => e.id));
+    const latestBySlot = new Map<string, (typeof rawScribeBatches)[number]>();
+    for (const entry of rawScribeBatches) {
+      if (!entry || !wsEpicIds.has(entry.epicId)) continue;
+      const slot = `${entry.epicId}\0${entry.trigger}\0${entry.phaseId ?? ''}`;
+      latestBySlot.set(slot, entry);
+    }
+    for (const entry of latestBySlot.values()) {
+      const suspectCount = entry.batch?.totalSuspectCount ?? entry.batch?.suspectNotes?.length ?? 0;
+      const observedCount = entry.batch?.totalObservedCount ?? entry.batch?.observedDrafts?.length ?? 0;
+      const deltaCount = entry.batch?.totalDeltaCount ?? entry.batch?.symbolSignatureDeltas?.length ?? 0;
+      const totalBytes = entry.batch?.totalBytes ?? 0;
+      const truncSuffix = entry.batch?.truncated ? '（已截断）' : '';
+      const scopeLabel = entry.phaseId ? `${entry.trigger}/${entry.phaseId}` : entry.trigger;
+      notices.push({
+        itemKey: `scribe_batch:${entry.epicId}:${entry.trigger}:${entry.phaseId ?? 'all'}`,
+        summary: `Scribe 阶段批整理就绪（${scopeLabel}）：${suspectCount} 条 Suspect（${deltaCount} 个签名变更文件）、${observedCount} 条 observed 草稿，上下文 ${totalBytes} B${truncSuffix}`,
+        subject: {
+          kind: 'goal',
+          goalRef: makeGoalRef(scope.projectId, entry.epicId),
+        },
+        category: 'note_review',
+        noticeKind: 'knowledge_reverted',
+        actions: [{ kind: 'verify' }],
+        objects: [],
+        rework: null,
+        memberViews: [],
+      });
+    }
+  }
+
   return {
     waitingAnswer,
     answeredPendingApplication: [],

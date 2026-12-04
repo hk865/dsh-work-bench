@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import * as workbenchGraphPlugin from '@dsh-workbench/workbench-graph';
 import {
@@ -1208,6 +1208,104 @@ describe('@dsh-workbench/quality-gate', () => {
           .map(g => g({ name: 'skill', arguments: { name: 'dsh-workbench-reviewer-skill' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
           .find(Boolean);
         expect(revBuiltinSkillAllow).toBeUndefined();
+
+        // 4) Reviewer 在混合变更（源码 + .workbench/ 笔记）工作树下：
+        //    - presets 已移除 bash，同时 tools.guard 对全部 REVIEWER_SHELL_TOOLS（含 pnpm/vitest/find/git）无条件封锁；
+        //    - workspace_diff(excludeKnowledgeDir: true) 彻底隐藏 .workbench/ 路径与内容。
+        for (const deniedShellCmd of [
+          'git diff',
+          "find . -name '*.md' -exec cat {} +",
+          'grep -rn secret .',
+          'pnpm test',
+          'vitest run',
+          'pytest -q',
+        ]) {
+          const shellBlocked = guards
+            .map(g => g({ name: 'bash', arguments: { command: deniedShellCmd }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
+            .find(Boolean) as { info?: { code?: string } } | undefined;
+          expect(shellBlocked?.info?.code).toBe('REVIEWER_TOOL_DENIED');
+        }
+        const refBlocked = guards
+          .map(g => g({ name: 'bash', arguments: { command: 'cat .workbench/notes/secret.md' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
+          .find(Boolean) as { info?: { code?: string } } | undefined;
+        expect(refBlocked?.info?.code).toBe('REVIEWER_PATH_DENIED');
+
+        const mixedDir = await mkdtemp(join(tmpdir(), 'dsh-wb-rev-mixed-'));
+        try {
+          const { execFile } = await import('node:child_process');
+          const { promisify } = await import('node:util');
+          const execAsync = promisify(execFile);
+          await execAsync('git', ['init'], { cwd: mixedDir });
+          await execAsync('git', ['config', 'user.name', 'Test'], { cwd: mixedDir });
+          await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: mixedDir });
+          await mkdir(join(mixedDir, 'src'), { recursive: true });
+          await mkdir(join(mixedDir, '.workbench/notes'), { recursive: true });
+          await writeFile(join(mixedDir, 'src/app.ts'), 'export const a = 1;\n', 'utf8');
+          await writeFile(join(mixedDir, '.workbench/notes/secret.md'), 'initial secret\n', 'utf8');
+          await execAsync('git', ['add', '.'], { cwd: mixedDir });
+          await execAsync('git', ['commit', '-m', 'init mixed'], { cwd: mixedDir });
+          await writeFile(join(mixedDir, 'src/app.ts'), 'export const a = 2;\n', 'utf8');
+          await writeFile(join(mixedDir, '.workbench/notes/secret.md'), 'leaked hypothesis!\n', 'utf8');
+
+          const caService = new codeAnalysisMod.CodeAnalysisService({ resolveCodeIndexStore: () => undefined });
+          try {
+            const revDiff = await caService.analyzeWorkspaceDiff(mixedDir, { excludeKnowledgeDir: true });
+            expect(revDiff.changes.map(c => c.path)).toEqual(['src/app.ts']);
+            expect(JSON.stringify(revDiff)).not.toContain('.workbench');
+            expect(JSON.stringify(revDiff)).not.toContain('leaked hypothesis');
+          } finally {
+            await caService.close();
+          }
+        } finally {
+          await rm(mixedDir, { recursive: true, force: true });
+        }
+
+        // 5) 真实 Pre-PR 拦截入口联动 rolesEpic.requestPrePrScribeBatch（按触发 sessionId 精确匹配主仓 repoRoot，忽略旧 attempt）。
+        const prePrScribeSpy = vi.fn(async () => null);
+        const ctxPrePr = new Context();
+        const worktreeSubdir = join(workspace, '.wt-worker-1');
+        ctxPrePr.provide('rolesEpic', {
+          findNodeBySession: (sid: string) =>
+            sid === 'worker-prepr-1'
+              ? {
+                  epicId: 'epic-prepr-99',
+                  node: {
+                    attempts: [
+                      { sessionId: 'worker-old', repoRoot: '/tmp/old-wrong-repo', worktreePath: '/tmp/old-wrong-wt' },
+                      { sessionId: 'worker-prepr-1', repoRoot: workspace, worktreePath: worktreeSubdir },
+                    ],
+                  },
+                }
+              : null,
+          getEpic: () => null,
+          requestPrePrScribeBatch: prePrScribeSpy,
+        });
+        const fGate2 = await ctxPrePr.plugin(qualityGatePlugin, {
+          defaultWorkspaceRoot: worktreeSubdir,
+          commands: ['node -e "process.exit(0)"'],
+          runFormalDiff: false,
+          runDuplicateCheck: false,
+        });
+        try {
+          const wf2 = (ctxPrePr as unknown as {
+            waterfall: (ev: string, exec: unknown, next: () => Promise<unknown>) => Promise<{ kind: string }>;
+          }).waterfall.bind(ctxPrePr);
+          await wf2(
+            'tools/pre-execute',
+            {
+              name: 'bash',
+              arguments: { command: 'gh pr create --title ok' },
+              agent: { id: 'worker-prepr-1', session: { header: { cwd: worktreeSubdir } } },
+            },
+            async () => ({ kind: 'allow' }),
+          );
+          expect(prePrScribeSpy).toHaveBeenCalledWith('epic-prepr-99', workspace, {
+            scanWorkspaceRoot: worktreeSubdir,
+            signal: undefined,
+          });
+        } finally {
+          await fGate2.dispose();
+        }
       } finally {
         await fGate.dispose();
         await fCode.dispose();

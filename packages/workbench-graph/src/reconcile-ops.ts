@@ -8,7 +8,9 @@ import { promisify } from 'node:util';
 import {
   CodeAnalysisService,
   PathBoundary,
+  diffSymbolSignatureMaps,
   gitBlobId,
+  type FileSymbolSignatureMapResult,
   type FreshnessMode,
   type ProjectFileGraphV1,
   type SymbolQueryResult,
@@ -379,6 +381,8 @@ export async function runReconcile(
       meta: Record<string, unknown>;
       basisFiles: string[];
       basisHashes: Record<string, string>;
+      basisSymbolDigests: Record<string, Record<string, string>>;
+      prevImplOnlyPaths: string[];
     }> = [];
     for (const row of noteRowsForBasisCheck) {
       const meta = parseMetaJson(row.meta_json);
@@ -392,13 +396,35 @@ export async function runReconcile(
         rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
           ? (rawHashes as Record<string, string>)
           : {};
+      const rawSymDigests = meta['basisSymbolDigests'];
+      const basisSymbolDigests =
+        rawSymDigests && typeof rawSymDigests === 'object' && !Array.isArray(rawSymDigests)
+          ? (rawSymDigests as Record<string, Record<string, string>>)
+          : {};
+      const prevImplOnlyPaths = Array.isArray(meta['implOnlyChangedPaths'])
+        ? meta['implOnlyChangedPaths'].filter((p): p is string => typeof p === 'string').sort()
+        : [];
       for (const bp of basisFiles) allBasisPaths.add(bp);
-      parsedBasisRows.push({ row, meta, basisFiles, basisHashes });
+      parsedBasisRows.push({ row, meta, basisFiles, basisHashes, basisSymbolDigests, prevImplOnlyPaths });
     }
 
     if (allBasisPaths.size > 0) {
       const liveBasis = await computeBasisHashes(realRoot, [...allBasisPaths]);
       const missingSet = new Set(liveBasis.missing);
+      const codeAnalysis = host.getCodeAnalysis();
+      const liveSigCache = new Map<string, FileSymbolSignatureMapResult>();
+      const getLiveSymbolMap = async (relPath: string): Promise<FileSymbolSignatureMapResult | null> => {
+        if (typeof codeAnalysis.computeSymbolSignatureMap !== 'function') return null;
+        if (liveSigCache.has(relPath)) return liveSigCache.get(relPath)!;
+        try {
+          const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
+          liveSigCache.set(relPath, res);
+          return res;
+        } catch {
+          return null;
+        }
+      };
+
       const pendingBasisUpdates: Array<{
         docId: number;
         writeRev: number;
@@ -411,14 +437,35 @@ export async function runReconcile(
       for (const item of parsedBasisRows) {
         const hasMissing = item.basisFiles.some(bp => missingSet.has(bp));
         const hasUnbaselined = item.basisFiles.some(bp => typeof item.basisHashes[bp] !== 'string');
-        const hasChanged = item.basisFiles.some(bp => {
+        let hasChanged = false;
+        const implOnlyPaths: string[] = [];
+
+        for (const bp of item.basisFiles) {
           const expected = item.basisHashes[bp];
           const actual = liveBasis.hashes[bp];
-          return typeof expected === 'string' && actual !== undefined && actual !== expected;
-        });
+          if (typeof expected !== 'string' || actual === undefined || actual === expected) {
+            continue;
+          }
+          // 依据文件 blobSha 改变时，若保存了公开导出声明指纹且实时声明表面一致，则降级记为 impl_only_changed 而非强标脏。
+          const baselineSyms = item.basisSymbolDigests[bp];
+          if (baselineSyms && Object.keys(baselineSyms).length > 0) {
+            const liveSymRes = await getLiveSymbolMap(bp);
+            if (liveSymRes?.status === 'ready') {
+              const diff = diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName);
+              if (!diff.changed) {
+                implOnlyPaths.push(bp);
+                continue;
+              }
+            }
+          }
+          hasChanged = true;
+        }
+        implOnlyPaths.sort();
 
         const reasons = extractVerifyReasons(item.meta, item.row.verify_state, item.row.verify_reason);
         const prevReasonsJson = JSON.stringify(projectVerifyState(reasons).verifyReasons);
+        const prevImplJson = JSON.stringify(item.prevImplOnlyPaths);
+        const nextImplJson = JSON.stringify(implOnlyPaths);
 
         for (const br of BASIS_PENDING_REASONS) {
           reasons.delete(br);
@@ -439,8 +486,14 @@ export async function runReconcile(
           projected.verifyState !== item.row.verify_state
           || projected.verifyReason !== item.row.verify_reason
           || prevReasonsJson !== nextReasonsJson
+          || prevImplJson !== nextImplJson
         ) {
-          const nextMeta = { ...item.meta, verifyReasons: projected.verifyReasons };
+          const nextMeta: Record<string, unknown> = { ...item.meta, verifyReasons: projected.verifyReasons };
+          if (implOnlyPaths.length > 0) {
+            nextMeta['implOnlyChangedPaths'] = implOnlyPaths;
+          } else {
+            delete nextMeta['implOnlyChangedPaths'];
+          }
           pendingBasisUpdates.push({
             docId: Number(item.row.doc_id),
             writeRev: item.row.write_rev,

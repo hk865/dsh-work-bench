@@ -546,6 +546,14 @@ export function listIndexedNotes(
         rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
           ? (rawHashes as Record<string, string>)
           : {};
+      const rawSymDigests = meta['basisSymbolDigests'];
+      const basisSymbolDigests =
+        rawSymDigests && typeof rawSymDigests === 'object' && !Array.isArray(rawSymDigests)
+          ? (rawSymDigests as Record<string, Record<string, string>>)
+          : undefined;
+      const implOnlyChangedPaths = Array.isArray(meta['implOnlyChangedPaths'])
+        ? meta['implOnlyChangedPaths'].filter((x): x is string => typeof x === 'string')
+        : undefined;
       const hasBasisBaseline = basisFiles.every(bp => typeof basisHashes[bp] === 'string');
       const rawTrust = meta['trustState'];
       const trustState: NoteTrustState | undefined =
@@ -572,6 +580,8 @@ export function listIndexedNotes(
         conclusion,
         basisFiles,
         basisHashes,
+        ...(basisSymbolDigests && Object.keys(basisSymbolDigests).length > 0 ? { basisSymbolDigests } : {}),
+        ...(implOnlyChangedPaths && implOnlyChangedPaths.length > 0 ? { implOnlyChangedPaths } : {}),
         hasBasisBaseline,
         ...(trustState !== undefined ? { trustState } : {}),
         ...(updatedBy !== undefined ? { updatedBy } : {}),

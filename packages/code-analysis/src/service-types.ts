@@ -184,6 +184,34 @@ export interface ExternalSymbolSummary {
   readonly referencedBy: readonly ExternalSymbolReferenceSite[];
 }
 
+/** 单个导出符号的声明级稳定性指纹（剥离函数体与注释）。 */
+export interface SymbolSignatureEntry {
+  readonly name: string;
+  readonly kind: string;
+  readonly signature: string;
+  readonly declDigest: string;
+  readonly reexportSource?: string;
+}
+
+/** 单文件公开导出表面声明级指纹集合结果。 */
+export interface FileSymbolSignatureMapResult {
+  readonly status: 'ready' | 'unsupported' | 'missing' | 'rejected';
+  readonly path: string;
+  readonly language: CodeLanguage | 'unknown';
+  readonly exportSurfaceDigest: string | null;
+  readonly symbols: readonly SymbolSignatureEntry[];
+  readonly byName: Readonly<Record<string, string>>;
+  readonly reason?: string;
+}
+
+/** 两组导出声明指纹映射之间的差异明细。 */
+export interface SymbolSignatureDiff {
+  readonly changed: boolean;
+  readonly added: readonly string[];
+  readonly removed: readonly string[];
+  readonly modified: readonly string[];
+}
+
 /** 单文件“被外部引用的公开符号”汇总结果（供架构页文件详情按需展开）。 */
 export interface FileExternalSymbolsResult {
   readonly status: 'ready' | 'unsupported' | 'not_found';
@@ -226,7 +254,7 @@ export interface BashProbeDirtyResult {
 
 export interface SymbolQueryHost {
   readonly defaultFreshnessMode: FreshnessMode;
-  ensureWorkspace(workspaceRoot: string): Promise<WorkspaceEntry>;
+  ensureWorkspace(workspaceRoot: string, opts?: { excludeKnowledgeDir?: boolean }): Promise<WorkspaceEntry>;
   callContext(entry: WorkspaceEntry, signal?: AbortSignal): CoreCallContext;
   resolveCachedSingleFileSymbols(
     entry: WorkspaceEntry,

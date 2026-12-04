@@ -42,6 +42,11 @@ import {
 } from './overlay-ops.js';
 import { ReconcileScheduler, type KnowledgeProbeFn } from './reconcile-scheduler.js';
 import { runReconcile } from './reconcile-ops.js';
+import {
+  runBuildScribeInvalidationBatch,
+  runDetectSuspectNotes,
+  type DetectSuspectNotesOptions,
+} from './scribe-invalidation.js';
 import { runCheckSemanticLinks, runListSemanticFlows, runListSemanticLinks } from './semantic-links-ops.js';
 import { noteRefFromFilePath, type ArchitectureFileV1, type ModuleFileV1, type NoteFileV1 } from './codec.js';
 import type { KnowledgeDriftReport, KnowledgeLintOptions } from './doc-linter.js';
@@ -49,9 +54,11 @@ import type { WorkbenchSqlStore } from './schema.js';
 import type {
   ArchiveNoteResult, BootstrapArchitectureOptions, BootstrapArchitectureResult, CompareArchitectureResult,
   DeepenArchitectureOptions, DeepenArchitectureResult, GraphFindResult, GraphLookResult, GraphServiceHost,
-  LoadedArchitectureCatalog, OverlayCollisionItem, OverlayCollisionKind, OverlayCollisionReport,
-  ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult, SemanticFlowRecord,
+  LoadedArchitectureCatalog, ObservedDraftEntry, OverlayCollisionItem, OverlayCollisionKind, OverlayCollisionReport,
+  ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult, ScribeInvalidationBatch,
+  ScribeInvalidationBatchOptions, ScribeInvalidationTrigger, SemanticFlowRecord,
   SemanticLinkCheckResult, SemanticLinkRecord, SharedContractNoteInput, SharedContractNoteRecord,
+  SuspectLedgerReport, SuspectNoteEntry, SuspectNoteReason, SymbolSignatureDeltaItem,
   VerifyNoteResult, VerifyState, WorkbenchGraphServiceOptions, WorktreeOverlayInput, WorktreeOverlayRecord,
   WorktreeOverlaySymbolTouch,
 } from './service-types.js';
@@ -61,6 +68,7 @@ export {
   KNOWLEDGE_DENIED_PREFIXES,
   MAX_KNOWLEDGE_FILE_BYTES,
   MAX_OUTPUT_BYTES,
+  MAX_SCRIBE_BATCH_BYTES,
   VERIFY_REASON_PRIORITY,
   type ArchiveNoteResult,
   type BootstrapArchitectureOptions,
@@ -79,6 +87,7 @@ export {
   type KnowledgeScanResult,
   type LoadedArchitectureCatalog,
   type NoteRoutingCard,
+  type ObservedDraftEntry,
   type OverlayCollisionItem,
   type OverlayCollisionKind,
   type OverlayCollisionReport,
@@ -88,6 +97,9 @@ export {
   type RecordNoteInput,
   type RecordNoteResult,
   type ScannedKnowledgeFile,
+  type ScribeInvalidationBatch,
+  type ScribeInvalidationBatchOptions,
+  type ScribeInvalidationTrigger,
   type SemanticFlowRecord,
   type SemanticFlowStepRecord,
   type SemanticLinkCheckResult,
@@ -96,6 +108,10 @@ export {
   type SemanticVerificationState,
   type SharedContractNoteInput,
   type SharedContractNoteRecord,
+  type SuspectLedgerReport,
+  type SuspectNoteEntry,
+  type SuspectNoteReason,
+  type SymbolSignatureDeltaItem,
   type VerifyNoteResult,
   type VerifyReason,
   type VerifyState,
@@ -439,6 +455,24 @@ export class WorkbenchGraphService {
   listSharedContractNotes(workspaceRoot: string, filter?: { epicId?: string; lineRef?: string }): readonly SharedContractNoteRecord[] {
     return runListSharedContractNotes(this.asHost(), workspaceRoot, filter);
   }
+  /** 确定性检测 0-hop + 1-hop 疑似漂移笔记账本与一线 `observed` 草稿（零 LLM Token）。 */
+  async detectSuspectNotes(
+    workspaceRoot: string,
+    opts?: DetectSuspectNotesOptions,
+    signal?: AbortSignal,
+  ): Promise<SuspectLedgerReport> {
+    return runDetectSuspectNotes(this.asHost(), workspaceRoot, opts, signal);
+  }
+
+  /** 为 Scribe 组装严格 `<= 16 KiB` 阶段收口 / Pre-PR / 阈值批整理清单。 */
+  async buildScribeInvalidationBatch(
+    workspaceRoot: string,
+    opts?: ScribeInvalidationBatchOptions,
+    signal?: AbortSignal,
+  ): Promise<ScribeInvalidationBatch> {
+    return runBuildScribeInvalidationBatch(this.asHost(), workspaceRoot, opts, signal);
+  }
+
   async loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog> {
     const res = await runLoadArchitecture(this.asHost(), workspaceRoot, signal);
     const realRoot = await realpath(resolve(workspaceRoot));

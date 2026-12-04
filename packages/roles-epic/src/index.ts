@@ -20,6 +20,8 @@ import {
   type EpicLifecycleEvent,
   type OverlapGateRecord,
   type OverlayCollisionEvent,
+  type ScribeBatchReadyEvent,
+  type ScribeInvalidationServicePort,
   type WorktreeOverlayServicePort,
 } from './dispatcher.js';
 import type { GitWorktreeManager } from './worktree-manager.js';
@@ -122,6 +124,12 @@ export interface RolesEpicService {
     opts?: { trigger?: OverlayCollisionEvent['trigger'] },
   ): OverlayCollisionEvent | null;
   listOverlayCollisions(epicId?: string): readonly OverlayCollisionEvent[];
+  listScribeBatches?(epicId?: string): readonly ScribeBatchReadyEvent[];
+  requestPrePrScribeBatch?(
+    epicId: string,
+    workspaceRoot: string,
+    signalOrOpts?: AbortSignal | { scanWorkspaceRoot?: string; signal?: AbortSignal },
+  ): Promise<ScribeBatchReadyEvent | null>;
   getRunnableNodes(epicId: string): EpicDagNode[];
   getReadyNodes(epicId: string): EpicDagNode[];
   getEpic(epicId: string): EpicRecord | null;
@@ -334,7 +342,7 @@ export async function buildRoleContextText(
 export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   const ctxLike = ctx as unknown as StructuralContextLike;
   const workbenchGraph = ctxLike.get?.('workbenchGraph') as
-    | (WorktreeOverlayServicePort & { getSqlStore?: () => WorkbenchSqlStore })
+    | (WorktreeOverlayServicePort & ScribeInvalidationServicePort & { getSqlStore?: () => WorkbenchSqlStore })
     | undefined;
 
   let closeSql: () => void = () => undefined;
@@ -353,7 +361,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     launcher: createDshWorkerLauncher(ctxLike),
     maxConcurrency: config.maxConcurrency ?? 2,
     isolationMode: config.isolationMode ?? 'overlap_gate',
-    ...(workbenchGraph ? { overlayService: workbenchGraph } : {}),
+    ...(workbenchGraph ? { overlayService: workbenchGraph, scribeInvalidationService: workbenchGraph } : {}),
   });
   const defaultPlanOnly = config.defaultPlanOnly ?? true;
 
@@ -426,6 +434,9 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     checkOverlayCollisions: (epicId, workspaceRoot, opts) =>
       dispatcher.checkOverlayCollisions(epicId, workspaceRoot, opts),
     listOverlayCollisions: epicId => dispatcher.listOverlayCollisions(epicId),
+    listScribeBatches: epicId => dispatcher.listScribeBatches(epicId),
+    requestPrePrScribeBatch: (epicId, workspaceRoot, signalOrOpts) =>
+      dispatcher.requestPrePrScribeBatch(epicId, workspaceRoot, signalOrOpts),
     getRunnableNodes: epicId => epicService.getRunnableNodes(epicId),
     getReadyNodes: epicId => epicService.getReadyNodes(epicId),
     getEpic: epicId => epicService.getEpic(epicId),
@@ -462,10 +473,13 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     ['workbenchGraph'],
     childCtx => {
       const graph = (childCtx as unknown as StructuralContextLike).get?.('workbenchGraph') as
-        | WorktreeOverlayServicePort
+        | (WorktreeOverlayServicePort & ScribeInvalidationServicePort)
         | undefined;
       if (graph && !dispatcher.getOverlayService()) {
         dispatcher.setOverlayService(graph);
+      }
+      if (graph && !dispatcher.getScribeInvalidationService()) {
+        dispatcher.setScribeInvalidationService(graph);
       }
     },
   );

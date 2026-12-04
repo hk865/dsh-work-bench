@@ -10,16 +10,30 @@
     "packages/roles-epic/src/worktree-manager.ts"
   ],
   "basisHashes": {
-    "packages/roles-epic/src/dispatcher.ts": "b1c710e3ed3a757125e4af6365ec7c30b167bce1",
-    "packages/roles-epic/src/epic-service.ts": "1c7547169f6c562ad00a7dd0934e7cca211ff506",
+    "packages/roles-epic/src/dispatcher.ts": "1c48596db71cbbbcf727355a24bbfdd198471c5a",
+    "packages/roles-epic/src/epic-service.ts": "75b69fb5adc05ed1ab5bd01ebd842a638c06a7f2",
     "packages/roles-epic/src/worktree-manager.ts": "bad1e001a26676c5887ba4f899e13ae02ef7af65"
+  },
+  "basisSymbolDigests": {
+    "packages/roles-epic/src/dispatcher.ts": {
+      "*": "surf1:b86a64009c112e63"
+    },
+    "packages/roles-epic/src/epic-service.ts": {
+      "*": "surf1:4c4dbbd9b7ab4a2f"
+    },
+    "packages/roles-epic/src/worktree-manager.ts": {
+      "GitWorktreeDiffResult": "sig1:70534ceb8b1228f8",
+      "GitWorktreeLease": "sig1:808832c83adef6a4",
+      "GitWorktreeManager": "sig1:dc9a4f521b818aad",
+      "GitWorktreeMergeResult": "sig1:04bbf94b16598a42"
+    }
   },
   "conclusion": "任务派发必须在首个 await 前同步占位，结算时若内存绑定丢失则回退持久化尝试记录并按未合并分支 Fail-Closed 保护，严禁盲标 done。",
   "extraAnchors": [],
   "kind": "understanding",
   "topic": "EpicDispatcher 并发占位与宿主重启 Worktree 结算心智模型",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T18:32:45.408Z",
+  "updatedAt": "2026-12-04T20:26:00.955Z",
   "updatedBy": "scribe"
 }
 ---

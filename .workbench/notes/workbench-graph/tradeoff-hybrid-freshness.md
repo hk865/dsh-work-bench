@@ -9,15 +9,25 @@
     "packages/workbench-graph/src/reconcile-scheduler.ts"
   ],
   "basisHashes": {
-    "packages/workbench-graph/src/index.ts": "5f43ce097385d04f2c395432c48d7c44a73fdc24",
+    "packages/workbench-graph/src/index.ts": "aea6e17179070b03af0b67c6db85d49aae6c1d07",
     "packages/workbench-graph/src/reconcile-scheduler.ts": "8d748235992533918377c186d7379bb1784286dc"
+  },
+  "basisSymbolDigests": {
+    "packages/workbench-graph/src/index.ts": {
+      "*": "surf1:ab4140d71162c40d"
+    },
+    "packages/workbench-graph/src/reconcile-scheduler.ts": {
+      "KnowledgeProbeFn": "sig1:73bf46b70edb3044",
+      "ReconcileRunner": "sig1:05552b2e1c74b2d1",
+      "ReconcileScheduler": "sig1:7f624439cbec7574"
+    }
   },
   "conclusion": "默认选用 hybrid 模式是为了让高频只读检索以接近 0 额外 I/O 的延迟命中，同时主动放弃对仓外绕过插件钩子修改的瞬时强一致性。",
   "extraAnchors": [],
   "kind": "tradeoff",
   "topic": "默认采用 hybrid 知识新鲜度策略的设计目标与主动放弃的保障",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T17:10:27.904Z",
+  "updatedAt": "2026-12-04T18:59:36.439Z",
   "updatedBy": "scribe"
 }
 ---

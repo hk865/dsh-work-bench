@@ -306,10 +306,10 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
       body: '不得在核心评分函数中引入副作用。',
       basisPaths: ['src/core/engine.ts'],
     });
-    // 修改源码但不更新笔记，使 lintKnowledge 产生 changedBasisNotes 漂移报告，同时形成真实未提交 diff
+    // 修改源码导出签名但不更新笔记，使 lintKnowledge 产生 changedBasisNotes 漂移报告，同时形成真实未提交 diff
     await writeFile(
       path.join(repoDir, 'src/core/engine.ts'),
-      'export function computeScore(x: number): number {\n  return x * 3 + 1;\n}\n',
+      'export function computeScore(x: number, factor = 3): number {\n  return x * factor + 1;\n}\n',
       'utf8',
     );
 
@@ -463,10 +463,61 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     expect(detail.value!.task.actualFiles.value.some((f) => f.path === 'src/core/engine.ts')).toBe(true);
 
     // Decisions queue -> 含草案 Epic 确认卡 + QualityGate 失败卡 + 笔记陈旧卡
-    const queue = await callPost<{ waitingAnswer: Array<{ cardKey: string; source: unknown }> }>('decisions/queue', {});
+    const queue = await callPost<{
+      waitingAnswer: Array<{ cardKey: string; source: unknown }>;
+      notices: Array<{ itemKey: string; summary: string }>;
+    }>('decisions/queue', {});
     expect(queue.value!.waitingAnswer.some((c) => c.cardKey === `epic-draft:${draftEpic.id}`)).toBe(true);
     expect(queue.value!.waitingAnswer.some((c) => c.cardKey.startsWith(`gate-fail:${activeEpic.id}`))).toBe(true);
     expect(queue.value!.waitingAnswer.some((c) => c.cardKey.startsWith('note-stale:'))).toBe(true);
+
+    // 验证 Scribe 阶段批整理与纯实现改动：修改函数体实现但保持导出签名不变后重新对账，note-stale 待决卡应清零，仅 Scribe 批通知可见。
+    await writeFile(
+      path.join(repoDir, 'src/core/engine.ts'),
+      'export function computeScore(x: number): number {\n  const scaled = x * 2;\n  return scaled;\n}\n',
+      'utf8',
+    );
+    await workbenchGraph.recordNote(repoDir, {
+      noteId: 'engine-contract-note',
+      kind: 'decision',
+      anchor: 'file:src/core/engine.ts',
+      topic: 'engine 契约稳定',
+      conclusion: 'computeScore(x: number): number 对外稳定。',
+      basisPaths: ['src/core/engine.ts'],
+      trustState: 'verified',
+      updatedBy: 'scribe',
+      body: '记录签名指纹基准。',
+    });
+    await workbenchGraph.verifyNote(repoDir, 'arch-engine-note', { updatedBy: 'scribe' }).catch(() => undefined);
+    // 再次仅修改函数体（不改签名），验证 implOnlyBasisNotes 不会生成任何 note-stale 待决卡。
+    await writeFile(
+      path.join(repoDir, 'src/core/engine.ts'),
+      'export function computeScore(x: number): number {\n  // 注释与纯实现调整\n  return (x * 4) / 2;\n}\n',
+      'utf8',
+    );
+    const implQueue = await callPost<{
+      waitingAnswer: Array<{ cardKey: string }>;
+      notices: Array<{ itemKey: string; summary: string }>;
+    }>('decisions/queue', {});
+    expect(implQueue.value!.waitingAnswer.some((c) => c.cardKey === 'note-stale:engine-contract-note')).toBe(false);
+
+    // 显式触发一次 Pre-PR Scribe 批处理并插入一个跨工作区假 batch（应被过滤）。
+    rolesEpic.epics.recordNodeAttemptStart(activeEpic.id, 't2', { sessionId: 'sess-w2', ticketId: 'tk-w2' });
+    await workbenchGraph.recordNote(repoDir, {
+      noteId: 'worker-hot-observed',
+      kind: 'understanding',
+      anchor: 'module:core',
+      topic: '一线热笔记',
+      conclusion: 'computeScore 内部改为先乘后除。',
+      actorRole: 'worker',
+      body: '节点内热上下文记录。',
+    });
+    rolesEpic.dispatcher.setScribeInvalidationService(workbenchGraph);
+    await rolesEpic.requestPrePrScribeBatch?.(activeEpic.id, repoDir);
+    const scribeQueue = await callPost<{
+      notices: Array<{ itemKey: string; summary: string }>;
+    }>('decisions/queue', {});
+    expect(scribeQueue.value!.notices.some((n) => n.itemKey === `scribe_batch:${activeEpic.id}:pre_pr:all`)).toBe(true);
 
     // 答卡确认草案 Epic -> 联动后端 confirmEpic 将 draftEpic 状态从 draft 提升为 active
     const draftCard = queue.value!.waitingAnswer.find((c) => c.cardKey === `epic-draft:${draftEpic.id}`)!;

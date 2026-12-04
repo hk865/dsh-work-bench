@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,10 @@ import * as codeAnalysisPlugin from '../src/index.js';
 import {
   captureWorktreeTreeOid,
   CodeAnalysisService,
+  computeSymbolSurfaceDigest,
   createCodeAnalysisTools,
+  diffSymbolSignatureMaps,
+  PathBoundary,
   type CodeFileIndexRecord,
   type CodeIndexStore,
 } from '../src/index.js';
@@ -1546,6 +1549,629 @@ describe('M1 文件图失效缓存、内容哈希共享与增量 Worktree 图', 
     } finally {
       await service.close();
       await rm(wtCommitted, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('computeSymbolSignatureMap 免疫注释与函数体实现改动，并精准检出 TS/Python 导出签名增删改与星号重导出变化', async () => {
+    const { repo, service } = await createTsCacheFixture();
+    try {
+      await writeFile(
+        join(repo, 'src/contract.ts'),
+        [
+          'export interface AuthUser { id: string; role: string }',
+          'export class SessionStore {',
+          '  private secret = "v1";',
+          '  public getCount(): number { return 1; }',
+          '  private helper(): void {}',
+          '}',
+          'export function verifyToken(token: string): AuthUser {',
+          '  return { id: token, role: "user" };',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/worker.py'),
+        [
+          'VERSION: int = 1',
+          'def run_job(job_id: str, retries: int = 1) -> bool:',
+          '    return True',
+          'def _internal():',
+          '    return None',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(join(repo, 'README.md'), '# doc\n', 'utf8');
+
+      const tsBefore = await service.computeSymbolSignatureMap(repo, 'src/contract.ts');
+      const pyBefore = await service.computeSymbolSignatureMap(repo, 'src/worker.py');
+      const mdRes = await service.computeSymbolSignatureMap(repo, 'README.md');
+      expect(tsBefore.status).toBe('ready');
+      expect(pyBefore.status).toBe('ready');
+      expect(mdRes.status).toBe('unsupported');
+
+      // 1) 仅改动注释、空格、私有成员与函数/方法体内部实现：导出声明指纹必须完全保持不变。
+      await writeFile(
+        join(repo, 'src/contract.ts'),
+        [
+          '/** 新增 JSDoc 注释 */',
+          'export interface AuthUser { id: string; role: string }',
+          'export class SessionStore {',
+          '  private secret = "v2-changed";',
+          '  public getCount(): number { const x = 40; return x + 2; }',
+          '  private helper(arg: number): number { return arg; }',
+          '}',
+          'export function verifyToken(token: string): AuthUser {',
+          '  // 实现体内部重构',
+          '  const normalized = token.trim().toLowerCase();',
+          '  return { id: normalized || "anon", role: "member" };',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/worker.py'),
+        [
+          'VERSION: int = 1',
+          'def run_job(job_id: str, retries: int = 1) -> bool:',
+          '    # 函数体内部改动',
+          '    attempt = retries + 1',
+          '    return attempt > 0',
+          'def _internal(x: int):',
+          '    return x',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const tsAfterImpl = await service.computeSymbolSignatureMap(repo, 'src/contract.ts');
+      const pyAfterImpl = await service.computeSymbolSignatureMap(repo, 'src/worker.py');
+      expect(tsAfterImpl.exportSurfaceDigest).toBe(tsBefore.exportSurfaceDigest);
+      expect(pyAfterImpl.exportSurfaceDigest).toBe(pyBefore.exportSurfaceDigest);
+      expect(diffSymbolSignatureMaps(tsBefore.byName, tsAfterImpl.byName).changed).toBe(false);
+      expect(diffSymbolSignatureMaps(pyBefore.byName, pyAfterImpl.byName).changed).toBe(false);
+
+      // 2) 修改导出函数参数、新增星号重导出、改动 Python 公共签名：精确检出 added/modified/removed。
+      await writeFile(
+        join(repo, 'src/contract.ts'),
+        [
+          'export interface AuthUser { id: string; role: string }',
+          'export class SessionStore {',
+          '  private secret = "v2-changed";',
+          '  public getCount(): number { return 2; }',
+          '}',
+          'export function verifyToken(token: string, strict: boolean): AuthUser {',
+          '  return { id: token, role: strict ? "admin" : "user" };',
+          '}',
+          "export * from './math.js';",
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/worker.py'),
+        [
+          'VERSION: int = 2',
+          'def run_job(job_id: str, retries: int = 3) -> bool:',
+          '    return True',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const tsAfterBreaking = await service.computeSymbolSignatureMap(repo, 'src/contract.ts');
+      const pyAfterBreaking = await service.computeSymbolSignatureMap(repo, 'src/worker.py');
+      const tsDiff = diffSymbolSignatureMaps(tsBefore.byName, tsAfterBreaking.byName);
+      const pyDiff = diffSymbolSignatureMaps(pyBefore.byName, pyAfterBreaking.byName);
+
+      expect(tsDiff.changed).toBe(true);
+      expect(tsDiff.modified).toEqual(['verifyToken']);
+      expect(tsDiff.added).toContain("*:./math.js");
+      expect(pyDiff.changed).toBe(true);
+      expect(pyDiff.modified).toEqual(['VERSION', 'run_job']);
+
+      // 3) 补齐 Astra P1 边界回归：
+      //    a) TS 重载删除 + 无显式返回类型推断改变 + export { Client } -> export type { Client }
+      await writeFile(
+        join(repo, 'src/overload.ts'),
+        [
+          'export class Client {}',
+          'export function parse(v: string): string;',
+          'export function parse(v: number): number;',
+          'export function parse(v: string | number) { return v; }',
+          'export function inferRet(x: number) { return x > 0 ? 1 : 2; }',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/reexport-local.ts'),
+        'class TokenBox {}\nexport { TokenBox };\n',
+        'utf8',
+      );
+      const ovBefore = await service.computeSymbolSignatureMap(repo, 'src/overload.ts');
+      const reBefore = await service.computeSymbolSignatureMap(repo, 'src/reexport-local.ts');
+
+      await writeFile(
+        join(repo, 'src/overload.ts'),
+        [
+          'export class Client {}',
+          'export function parse(v: string): string;',
+          'export function parse(v: string | number) { return v; }',
+          'export function inferRet(x: number) { return x > 0 ? "ok" : "no"; }',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/reexport-local.ts'),
+        'class TokenBox {}\nexport type { TokenBox };\n',
+        'utf8',
+      );
+      const ovAfter = await service.computeSymbolSignatureMap(repo, 'src/overload.ts');
+      const reAfter = await service.computeSymbolSignatureMap(repo, 'src/reexport-local.ts');
+      expect(diffSymbolSignatureMaps(ovBefore.byName, ovAfter.byName).modified).toEqual(['inferRet', 'parse']);
+      expect(diffSymbolSignatureMaps(reBefore.byName, reAfter.byName).modified).toEqual(['TokenBox']);
+
+      //    b) Python __init__ 参数 / @property 装饰器 / 单行 def 不混入实现体或后续声明
+      await writeFile(
+        join(repo, 'src/py_edges.py'),
+        [
+          'class Client:',
+          '    def __init__(self, path: str) -> None:',
+          '        self.path = path',
+          '    @property',
+          '    def value(self) -> int:',
+          '        return 1',
+          '    def outer(self, n: int) -> int:',
+          '        def inner_helper(k: int) -> int:',
+          '            return k + 1',
+          '        return inner_helper(n)',
+          'def one_liner(x: int) -> int: return x + 1',
+          'OTHER_CONST: int = 10',
+        ].join('\n'),
+        'utf8',
+      );
+      const pyEdgesBefore = await service.computeSymbolSignatureMap(repo, 'src/py_edges.py');
+
+      // 仅改单行函数实现体 (+ 1 -> + 99) 与内嵌 inner_helper 签名：导出指纹应完全免疫
+      await writeFile(
+        join(repo, 'src/py_edges.py'),
+        [
+          'class Client:',
+          '    def __init__(self, path: str) -> None:',
+          '        self.path = path',
+          '    @property',
+          '    def value(self) -> int:',
+          '        return 2',
+          '    def outer(self, n: int) -> int:',
+          '        def inner_helper(k: int, scale: int = 2) -> int:',
+          '            return k * scale',
+          '        return inner_helper(n)',
+          'def one_liner(x: int) -> int: return x + 99',
+          'OTHER_CONST: int = 10',
+        ].join('\n'),
+        'utf8',
+      );
+      const pyEdgesImpl = await service.computeSymbolSignatureMap(repo, 'src/py_edges.py');
+      expect(diffSymbolSignatureMaps(pyEdgesBefore.byName, pyEdgesImpl.byName).changed).toBe(false);
+
+      // 修改 __init__ 参数 + 去掉 @property：Client 指纹必须变更；同时只改 OTHER_CONST 不应误伤 one_liner
+      await writeFile(
+        join(repo, 'src/py_edges.py'),
+        [
+          'class Client:',
+          '    def __init__(self, path: str, mode: str) -> None:',
+          '        self.path = path',
+          '    def value(self) -> int:',
+          '        return 2',
+          'def one_liner(x: int) -> int: return x + 99',
+          'OTHER_CONST: int = 10',
+        ].join('\n'),
+        'utf8',
+      );
+      const pyEdgesBreaking = await service.computeSymbolSignatureMap(repo, 'src/py_edges.py');
+      expect(diffSymbolSignatureMaps(pyEdgesBefore.byName, pyEdgesBreaking.byName).modified).toEqual(['Client']);
+
+      //    c) Astra R2 边界：ModuleDeclaration 合并、ASI 换行、const->let 扩宽、字符串 '*' 符号名与 Python 多行类头/装饰器/默认串空白
+      await writeFile(
+        join(repo, 'src/ts_r2.ts'),
+        [
+          'export function mergedFn(): void {}',
+          'export namespace mergedFn { export const version = 1; }',
+          'export function asiRet() { return 1; }',
+          'export const mode = "on";',
+          'const starHelper = () => 1;',
+          'export { starHelper as "*" };',
+        ].join('\n'),
+        'utf8',
+      );
+      const r2TsBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_r2.ts');
+
+      await writeFile(
+        join(repo, 'src/ts_r2.ts'),
+        [
+          'export function mergedFn(): void {}',
+          'export namespace mergedFn {}',
+          'export function asiRet() {\n  return\n  1;\n}',
+          'export let mode = "on";',
+          'const starHelper = () => 2;',
+          'export { starHelper as "*" };',
+        ].join('\n'),
+        'utf8',
+      );
+      const r2TsAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_r2.ts');
+      const r2TsDiff = diffSymbolSignatureMaps(r2TsBefore.byName, r2TsAfter.byName);
+      expect(r2TsDiff.modified).toEqual(['*', 'asiRet', 'mergedFn', 'mode']);
+
+      await writeFile(
+        join(repo, 'src/py_r2.py'),
+        [
+          'class Base:',
+          '    pass',
+          'class MultiClass(',
+          '    Base,',
+          '):',
+          '    def __init__(self, flag: str = "a  b") -> None:',
+          '        self.flag = flag',
+          '    @dec(',
+          '        mode="v1",',
+          '    )',
+          '    def run(self) -> int:',
+          '        return 1',
+          'def str_default(x: str = "a  b") -> str:',
+          '    return x',
+        ].join('\n'),
+        'utf8',
+      );
+      const r2PyBefore = await service.computeSymbolSignatureMap(repo, 'src/py_r2.py');
+
+      await writeFile(
+        join(repo, 'src/py_r2.py'),
+        [
+          'class Base:',
+          '    pass',
+          'class MultiClass(',
+          '    Base,',
+          '):',
+          '    def __init__(self, flag: str = "a b", extra: int = 1) -> None:',
+          '        self.flag = flag',
+          '    @dec(',
+          '        mode="v2",',
+          '    )',
+          '    def run(self) -> int:',
+          '        return 1',
+          'def str_default(x: str = "a b") -> str:',
+          '    return x',
+        ].join('\n'),
+        'utf8',
+      );
+      const r2PyAfter = await service.computeSymbolSignatureMap(repo, 'src/py_r2.py');
+      expect(diffSymbolSignatureMaps(r2PyBefore.byName, r2PyAfter.byName).modified).toEqual(['MultiClass', 'str_default']);
+
+      //    d) Astra R3 边界：变量箭头初始化器 ASI、Python 装饰器空行 / 类内顶格注释 / 常量字符串空白，以及 __proto__ 合法导出名
+      await writeFile(
+        join(repo, 'src/ts_r3.ts'),
+        [
+          'export const arrowAsi = () => { return 1; };',
+          'const protoImpl = () => 1;',
+          'export { protoImpl as "__proto__" };',
+          'export const otherSym = 1;',
+        ].join('\n'),
+        'utf8',
+      );
+      const r3TsBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_r3.ts');
+      expect(Object.hasOwn(r3TsBefore.byName, '__proto__')).toBe(true);
+
+      await writeFile(
+        join(repo, 'src/ts_r3.ts'),
+        [
+          'export const arrowAsi = () => {\n  return\n  1;\n};',
+          'const protoImpl = () => 2;',
+          'export { protoImpl as "__proto__" };',
+          'export const otherSym = 1;',
+        ].join('\n'),
+        'utf8',
+      );
+      const r3TsAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_r3.ts');
+      expect(diffSymbolSignatureMaps(r3TsBefore.byName, r3TsAfter.byName).modified).toEqual(['__proto__', 'arrowAsi']);
+
+      await writeFile(
+        join(repo, 'src/py_r3.py'),
+        [
+          'MOD_BANNER: str = "a  b"',
+          '@dec_fn(v=1)',
+          '',
+          'def dec_with_gap(x: int) -> int:',
+          '    return x',
+          'class CommentedClass:',
+          '# col-0 comment inside class body',
+          '    def ping(self, n: int) -> int:',
+          '        return n',
+        ].join('\n'),
+        'utf8',
+      );
+      const r3PyBefore = await service.computeSymbolSignatureMap(repo, 'src/py_r3.py');
+
+      await writeFile(
+        join(repo, 'src/py_r3.py'),
+        [
+          'MOD_BANNER: str = "a b"',
+          '@dec_fn(v=2)',
+          '',
+          'def dec_with_gap(x: int) -> int:',
+          '    return x',
+          'class CommentedClass:',
+          '# col-0 comment inside class body',
+          '    def ping(self, n: int, flag: bool) -> int:',
+          '        return n',
+        ].join('\n'),
+        'utf8',
+      );
+      const r3PyAfter = await service.computeSymbolSignatureMap(repo, 'src/py_r3.py');
+      expect(diffSymbolSignatureMaps(r3PyBefore.byName, r3PyAfter.byName).modified).toEqual([
+        'CommentedClass',
+        'MOD_BANNER',
+        'dec_with_gap',
+      ]);
+
+      //    e) Astra R4/R5 边界：括号包裹箭头表达式 ASI + Python 多行 __all__ 与显式反斜杠续行常量
+      await writeFile(
+        join(repo, 'src/ts_r4_parens.ts'),
+        'export const pArrow = (() => { return 1; });\n',
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/py_r4_all.py'),
+        ['alpha = 1', 'beta = 2', '__all__ = [', '    "alpha",', ']', 'PUBLIC_SUM = 1 + \\', '    2'].join('\n'),
+        'utf8',
+      );
+      const r4TsBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_r4_parens.ts');
+      const r4PyBefore = await service.computeSymbolSignatureMap(repo, 'src/py_r4_all.py');
+
+      await writeFile(
+        join(repo, 'src/ts_r4_parens.ts'),
+        'export const pArrow = (() => {\n  return\n  1;\n});\n',
+        'utf8',
+      );
+      await writeFile(
+        join(repo, 'src/py_r4_all.py'),
+        ['alpha = 1', 'beta = 2', '__all__ = [', '    "alpha",', '    "beta",', ']', 'PUBLIC_SUM = 1 + \\', '    3'].join('\n'),
+        'utf8',
+      );
+      const r4TsAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_r4_parens.ts');
+      const r4PyAfter = await service.computeSymbolSignatureMap(repo, 'src/py_r4_all.py');
+      expect(diffSymbolSignatureMaps(r4TsBefore.byName, r4TsAfter.byName).modified).toEqual(['pArrow']);
+      expect(diffSymbolSignatureMaps(r4PyBefore.byName, r4PyAfter.byName).modified).toEqual(['PUBLIC_SUM', '__all__']);
+      const pubSumSym = r4PyAfter.symbols.find(s => s.name === 'PUBLIC_SUM');
+      expect(pubSumSym?.declDigest).toBeDefined();
+      expect(pubSumSym?.declDigest).not.toBe(r4PyBefore.byName['PUBLIC_SUM']);
+
+      //    f) Astra R6 边界：TS 局部类型别名传递依赖 + 对象/数组解构导出 + export = fail-closed；Python @dataclass 字段与 @overload 多重载；surf1 摘要一致
+      expect(r4TsAfter.exportSurfaceDigest).toBe(computeSymbolSurfaceDigest(r4TsAfter.byName));
+      expect(r4PyAfter.exportSurfaceDigest).toBe(computeSymbolSurfaceDigest(r4PyAfter.byName));
+
+      await writeFile(
+        join(repo, 'src/ts_local_dep_and_destruct.ts'),
+        [
+          'type Id = string;',
+          'function makeId(): Id { return "id-1"; }',
+          'export const id: Id = makeId();',
+          'export const { a, b: aliasB } = { a: 1, b: "x" };',
+          'export const [firstItem] = [true] as const;',
+        ].join('\n'),
+        'utf8',
+      );
+      const r6TsBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_local_dep_and_destruct.ts');
+      expect(Object.keys(r6TsBefore.byName).sort()).toEqual(['a', 'aliasB', 'firstItem', 'id']);
+
+      // 仅改局部 makeId 实现体：带显式类型标注 `: Id` 的导出 id 保持免疫
+      await writeFile(
+        join(repo, 'src/ts_local_dep_and_destruct.ts'),
+        [
+          'type Id = string;',
+          'function makeId(): Id { return "id-2"; }',
+          'export const id: Id = makeId();',
+          'export const { a, b: aliasB } = { a: 1, b: "x" };',
+          'export const [firstItem] = [true] as const;',
+        ].join('\n'),
+        'utf8',
+      );
+      const r6TsImpl = await service.computeSymbolSignatureMap(repo, 'src/ts_local_dep_and_destruct.ts');
+      expect(diffSymbolSignatureMaps(r6TsBefore.byName, r6TsImpl.byName).changed).toBe(false);
+
+      // 修改局部类型别名 Id 与解构导出字段类型：精准检出 id 与 aliasB
+      await writeFile(
+        join(repo, 'src/ts_local_dep_and_destruct.ts'),
+        [
+          'type Id = number;',
+          'function makeId(): Id { return 1; }',
+          'export const id: Id = makeId();',
+          'export const { a, b: aliasB } = { a: 1, b: 99 };',
+          'export const [firstItem] = [true] as const;',
+        ].join('\n'),
+        'utf8',
+      );
+      const r6TsAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_local_dep_and_destruct.ts');
+      expect(diffSymbolSignatureMaps(r6TsBefore.byName, r6TsAfter.byName).modified).toEqual(['a', 'aliasB', 'id']);
+
+      await writeFile(join(repo, 'src/cjs_export_equals.ts'), 'const v = { ok: true };\nexport = v;\n', 'utf8');
+      const r6Cjs = await service.computeSymbolSignatureMap(repo, 'src/cjs_export_equals.ts');
+      expect(r6Cjs.status).toBe('unsupported');
+
+      await writeFile(
+        join(repo, 'src/py_dataclass_overload.py'),
+        [
+          'from dataclasses import dataclass',
+          'from typing import overload',
+          '@dataclass',
+          'class ConfigItem:',
+          '    value: int',
+          '    def label(self) -> str:',
+          '        return str(self.value)',
+          '@overload',
+          'def parse_val(raw: int) -> int: ...',
+          '@overload',
+          'def parse_val(raw: str) -> str: ...',
+          'def parse_val(raw):',
+          '    return raw',
+        ].join('\n'),
+        'utf8',
+      );
+      const r6PyBefore = await service.computeSymbolSignatureMap(repo, 'src/py_dataclass_overload.py');
+
+      // 仅改 dataclass 字段类型（value: int -> value: str）与第二条 @overload（-> bool）
+      await writeFile(
+        join(repo, 'src/py_dataclass_overload.py'),
+        [
+          'from dataclasses import dataclass',
+          'from typing import overload',
+          '@dataclass',
+          'class ConfigItem:',
+          '    value: str',
+          '    def label(self) -> str:',
+          '        return self.value.strip()',
+          '@overload',
+          'def parse_val(raw: int) -> int: ...',
+          '@overload',
+          'def parse_val(raw: str) -> bool: ...',
+          'def parse_val(raw):',
+          '    return raw',
+        ].join('\n'),
+        'utf8',
+      );
+      const r6PyAfter = await service.computeSymbolSignatureMap(repo, 'src/py_dataclass_overload.py');
+      expect(diffSymbolSignatureMaps(r6PyBefore.byName, r6PyAfter.byName).modified).toEqual(['ConfigItem', 'parse_val']);
+
+      //    g) Astra R7 边界：TS `import { A } from './v1'; export { A };` 切源、Python `__all__ = ["Client"]` 切源与动态 __all__ 回退
+      await writeFile(join(repo, 'src/ts_imp_reexport.ts'), "import { A } from './v1.js';\nexport { A };\n", 'utf8');
+      const r7TsBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_imp_reexport.ts');
+      await writeFile(join(repo, 'src/ts_imp_reexport.ts'), "import { A } from './v2.js';\nexport { A };\n", 'utf8');
+      const r7TsAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_imp_reexport.ts');
+      expect(diffSymbolSignatureMaps(r7TsBefore.byName, r7TsAfter.byName).modified).toEqual(['A']);
+
+      await writeFile(
+        join(repo, 'src/py_all_reexport.py'),
+        'from .v1 import Client\n__all__ = ["Client"]\n',
+        'utf8',
+      );
+      const r7PyBefore = await service.computeSymbolSignatureMap(repo, 'src/py_all_reexport.py');
+      await writeFile(
+        join(repo, 'src/py_all_reexport.py'),
+        'from .v2 import Client\n__all__ = ["Client"]\n',
+        'utf8',
+      );
+      const r7PyAfter = await service.computeSymbolSignatureMap(repo, 'src/py_all_reexport.py');
+      const r7PyDiff = diffSymbolSignatureMaps(r7PyBefore.byName, r7PyAfter.byName);
+      expect(r7PyDiff.changed).toBe(true);
+      expect(r7PyDiff.modified).toEqual(['Client', '__all__']);
+
+      await writeFile(
+        join(repo, 'src/py_dynamic_all.py'),
+        'OTHER = ["X"]\n__all__ = list(OTHER)\n',
+        'utf8',
+      );
+      const r7PyDyn = await service.computeSymbolSignatureMap(repo, 'src/py_dynamic_all.py');
+      expect(r7PyDyn.status).toBe('unsupported');
+
+      //    h) Astra R8 边界：TS private constructor() 访问修饰符变更 + Python try/except 条件导入回退 unsupported
+      await writeFile(join(repo, 'src/ts_private_ctor.ts'), 'export class Client {}\n', 'utf8');
+      const r8CtorBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_private_ctor.ts');
+      await writeFile(join(repo, 'src/ts_private_ctor.ts'), 'export class Client { private constructor() {} }\n', 'utf8');
+      const r8CtorAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_private_ctor.ts');
+      expect(diffSymbolSignatureMaps(r8CtorBefore.byName, r8CtorAfter.byName).modified).toEqual(['Client']);
+
+      await writeFile(
+        join(repo, 'src/py_try_import.py'),
+        [
+          'try:',
+          '    from .v1 import Client',
+          'except ImportError:',
+          '    from .v2 import Client',
+          '__all__ = ["Client"]',
+        ].join('\n'),
+        'utf8',
+      );
+      const r8PyTry = await service.computeSymbolSignatureMap(repo, 'src/py_try_import.py');
+      expect(r8PyTry.status).toBe('unsupported');
+
+      //    i) Astra R9 边界：Python AST 脚本直接退出 0（无 NameError 崩溃）、无 __all__ 同名重导出、TS 未标注方法推断私有字段依赖、Reviewer 零读取 `.workbench/`
+      const pyScript = join(process.cwd(), 'scripts/python-symbol-signatures.py');
+      const tryOut = JSON.parse(
+        execFileSync('python3', ['-I', '-S', pyScript], {
+          input: 'try:\n    from .v1 import Client\nexcept ImportError:\n    from .v2 import Client\n__all__ = ["Client"]\n',
+          encoding: 'utf8',
+        }),
+      ) as { status: string; incomplete: boolean };
+      expect(tryOut).toMatchObject({ status: 'ok', incomplete: true });
+
+      const cleanIfOut = JSON.parse(
+        execFileSync('python3', ['-I', '-S', pyScript], {
+          input: 'if True:\n    pass\ndef foo(x: int) -> int:\n    return x\n',
+          encoding: 'utf8',
+        }),
+      ) as { status: string; incomplete: boolean; exports: Array<{ name: string }> };
+      expect(cleanIfOut.status).toBe('ok');
+      expect(cleanIfOut.incomplete).toBe(false);
+      expect(cleanIfOut.exports.map(e => e.name)).toEqual(['foo']);
+
+      await writeFile(join(repo, 'src/py_pkg_entry.py'), 'VERSION = 1\nfrom .base import Client\nfrom .v1 import Client\n', 'utf8');
+      const r9PyBefore = await service.computeSymbolSignatureMap(repo, 'src/py_pkg_entry.py');
+      await writeFile(join(repo, 'src/py_pkg_entry.py'), 'VERSION = 1\nfrom .base import Client\nfrom .v2 import Client\n', 'utf8');
+      const r9PyAfter = await service.computeSymbolSignatureMap(repo, 'src/py_pkg_entry.py');
+      expect(diffSymbolSignatureMaps(r9PyBefore.byName, r9PyAfter.byName).modified).toEqual(['Client']);
+
+      await writeFile(
+        join(repo, 'src/ts_priv_infer.ts'),
+        'export class InferredC {\n  private x;\n  constructor() { this.x = 1; }\n  get value() { return this.x; }\n}\n',
+        'utf8',
+      );
+      const r9TsBefore = await service.computeSymbolSignatureMap(repo, 'src/ts_priv_infer.ts');
+      await writeFile(
+        join(repo, 'src/ts_priv_infer.ts'),
+        'export class InferredC {\n  private x;\n  constructor() { /* comment only */ this.x = 1; }\n  get value() { return this.x; }\n}\n',
+        'utf8',
+      );
+      const r9TsComment = await service.computeSymbolSignatureMap(repo, 'src/ts_priv_infer.ts');
+      expect(diffSymbolSignatureMaps(r9TsBefore.byName, r9TsComment.byName).changed).toBe(false);
+      await writeFile(
+        join(repo, 'src/ts_priv_infer.ts'),
+        'export class InferredC {\n  private x;\n  constructor() { this.x = "a"; }\n  get value() { return this.x; }\n}\n',
+        'utf8',
+      );
+      const r9TsAfter = await service.computeSymbolSignatureMap(repo, 'src/ts_priv_infer.ts');
+      expect(diffSymbolSignatureMaps(r9TsBefore.byName, r9TsAfter.byName).modified).toEqual(['InferredC']);
+
+      // Reviewer `excludeKnowledgeDir: true` 必须在底层 PathBoundary 枚举与读取前阻断 `.workbench/`。
+      await mkdir(join(repo, '.workbench/notes'), { recursive: true });
+      await writeFile(join(repo, '.workbench/secret.ts'), 'export const SECRET_SYM = 1;\n', 'utf8');
+      await writeFile(join(repo, '.workbench/notes/secret.md'), '# secret\n', 'utf8');
+      await runGit(repo, ['add', '-A']);
+      await runGit(repo, ['commit', '-m', 'add wb fixture']);
+      await writeFile(join(repo, '.workbench/secret.ts'), 'export const SECRET_SYM = 2;\n', 'utf8');
+
+      const blindSvc = new CodeAnalysisService();
+      const readSpy = vi.spyOn(PathBoundary.prototype, 'read');
+      const readRawSpy = vi.spyOn(PathBoundary.prototype, 'readRaw');
+      try {
+        const qRes = await blindSvc.querySymbols(repo, {
+          language: 'typescript',
+          operation: 'symbols',
+          excludeKnowledgeDir: true,
+        });
+        const dRes = await blindSvc.analyzeWorkspaceDiff(repo, { excludeKnowledgeDir: true });
+        expect(qRes.status).toBe('ready');
+        expect(dRes.status).toBe('ready');
+        expect(qRes.items.some(i => i.path.includes('.workbench'))).toBe(false);
+        expect(dRes.changes.some(c => c.path.includes('.workbench'))).toBe(false);
+        const readPaths = [
+          ...readSpy.mock.calls.map(c => String(c[0])),
+          ...readRawSpy.mock.calls.map(c => String(c[0])),
+        ];
+        expect(readPaths.some(p => p.includes('.workbench'))).toBe(false);
+      } finally {
+        readSpy.mockRestore();
+        readRawSpy.mockRestore();
+        await blindSvc.close();
+      }
+    } finally {
+      await service.close();
       await rm(repo, { recursive: true, force: true });
     }
   }, 20_000);

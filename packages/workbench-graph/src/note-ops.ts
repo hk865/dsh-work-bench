@@ -103,7 +103,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const {
-  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, extractTextSnippet,
+  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, computeBasisSymbolDigests, extractTextSnippet,
   extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
   matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
   repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
@@ -267,7 +267,9 @@ export async function runRecordNote(
         };
       }
 
-      // 将 basisHashes 写入笔记头随 Git 持久化（无 basisFiles 时省略以兼容旧测试快照）。
+      const basisSymbolDigests = await computeBasisSymbolDigests(host.getCodeAnalysis(), realRoot, basisFiles);
+
+      // 将 basisHashes 与源码声明级 basisSymbolDigests 写入笔记头随 Git 持久化（无内容时省略以兼容旧测试快照）。
       const relPath = loc.status === 'found' ? loc.path : `${NOTES_DIRECTORY}/${bucket}/${noteId}.md`;
       const decodedNote: NoteFileV1 = {
         id: noteId,
@@ -283,6 +285,7 @@ export async function runRecordNote(
         updatedAt,
         ...(supersedes !== undefined ? { supersedes } : {}),
         ...(Object.keys(basisCheck.hashes).length > 0 ? { basisHashes: basisCheck.hashes } : {}),
+        ...(Object.keys(basisSymbolDigests).length > 0 ? { basisSymbolDigests } : {}),
         body: input.body,
       };
       const bytes = encodeNoteFile(decodedNote);
@@ -455,6 +458,7 @@ export async function runVerifyNote(
         };
       }
 
+      const basisSymbolDigests = await computeBasisSymbolDigests(host.getCodeAnalysis(), realRoot, decoded.basisFiles);
       const now = new Date().toISOString();
       const updatedNote: NoteFileV1 = {
         ...decoded,
@@ -462,6 +466,11 @@ export async function runVerifyNote(
         updatedBy: opts.updatedBy?.trim() || decoded.updatedBy || 'scribe',
         updatedAt: now,
         ...(Object.keys(basisCheck.hashes).length > 0 ? { basisHashes: basisCheck.hashes } : {}),
+        ...(Object.keys(basisSymbolDigests).length > 0
+          ? { basisSymbolDigests }
+          : decoded.basisSymbolDigests
+            ? { basisSymbolDigests: undefined }
+            : {}),
       };
       const nextBytes = encodeNoteFile(updatedNote);
       const nextBlobSha = gitBlobId(nextBytes, 'sha1');

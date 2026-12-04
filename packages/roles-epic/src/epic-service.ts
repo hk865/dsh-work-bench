@@ -757,6 +757,33 @@ export class EpicDagService {
   }
 
   /**
+   * 仅当 Epic 尚未记录 `baseCommitOid` 时写入阶段/目标基准提交 OID（复用 `workbench_epics.dag_json`，零新增表，支持重启恢复）。
+   */
+  setBaseCommitOidIfUnset(epicId: string, baseCommitOid: string): EpicRecord | null {
+    const trimmed = baseCommitOid.trim();
+    if (!trimmed) return null;
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) return null;
+      if (existing.baseCommitOid?.trim()) return existing;
+      const now = new Date().toISOString();
+      const updated: EpicRecord = {
+        ...existing,
+        baseCommitOid: trimmed,
+        updatedAt: now,
+      };
+      this.store.db
+        .prepare(
+          `UPDATE workbench_epics
+           SET dag_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(serializeDagPayload(updated), now, epicId);
+      return updated;
+    });
+  }
+
+  /**
    * 新增或更新指定 Epic 的模块接口契约（严格复用 `workbench_epics.contracts_json` 列，零新增表）：
    * 自动递增契约 `version` 并写入 `updatedAt` / `updatedBy`。
    */

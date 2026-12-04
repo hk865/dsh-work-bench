@@ -27,7 +27,7 @@
 
 ### Track 1–4：后续特性开发队列（按顺序/契约并行推进）
 - [x] **Track 1 — `feat/ca-graph-epic-ui-worktree-overlay`（已完成并合入本地 `main`｜涉及 `code-analysis` / `workbench-graph` / `roles-epic` / `workbench-ui`）**：`1 Base + N Worktree Overlays`（零新表）、M1 `FileGraphLruCache`/`ExternalFileFactCache`/增量构图与轻量 Git 探针、零 Token 导出符号碰撞雷达、`shared_contracts` 切片、`epic_plan(steer_node)` 与 UI Overlay/决策卡高亮；经 `gpt-6.2-astra` 6 轮复核签核，5 包 **104/104 单测通过**、`lintKnowledge clean`（详见第 2 章）。
-- [ ] **Track 2 — `feat/ca-graph-epic-scribe-invalidation`（涉及 `code-analysis` / `workbench-graph` / `roles-epic`）**：声明级签名指纹 + 1-hop 依赖传播记账 + 阶段收口 / Pre-PR Scribe `<= 16 KiB` 批整理（详见第 3 章）。
+- [x] **Track 2 — `feat/ca-graph-epic-scribe-invalidation`（已完成并合入本地 `main`｜涉及 `code-analysis` / `workbench-graph` / `quality-gate` / `roles-epic` / `workbench-ui`）**：TS/Python 声明级签名指纹（`computeSymbolSignatureMap`）+ `surf1:` 压缩 + 0/1-hop Suspect 账本（含 `git cat-file --batch` 可二分拆批与 Fail-Closed 兜底）+ 阶段收口 / Pre-PR Worktree 分离 `<= 16 KiB` Scribe 批整理 + `Reviewer` `.workbench/` 读取前物理屏障；经 `gpt-6.2-astra` 终审并闭合全部 P1，5 包 **115/115 单测通过**、`lintKnowledge clean`（详见第 3 章）。
 - [ ] **Track 3 — `feat/host-gate-dsh-e2e` + A/B 实测（涉及 `DSH Host` / `quality-gate` / 评测脚本）**：真实 DSH Host CLI + `cordis.patch.yml` 端到端进程集成验证，并实跑 `.eval-bench` 对照 vs 实验组验证工具净收益（详见第 4 章）。
 - [ ] **Track 4 — `feat/graph-ui-memory-skill-loop`（涉及 `workbench-graph` / `workbench-ui`）**：实现 `KnowledgeMemorySource` 接入外部记忆、Eval-to-Skill 一键审批落盘 `.workbench/skills/`、接入历史 DSH 会话归档源（替换 `withoutArchivedAt` 的 `unavailable`）（详见第 5 章）。
 
