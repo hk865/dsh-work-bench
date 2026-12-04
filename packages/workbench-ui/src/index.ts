@@ -43,7 +43,15 @@ export const Config = s.object({
 
 export type WorkbenchUiConfig = ReturnType<typeof Config>;
 
+interface WebRouteLike {
+  kind: 'exact' | 'prefix';
+  path: string;
+  auth?: 'session' | 'anonymous' | 'none';
+  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+}
+
 interface WebServerLike {
+  register?: (route: WebRouteLike) => (() => void) | void;
   use?: (handler: (req: IncomingMessage, res: ServerResponse, next: () => void) => void | Promise<void>) => unknown;
   registerRoute?: (prefix: string, handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>) => unknown;
   verifyPeerScope?: (req: IncomingMessage) => boolean | Promise<boolean>;
@@ -93,13 +101,144 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
     );
   }
 
-  // 挂载到 DSH webServer（同时兼容 middleware `.use` 与前缀 `.registerRoute` 两种约定）
+  // M5-A: 订阅运行期 tools/result 与 session/event，实时记录执行步骤进 RunStepStore。
+  if (typeof ctxLike.on === 'function') {
+    const offToolResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
+      const exec = rawExec as {
+        id?: unknown;
+        name?: unknown;
+        runId?: unknown;
+        sessionId?: unknown;
+        arguments?: unknown;
+        args?: unknown;
+        agent?: { session?: { id?: string; header?: { cwd?: string } } };
+      } | undefined;
+      const result = rawResult as { isError?: unknown; exitCode?: unknown } | undefined;
+      const toolName = typeof exec?.name === 'string' ? exec.name : '';
+      if (!toolName) return;
+
+      const sessionId =
+        typeof exec?.sessionId === 'string'
+          ? exec.sessionId
+          : typeof exec?.agent?.session?.id === 'string'
+            ? exec.agent.session.id
+            : undefined;
+      const runId = typeof exec?.runId === 'string' ? exec.runId : undefined;
+      if (!sessionId && !runId) return;
+
+      const args = (exec?.arguments ?? exec?.args ?? {}) as Record<string, unknown>;
+      const targetPath =
+        typeof args['path'] === 'string'
+          ? args['path']
+          : typeof args['file_path'] === 'string'
+            ? args['file_path']
+            : null;
+      const wsRoot = exec?.agent?.session?.header?.cwd ?? defaultRoot;
+      const wsList = adapter.handleBootstrap(false).workspaces;
+      const projectId = wsList.find((w) => w.root === wsRoot)?.scope.projectId ?? 'default';
+      const nowIso = new Date().toISOString();
+      const status = result?.isError === true ? 'failed' : 'done';
+      const callId = typeof exec?.id === 'string' ? exec.id : `call_${Date.now()}`;
+
+      if (toolName === 'read' || toolName === 'read_file' || toolName === 'view_file') {
+        adapter.recordRunStep({
+          runId,
+          sessionId,
+          workspaceRoot: wsRoot,
+          projectId,
+          step: {
+            kind: 'read',
+            callId,
+            tool: toolName,
+            status,
+            startedAt: nowIso,
+            endedAt: nowIso,
+            error: null,
+            path: targetPath,
+          },
+        });
+      } else if (toolName === 'write' || toolName === 'write_file' || toolName === 'edit' || toolName === 'edit_file') {
+        adapter.recordRunStep({
+          runId,
+          sessionId,
+          workspaceRoot: wsRoot,
+          projectId,
+          step: {
+            kind: 'edit',
+            callId,
+            tool: toolName,
+            status,
+            startedAt: nowIso,
+            endedAt: nowIso,
+            error: null,
+            path: targetPath,
+            lines: null,
+          },
+        });
+      } else if (toolName === 'bash' || toolName === 'pwsh') {
+        const cmd = typeof args['command'] === 'string' ? args['command'] : '';
+        adapter.recordRunStep({
+          runId,
+          sessionId,
+          workspaceRoot: wsRoot,
+          projectId,
+          step: {
+            kind: 'command',
+            callId,
+            tool: toolName,
+            status,
+            startedAt: nowIso,
+            endedAt: nowIso,
+            error: null,
+            command: { text: cmd.slice(0, 500), truncated: cmd.length > 500 },
+            exitCode: typeof result?.exitCode === 'number' ? result.exitCode : result?.isError ? 1 : 0,
+            stdout: null,
+            stderr: null,
+          },
+        });
+      } else {
+        adapter.recordRunStep({
+          runId,
+          sessionId,
+          workspaceRoot: wsRoot,
+          projectId,
+          step: {
+            kind: 'tool',
+            callId,
+            tool: toolName,
+            status,
+            startedAt: nowIso,
+            endedAt: nowIso,
+            error: null,
+            target: targetPath
+              ? { text: targetPath.slice(0, 500), truncated: targetPath.length > 500 }
+              : null,
+          },
+        });
+      }
+    });
+    if (typeof offToolResult === 'function') unsubs.push(offToolResult);
+
+    const normalizedPrefix = (config.routePrefix || '/workbench').replace(/\/+$/, '') || '/workbench';
+    const offEntryUrl = ctxLike.on('webserver/entry-url', (_baseUrl, entries) => {
+      if (Array.isArray(entries) && !entries.some((e) => (e as { path?: string })?.path === normalizedPrefix)) {
+        (entries as Array<Record<string, unknown>>).push({
+          label: 'DSH Workbench',
+          path: normalizedPrefix,
+        });
+      }
+    });
+    if (typeof offEntryUrl === 'function') unsubs.push(offEntryUrl);
+  }
+
+  // 挂载到 DSH webServer（优先调用真实 DSH WebServer.register prefix 约定，并保留 registerRoute/.use 回退）
   const mountWebServer = (wsService: WebServerLike | undefined): void => {
     if (!wsService) return;
     const peerScopeVerifier: PeerScopeVerifier | undefined = wsService.verifyPeerScope
       ? (req) => wsService.verifyPeerScope!(req)
       : undefined;
 
+    const normalizedPrefix = (config.routePrefix || '/workbench').replace(/\/+$/, '') || '/workbench';
     const runtime: WorkbenchHttpRuntime = {
       token,
       adapter,
@@ -108,12 +247,24 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
       host: '127.0.0.1',
       getBoundPort: () => 0,
       maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
-      routePrefix: config.routePrefix || '/workbench',
+      routePrefix: normalizedPrefix,
       peerScopeVerifier,
       loadAssetAllowlist: createAssetAllowlistLoader(publicDir),
     };
 
-    if (typeof wsService.registerRoute === 'function') {
+    if (typeof wsService.register === 'function') {
+      const disposeRoute = wsService.register({
+        kind: 'prefix',
+        path: normalizedPrefix,
+        auth: 'anonymous',
+        handler: (req, res) => {
+          void handleWorkbenchHttpRequest(req, res, runtime);
+        },
+      });
+      if (typeof disposeRoute === 'function') {
+        unsubs.push(disposeRoute);
+      }
+    } else if (typeof wsService.registerRoute === 'function') {
       wsService.registerRoute(runtime.routePrefix, (req, res) => {
         void handleWorkbenchHttpRequest(req, res, runtime);
       });
@@ -136,9 +287,15 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
     });
   }
 
-  // 插件销毁时释放 SSE 流与事件监听
-  ctxLike.on?.('dispose', () => {
-    for (const u of unsubs) u();
+  // 插件销毁时经由 Cordis ctx.effect 释放路由绑定、SSE 流与事件监听
+  ctx.effect(() => () => {
+    for (const u of unsubs) {
+      try {
+        u();
+      } catch {
+        // 忽略清理异常。
+      }
+    }
     changeFeed.closeAll();
   });
 }
@@ -148,3 +305,4 @@ export * from './adapter.js';
 export * from './routes.js';
 export * from './security.js';
 export * from './sse.js';
+export * from './trace-exporter.js';

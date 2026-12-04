@@ -44,7 +44,7 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     description: 'Aligns requirements and proposes 2-3 structured engineering options before execution.',
     order: 92,
     roleKind: 'secretary',
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find'],
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'skill'],
     hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
     defaultContextSlices: ['architecture_summary', 'project_memory'],
@@ -60,7 +60,7 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     description: 'Decomposes large engineering goals into an Epic DAG with explicit module interface contracts.',
     order: 93,
     roleKind: 'advisor',
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record', 'epic_plan'],
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record', 'epic_plan', 'skill'],
     hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
     defaultContextSlices: ['architecture_summary', 'stale_knowledge', 'domain_knowledge', 'project_memory'],
@@ -77,7 +77,7 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     order: 94,
     roleKind: 'scribe',
     // 书记专有 9 项工具预算（补齐 graph_lint / graph_maintain 按需巡检与全量替换维护能力）。
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find', 'note_record', 'graph_lint', 'graph_maintain'],
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'graph_look', 'graph_find', 'note_record', 'graph_lint', 'graph_maintain', 'skill'],
     hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
     defaultContextSlices: ['stale_knowledge', 'notes_digest', 'architecture_summary'],
@@ -95,7 +95,7 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     description: 'Independent read-only code reviewer isolated from .workbench/ assumptions.',
     order: 95,
     roleKind: 'reviewer',
-    allowTools: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff'],
+    allowTools: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff', 'skill'],
     hideKnowledgeDir: true,
     communicationPolicy: { canRequestHumanDecision: false, notifyChannel: 'folded_notify' },
     defaultContextSlices: [],
@@ -107,8 +107,9 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
   },
 ]);
 
+// 允许在 6-9 基础工具之上挂载渐进式披露 `skill` 工具（总计 6-10 项，严禁突破 MAX_ROLE_TOOLS）。
 for (const preset of WORKBENCH_ROLE_PRESETS) {
-  if (preset.allowTools.length < 6 || preset.allowTools.length > 9 || preset.allowTools.length > MAX_ROLE_TOOLS) {
+  if (preset.allowTools.length < 6 || preset.allowTools.length > 10 || preset.allowTools.length > MAX_ROLE_TOOLS) {
     throw new Error(`Preset ${preset.id} violates tool budget (got ${preset.allowTools.length})`);
   }
 }

@@ -11,9 +11,10 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
-import { CodeAnalysisService } from '@dsh-workbench/code-analysis';
-import { QualityGateService } from '@dsh-workbench/quality-gate';
+import { Context } from '@deepseek-ai/cordis';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { captureWorktreeTreeOid, CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import { QualityGateService, type VerificationPolicy } from '@dsh-workbench/quality-gate';
 import { apply as applyRolesEpic, type RolesEpicService } from '@dsh-workbench/roles-epic';
 import {
   WorkbenchGraphService,
@@ -31,6 +32,7 @@ import {
   startStandaloneWorkbenchServer,
   type StandaloneWorkbenchServer,
 } from '../src/routes.js';
+import * as workbenchUiPlugin from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -784,5 +786,353 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     const computeSym = extSym.value!.symbols.find((s) => s.name === 'computeScore');
     expect(computeSym).toBeTruthy();
     expect(computeSym!.referencedBy.some((r) => r.path === 'src/api/handler.ts')).toBe(true);
+  });
+
+  it('M5-A/B/C/D 验证 DSH webServer.register、步骤与简报、验证链、未知副作用复核决策、重叠门禁释放及双轨轨迹脱敏导出', async () => {
+    const repoDir = await initTempGitRepo();
+    cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+    await writeFile(path.join(repoDir, '.gitignore'), '.workbench/local/\n', 'utf8');
+    await runGit(repoDir, 'add', '.gitignore');
+    await runGit(repoDir, 'commit', '-m', 'ignore workbench local');
+
+    // 1) 验证真实 DSH webServer.register({ kind: 'prefix', path, auth: 'anonymous' }) 与 webserver/entry-url
+    const cordis = new Context();
+    const registerCalls: Array<{ kind: string; path: string; auth?: string }> = [];
+    const registerDispose = vi.fn();
+    cordis.provide('webServer', {
+      register: (route: { kind: string; path: string; auth?: string }) => {
+        registerCalls.push(route);
+        return registerDispose;
+      },
+    });
+    const uiFork = await cordis.plugin(workbenchUiPlugin, {
+      defaultWorkspaceRoot: repoDir,
+      routePrefix: '/workbench/',
+    });
+    expect(registerCalls).toHaveLength(1);
+    expect(registerCalls[0]).toMatchObject({ kind: 'prefix', path: '/workbench', auth: 'anonymous' });
+
+    const entryItems: Array<{ label: string; path: string }> = [];
+    (cordis as unknown as { emit: (ev: string, a: unknown, b: unknown) => void }).emit(
+      'webserver/entry-url',
+      'http://127.0.0.1:3000',
+      entryItems,
+    );
+    expect(entryItems.some((e) => e.path === '/workbench')).toBe(true);
+    await uiFork.dispose();
+    expect(registerDispose).toHaveBeenCalledTimes(1);
+
+    // 2) 全链路 adapter/HTTP 测试：M5-A 步骤/简报 + M5-B 验证链/复核/决策 + M5-C 重叠门禁 + M5-D traces/export
+    const sqlStore = createStandaloneSqlStore(':memory:');
+    ensureWorkbenchSchema(sqlStore);
+    const codeAnalysis = new CodeAnalysisService({ pythonPath: '/usr/bin/python3', resolveCodeIndexStore: () => undefined });
+    const workbenchGraph = new WorkbenchGraphService({
+      store: sqlStore,
+      resolveCodeAnalysis: () => codeAnalysis,
+    });
+    const qualityGate = new QualityGateService({
+      store: sqlStore,
+      resolveCodeAnalysis: () => codeAnalysis,
+      resolveWorkbenchGraph: () => workbenchGraph,
+    });
+    let capturedService!: RolesEpicService;
+    const mockController = {
+      create: async (req: { sessionId?: string }) => ({ sessionId: req.sessionId ?? 'sess-mock' }),
+      prompt: async () => ({ accepted: true }),
+    };
+    const mockCtx = {
+      get: (k: string) =>
+        k === 'workbenchGraph'
+          ? workbenchGraph
+          : k === 'sessionController'
+            ? mockController
+            : undefined,
+      inject: (deps: string[], cb: (c: unknown) => void) => {
+        if (deps.includes('sessionController')) cb(mockCtx);
+      },
+      reflect: {
+        provide: (k: string, v: unknown) => {
+          if (k === 'rolesEpic') capturedService = v as RolesEpicService;
+        },
+      },
+      effect: (fn: () => void) => {
+        cleanups.push(async () => fn());
+        return () => undefined;
+      },
+      on: () => () => undefined,
+    };
+    applyRolesEpic(mockCtx as never, { defaultWorkspaceRoot: repoDir });
+    cleanups.push(async () => {
+      qualityGate.close();
+      await workbenchGraph.close();
+      await codeAnalysis.close();
+      sqlStore.close();
+    });
+
+    const rolesEpic = capturedService!;
+    const epic = rolesEpic.createEpic({
+      repoKey: repoDir,
+      title: 'M5 Full Trace Epic',
+      mode: 'execute',
+      nodes: [
+        { id: 't1', title: 'Implement Engine', moduleId: 'core', claimPaths: ['src/core/'], assigneeRole: 'worker' },
+        { id: 't2', title: 'Extend Engine', moduleId: 'core', claimPaths: ['src/core/engine.ts'], assigneeRole: 'worker' },
+      ],
+    });
+    rolesEpic.confirmEpic(epic.id);
+
+    // 触发 M5-C 重叠门禁（先标记 t1 active 并通过底层调度模拟，或者直接通过 createEpic + updateNodeStatus -> dispatchRunnable）
+    const startTree = await captureWorktreeTreeOid(repoDir);
+    const startRes = rolesEpic.epics.recordNodeAttemptStart(epic.id, 't1', {
+      runId: 'run-t1-1',
+      sessionId: 'sess-t1-1',
+      workspaceRoot: repoDir,
+      startTreeOid: startTree,
+    });
+    const runId1 = startRes.run.runId;
+
+    // 让 codeAnalysis 记录读文件，再改写 src/core/engine.ts 并采集 endTreeOid
+    codeAnalysis.recordFileAccess(repoDir, { kind: 'read', path: 'src/core/engine.ts', toolName: 'read_file' });
+    codeAnalysis.recordFileAccess(repoDir, { kind: 'write', path: 'src/core/engine.ts', toolName: 'edit_file' });
+    await writeFile(
+      path.join(repoDir, 'src/core/engine.ts'),
+      'export function computeScore(x: number): number { return x * 3 + 1; }\n',
+      'utf8',
+    );
+    const endTree = await captureWorktreeTreeOid(repoDir);
+
+    // 触发 M5-B 3轮验证链（第3轮 hit auto_rework_cap_reached）以及一轮含未知副作用的门禁
+    const ticket1 = `${epic.id.slice(0, 12)}-t1`;
+    await qualityGate.evaluatePrePrGate({
+      ticketId: ticket1,
+      repoKey: repoDir,
+      epicId: epic.id,
+      nodeId: 't1',
+      workspaceRoot: repoDir,
+      commands: ['node -e "process.exit(1)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+      reworkCap: 3,
+    });
+    await qualityGate.evaluatePrePrGate({
+      ticketId: ticket1,
+      repoKey: repoDir,
+      epicId: epic.id,
+      nodeId: 't1',
+      workspaceRoot: repoDir,
+      commands: ['node -e "process.exit(1)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+      reworkCap: 3,
+    });
+    const unkGate = await qualityGate.evaluatePrePrGate({
+      ticketId: ticket1,
+      repoKey: repoDir,
+      epicId: epic.id,
+      nodeId: 't1',
+      workspaceRoot: repoDir,
+      commands: ['node -e "process.exit(0)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+      reworkCap: 3,
+      k3Facts: { status: 'unknown', window: { turnTerminal: false, unresolvedCalls: 1 }, changedFiles: { possible: ['src/core/engine.ts'] } },
+    });
+    expect(unkGate.stopReason).toBe('auto_rework_cap_reached');
+    expect(unkGate.unknownCallReview?.status).toBe('open');
+
+    rolesEpic.epics.recordNodeAttemptFinish(epic.id, 't1', runId1, {
+      outcome: 'passed',
+      gateRunId: unkGate.id,
+      endTreeOid: endTree,
+      summary: 'Completed change with Bearer sk-secret-1234567890abcdef',
+    });
+
+    const srv = await startStandaloneWorkbenchServer({
+      workspaces: [{ projectId: 'proj-m5', workspaceId: 'main', root: repoDir }],
+      codeAnalysis,
+      workbenchGraph,
+      rolesEpic,
+      qualityGate,
+    });
+    cleanups.push(() => srv.close());
+
+    // 记录 RunStepStore（含需脱敏字段）
+    srv.adapter.recordRunStep({
+      runId: runId1,
+      sessionId: 'sess-t1-1',
+      workspaceRoot: repoDir,
+      projectId: 'proj-m5',
+      step: {
+        kind: 'read',
+        callId: 'c-1',
+        tool: 'read_file',
+        status: 'done',
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        error: null,
+        path: 'src/core/engine.ts',
+      },
+    });
+    srv.adapter.recordRunStep({
+      runId: runId1,
+      sessionId: 'sess-t1-1',
+      workspaceRoot: repoDir,
+      projectId: 'proj-m5',
+      step: {
+        kind: 'command',
+        callId: 'c-2',
+        tool: 'bash',
+        status: 'done',
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        error: null,
+        command: { text: 'curl -H "Authorization: Bearer my-secret-token-xyz123"', truncated: false },
+        exitCode: 0,
+        stdout: null,
+        stderr: null,
+      },
+    });
+
+    const origin = `http://127.0.0.1:${srv.port}`;
+    const scope = { projectId: 'proj-m5', workspaceId: 'main' };
+    const callPost = async <T>(route: string, input: unknown): Promise<{ status: string; value?: T }> => {
+      const r = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PLATFORM_TOKEN_HEADER]: srv.token },
+        body: JSON.stringify({ scope, input }),
+      });
+      return r.json() as Promise<{ status: string; value?: T }>;
+    };
+    const callWrite = async <T>(route: string, input: unknown): Promise<T> => {
+      const r = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin, [PLATFORM_TOKEN_HEADER]: srv.token },
+        body: JSON.stringify({ scope, input }),
+      });
+      return r.json() as Promise<T>;
+    };
+
+    // 验证 executions/steps 分页与 executions/brief
+    const page1 = await callPost<{ kind: string; steps: Array<{ kind: string }>; next: number | null }>('executions/steps', {
+      ref: { runId: runId1 },
+      after: null,
+      limit: 1,
+    });
+    expect(page1.value?.kind).toBe('steps');
+    expect(page1.value?.steps).toHaveLength(1);
+    expect(page1.value?.next).toBe(1);
+
+    const page2 = await callPost<{ kind: string; steps: Array<{ kind: string }>; next: number | null }>('executions/steps', {
+      ref: { runId: runId1 },
+      after: page1.value!.next,
+      limit: 10,
+    });
+    expect(page2.value?.steps).toHaveLength(1);
+    expect(page2.value?.next).toBeNull();
+
+    const briefRes = await callPost<{ brief: { runId: string; startTreeOid: string; endTreeOid: string; stepsCount: number } }>(
+      'executions/brief',
+      { runRef: { runId: runId1 } },
+    );
+    expect(briefRes.status).toBe('ready');
+    expect(briefRes.value?.brief.runId).toBe(runId1);
+    expect(briefRes.value?.brief.stepsCount).toBe(2);
+
+    // 验证 verification/round 返回多轮 chain.rounds 与 auto_rework_cap_reached 缺口
+    const roundRes = await callPost<{
+      gaps: Array<{ code: string }>;
+      chain: { ordinal: number; rounds: Array<{ ordinal: number; stopReason: string | null }> };
+    }>('verification/round', { taskRef: { goalId: epic.id, taskId: 't1' } });
+    expect(roundRes.status).toBe('ready');
+    expect(roundRes.value?.chain.rounds).toHaveLength(3);
+    expect(roundRes.value?.chain.rounds[2]?.stopReason).toBe('auto_rework_cap_reached');
+    expect(roundRes.value?.gaps.some((g) => g.code === 'auto_rework_cap_reached')).toBe(true);
+
+    // 验证 unknown-call-reviews/* 与 decisions/queue & decisions/answer 闭环放行
+    const listRev = await callPost<{ reviews: Array<{ runId: string; status: string }> }>('unknown-call-reviews/list', {});
+    expect(listRev.value?.reviews.some((r) => r.runId === unkGate.id && r.status === 'open')).toBe(true);
+
+    await callWrite('unknown-call-reviews/hold', { runId: unkGate.id, reason: '暂缓检查' });
+    const readHeld = await callPost<{ review: { status: string } }>('unknown-call-reviews/read', { runId: unkGate.id });
+    expect(readHeld.value?.review.status).toBe('held');
+    await callWrite('unknown-call-reviews/release-hold', { runId: unkGate.id });
+
+    const decQ = await callPost<{ waitingAnswer: Array<{ cardKey: string }> }>('decisions/queue', {});
+    expect(decQ.value?.waitingAnswer.some((c) => c.cardKey === `unknown-review:${unkGate.id}`)).toBe(true);
+
+    // 放行前必须被 canRelease/evaluateReleaseGate 阻断；通过 decisions/answer 批准并撤除 stop 后放行
+    const policy: VerificationPolicy = { requiredDeterministicKeys: ['cmd:checks'], allowHumanApproval: true };
+    const blockedBefore = qualityGate.evaluateReleaseGate({
+      ticketId: ticket1,
+      policy,
+      humanApproval: { approvedBy: 'human', approvedAt: new Date().toISOString(), anchor: unkGate.anchor! },
+      workspaceRoot: repoDir,
+    });
+    expect(blockedBefore.allowed).toBe(false);
+
+    await callWrite('decisions/answer', {
+      source: { kind: 'goal_cause', key: `unknown-review:${unkGate.id}` },
+      selection: { optionId: 'approve' },
+      text: '确认仅修改 engine.ts',
+    });
+    const resolvedRev = await callPost<{ review: { status: string; decision: string } }>('unknown-call-reviews/read', {
+      runId: unkGate.id,
+    });
+    expect(resolvedRev.value?.review.status).toBe('resolved');
+    expect(resolvedRev.value?.review.decision).toBe('approve');
+
+    // 验证 traces/export（JSON & JSONL + 密钥脱敏 + git numstat diff + eval metrics + skillCandidates）
+    const exportJson = await callPost<{
+      epic: { id: string };
+      metrics: { totalAttempts: number; readEvents: number; writeEvents: number; unknownCallCount: number; autoReworkCapHitCount: number; totalAddedLines: number };
+      attempts: Array<{ diffFiles: Array<{ path: string; added: number; deleted: number }>; summary?: string }>;
+      skillCandidates: Array<{ kind: string }>;
+    }>('traces/export', { epicId: epic.id, format: 'json' });
+    expect(exportJson.status).toBe('ready');
+    expect(exportJson.value?.metrics.totalAttempts).toBe(1);
+    expect(exportJson.value?.metrics.readEvents).toBeGreaterThanOrEqual(1);
+    expect(exportJson.value?.metrics.writeEvents).toBeGreaterThanOrEqual(1);
+    expect(exportJson.value?.metrics.unknownCallCount).toBeGreaterThanOrEqual(1);
+    expect(exportJson.value?.metrics.autoReworkCapHitCount).toBeGreaterThanOrEqual(1);
+    expect(exportJson.value?.attempts[0]?.diffFiles.some((d) => d.path === 'src/core/engine.ts')).toBe(true);
+    expect(exportJson.value?.attempts[0]?.summary).not.toContain('sk-secret-1234567890abcdef');
+    expect(exportJson.value?.skillCandidates.length).toBeGreaterThanOrEqual(1);
+
+    const exportJsonl = await callPost<{ format: string; content: string }>('traces/export', {
+      epicId: epic.id,
+      format: 'jsonl',
+    });
+    expect(exportJsonl.value?.format).toBe('jsonl');
+    expect(exportJsonl.value?.content).toContain('[REDACTED]');
+    expect(exportJsonl.value?.content).not.toContain('my-secret-token-xyz123');
+    expect(exportJsonl.value?.content.trim().split('\n').length).toBeGreaterThanOrEqual(3);
+
+    // 验证 goals/overlap-gates & goals/overlap-release（使用真实调度触发重叠门禁并经 HTTP 放行）
+    const overlapEpic = rolesEpic.createEpic({
+      repoKey: repoDir,
+      title: 'Overlap UI Route Epic',
+      mode: 'execute',
+      nodes: [
+        { id: 'oa', title: 'OA', moduleId: 'core', claimPaths: ['src/core/'] },
+        { id: 'ob', title: 'OB', moduleId: 'core', claimPaths: ['src/core/engine.ts'] },
+      ],
+    });
+    await rolesEpic.confirmAndDispatch(overlapEpic.id, { workspaceRoot: repoDir });
+
+    const ogList = await callPost<{
+      gates: Array<{ gateId: string; status: string; candidateNodeId: string }>;
+    }>('goals/overlap-gates', { goalId: overlapEpic.id });
+    expect(ogList.status).toBe('ready');
+    expect(ogList.value?.gates).toHaveLength(1);
+    expect(ogList.value?.gates[0]?.status).toBe('open');
+    expect(ogList.value?.gates[0]?.candidateNodeId).toBe('ob');
+
+    const ogRelease = await callWrite<{ status: string; value: { released: boolean; gate?: { status: string } } }>(
+      'goals/overlap-release',
+      { goalId: overlapEpic.id, gateId: ogList.value!.gates[0]!.gateId, reason: 'HTTP 人工放行' },
+    );
+    expect(ogRelease.value.released).toBe(true);
+    expect(ogRelease.value.gate?.status).toBe('released');
+    expect(rolesEpic.listOverlapGates(overlapEpic.id, repoDir)[0]?.status).toBe('released');
   });
 });

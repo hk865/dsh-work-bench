@@ -37,6 +37,8 @@ export interface EpicNodeRun {
   sessionId: string | null;
   lineRef?: string;
   commitOid?: string | null;
+  startTreeOid?: string | null;
+  endTreeOid?: string | null;
   archSnapshotId?: string | null;
   gateRunId?: string | null;
   startedAt: string;
@@ -142,6 +144,7 @@ export interface StartNodeAttemptInput {
   lineRef?: string;
   workspaceRoot?: string;
   commitOid?: string | null;
+  startTreeOid?: string | null;
   archSnapshotId?: string | null;
   assigneeRole?: RoleKind;
 }
@@ -150,6 +153,7 @@ export interface FinishNodeAttemptInput {
   outcome: EpicNodeRunOutcome;
   gateRunId?: string | null;
   commitOid?: string | null;
+  endTreeOid?: string | null;
   archSnapshotId?: string | null;
   summary?: string;
 }
@@ -912,6 +916,7 @@ export class EpicDagService {
           sessionId: input.sessionId,
           ...(lineRef !== undefined ? { lineRef } : {}),
           ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
+          ...(input.startTreeOid !== undefined ? { startTreeOid: input.startTreeOid } : {}),
           ...(archSnapshotId !== undefined ? { archSnapshotId } : {}),
           gateRunId: null,
           startedAt: now,
@@ -991,6 +996,7 @@ export class EpicDagService {
             status: input.outcome,
             ...(input.gateRunId !== undefined ? { gateRunId: input.gateRunId } : {}),
             ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
+            ...(input.endTreeOid !== undefined ? { endTreeOid: input.endTreeOid } : {}),
             ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
             ...(input.summary !== undefined ? { summary: input.summary } : {}),
           };

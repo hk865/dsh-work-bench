@@ -7,6 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
@@ -47,6 +48,7 @@ import {
   projectWorkLinesList,
   readWorkspaceFileSafe,
   saveWorkspaceFileSafe,
+  sha256Hex,
   type CachedFileGraph,
   type UiCommandRun,
   type UiRequestRound,
@@ -58,7 +60,9 @@ import type { NoticeCategoryV1, NoticePositionV1 } from './contracts/goal-decisi
 import type { BootstrapResponse, ChangeKind, CoreScope } from './contracts/host-http.js';
 import type { QueryJobRef } from './contracts/query-job.js';
 import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from './contracts/role-line-duties.js';
+import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1, type RunStepV1 } from './contracts/run-steps.js';
 import type { WorkbenchChangeFeed } from './sse.js';
+import { exportEpicEvalBundle, formatEvalBundleJsonl } from './trace-exporter.js';
 
 export interface WorkspaceOption {
   projectId?: string;
@@ -85,6 +89,8 @@ export interface AdapterResponse {
   httpStatus: number;
   body: unknown;
 }
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 function reject(httpStatus: number, code: string, reason: string, extra?: Record<string, unknown>): AdapterResponse {
   return {
@@ -131,6 +137,8 @@ export class WorkbenchHostAdapter {
   private readonly goalAutonomy = new Map<string, 'every_step' | 'after_plan_confirmation'>();
   private readonly pinnedSessions = new Set<string>();
   private readonly commands = new Map<string, UiCommandRun>();
+  private readonly runSteps = new Map<string, { steps: RunStepV1[]; summary: RunStepsSummaryV1 }>();
+  private readonly runIdBySession = new Map<string, string>();
   private readonly messageBodies = new Map<string, string>();
   private readonly roleLimits = { revision: 1, ...buildDefaultRoleLimits() };
   private readonly rules: UiRuleRecord[] = [];
@@ -712,11 +720,84 @@ export class WorkbenchHostAdapter {
         });
       }
 
-      case 'goals/overlap-gates':
-        return okReady({ gates: [] });
+      case 'goals/overlap-gates': {
+        const goalFilter = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
+        const epics = this.listEpicsForWorkspace(ws).filter((e) => !goalFilter || e.id === goalFilter);
+        const gates: Array<Record<string, unknown>> = [];
+        for (const epic of epics) {
+          const rawGates = this.rolesEpic?.listOverlapGates?.(epic.id, ws.root) ?? [];
+          for (const g of rawGates) {
+            const candidateNode = epic.nodes.find((n) => n.id === g.candidateNodeId);
+            const moduleId = candidateNode?.moduleId ?? 'root';
+            gates.push({
+              gateId: g.gateId,
+              epicId: g.epicId,
+              candidateNodeId: g.candidateNodeId,
+              conflictingNodeIds: g.conflictingNodeIds,
+              status: g.status,
+              createdAt: g.createdAt,
+              releasedAt: g.releasedAt ?? null,
+              ref: {
+                aggregateType: 'ModuleOverlapGate',
+                projectId: scope.projectId,
+                goalId: epic.id,
+                taskId: g.candidateNodeId,
+                moduleId,
+              },
+              revision: 1,
+              waiting: { projectId: scope.projectId, goalId: epic.id, taskId: g.candidateNodeId },
+              moduleId,
+              running: g.conflictingNodeIds.map((tid) => ({
+                task: { projectId: scope.projectId, goalId: epic.id, taskId: tid },
+              })),
+              noteRequest: null,
+              release:
+                g.status === 'released'
+                  ? {
+                      releasedAt: g.releasedAt ?? null,
+                      releasedBy: g.releasedBy ?? 'human',
+                      reason: g.resolution ?? '',
+                    }
+                  : null,
+            });
+          }
+        }
+        return okReady({ gates });
+      }
 
-      case 'goals/overlap-release':
-        return { httpStatus: 200, body: { status: 'released', value: { released: true } } };
+      case 'goals/overlap-release': {
+        const ref = asRec(input.ref ?? input.gateRef);
+        const epicId = asStr(input.goalId ?? input.epicId ?? ref.goalId);
+        let gateId = asStr(input.gateId);
+        const candidateTaskId = asStr(input.taskId ?? ref.taskId);
+        if (!gateId && epicId && candidateTaskId && this.rolesEpic) {
+          const matched = this.rolesEpic
+            .listOverlapGates(epicId, ws.root)
+            .find((g) => g.candidateNodeId === candidateTaskId && g.status === 'open');
+          gateId = matched?.gateId ?? '';
+        }
+        const released =
+          this.rolesEpic && epicId && gateId
+            ? this.rolesEpic.releaseOverlapGate(epicId, gateId, {
+                releasedBy: asStr(input.releasedBy) || 'human',
+                resolution: asStr(input.reason ?? input.resolution),
+                workspaceRoot: ws.root,
+              })
+            : null;
+        if (released) {
+          this.emitChange(scope.projectId, ['goals', 'tasks']);
+        }
+        return {
+          httpStatus: 200,
+          body: {
+            status: 'released',
+            value: {
+              released: Boolean(released),
+              ...(released ? { gate: released } : {}),
+            },
+          },
+        };
+      }
 
       case 'goals/adviser-queue':
         return okReady({
@@ -1452,6 +1533,7 @@ export class WorkbenchHostAdapter {
           gateRunsByEpic: gateMap,
           lintReport,
           rolesEpic: this.rolesEpic,
+          unknownReviews: this.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [],
           answeredCards: this.answeredCards,
           seenThrough: this.seenThrough,
         });
@@ -1741,6 +1823,7 @@ export class WorkbenchHostAdapter {
           gateRunsByEpic: gateMap,
           lintReport,
           rolesEpic: this.rolesEpic,
+          unknownReviews: this.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [],
           answeredCards: this.answeredCards,
           seenThrough: this.seenThrough,
         });
@@ -1799,6 +1882,23 @@ export class WorkbenchHostAdapter {
         } else if (kind === 'goal_conflict' && key.startsWith('goal-conflict:')) {
           const epicId = key.slice('goal-conflict:'.length);
           this.answeredCards.set(`epic-overlap:${epicId}`, { optionId, text, respondedAt: nowIso });
+        } else if (kind === 'goal_cause' && key.startsWith('unknown-review:') && this.qualityGate) {
+          const runId = key.slice('unknown-review:'.length);
+          if (optionId === 'hold') {
+            this.qualityGate.holdUnknownCallReview(runId, {
+              reason: text || '决策队列人工暂缓',
+              resolvedBy: 'human',
+              workspaceRoot: ws.root,
+            });
+          } else {
+            this.qualityGate.resolveUnknownCallReview(runId, {
+              decision: optionId === 'rework' ? 'rework' : 'approve',
+              reason: text || (optionId === 'rework' ? '要求清理未知副作用并返工' : '人工批准通过'),
+              resolvedBy: 'human',
+              workspaceRoot: ws.root,
+            });
+          }
+          this.answeredCards.set(`unknown-review:${runId}`, { optionId, text, respondedAt: nowIso });
         } else if (kind === 'goal_cause' && key.startsWith('goal-cause:')) {
           const [, epicId] = key.split(':');
           if (optionId === 'reverify_gate' && this.qualityGate && epicId) {
@@ -2149,14 +2249,110 @@ export class WorkbenchHostAdapter {
         });
       }
 
-      case 'executions/steps':
-        return okReady({ kind: 'not_entered', steps: [], next: null, runningFrom: null });
+      case 'executions/steps': {
+        const ref = asRec(input.ref);
+        const runId =
+          asStr(input.runId)
+          || asStr(ref.runId)
+          || asStr(asRec(ref.runRef).runId)
+          || asStr(asRec(ref.queryRunRef).queryRunId);
+        const after = typeof input.after === 'number' ? input.after : null;
+        const limit = Math.min(Math.max(1, Number(input.limit ?? RUN_STEPS_PAGE_LIMIT) || RUN_STEPS_PAGE_LIMIT), RUN_STEPS_PAGE_LIMIT);
+        const recorded = runId ? this.getRunStepsEntry(runId, ws.root) : null;
+        const matchedAttempt = runId ? this.findAttemptByRunId(ws, runId) : null;
+        if (!recorded && !matchedAttempt) {
+          return okReady({ kind: 'not_entered', steps: [], next: null, runningFrom: null });
+        }
+        const allSteps = recorded?.steps ?? [];
+        const filtered = after === null ? allSteps : allSteps.filter((s) => s.position > after);
+        const page = filtered.slice(0, limit);
+        const lastReturned = page.at(-1)?.position ?? null;
+        const next = filtered.length > limit && lastReturned !== null ? lastReturned : null;
+        const nowIso = new Date().toISOString();
+        const summary: RunStepsSummaryV1 = recorded?.summary ?? {
+          startedAt: matchedAttempt?.run.startedAt ?? nowIso,
+          lastAt: matchedAttempt?.run.finishedAt ?? matchedAttempt?.run.startedAt ?? nowIso,
+          live: matchedAttempt?.run.status === 'running',
+          reads: 0,
+          changedFiles: { definite: 0, possible: 0, possiblyIncomplete: false },
+          commands: 0,
+        };
+        return okReady({
+          kind: 'steps',
+          summary,
+          steps: page,
+          next,
+          runningFrom: summary.live ? lastReturned : null,
+          omitted: 0,
+          capacityExceeded: false,
+        });
+      }
 
-      case 'executions/history':
-        return okReady({ items: [], nextCursor: null });
+      case 'executions/history': {
+        const items: Array<Record<string, unknown>> = [];
+        for (const epic of this.listEpicsForWorkspace(ws)) {
+          for (const node of epic.nodes) {
+            for (const run of node.attempts ?? []) {
+              items.push({
+                runRef: { aggregateType: 'Run', projectId: scope.projectId, goalId: epic.id, runId: run.runId },
+                taskId: node.id,
+                sessionId: run.sessionId,
+                attempt: run.attempt,
+                status: run.status,
+                startedAt: run.startedAt,
+                finishedAt: run.finishedAt,
+              });
+            }
+          }
+        }
+        return okReady({ items, nextCursor: null });
+      }
 
-      case 'executions/brief':
-        return reject(404, 'not_found', '暂无交接简报');
+      case 'executions/brief': {
+        const ref = asRec(input.runRef ?? input.ref);
+        const runId = asStr(input.runId) || asStr(ref.runId);
+        const found = runId ? this.findAttemptByRunId(ws, runId) : null;
+        if (!found) {
+          return reject(404, 'not_found', '暂无交接简报');
+        }
+        const recorded = this.getRunStepsEntry(found.run.runId, ws.root);
+        const ticketId = found.node.ticketId ?? `${found.epic.id.slice(0, 12)}-${found.node.id}`;
+        const chain = this.qualityGate?.listVerificationChain({
+          ticketId,
+          repoKey: found.epic.repoKey,
+          epicId: found.epic.id,
+          nodeId: found.node.id,
+          workspaceRoot: ws.root,
+        })?.rounds ?? [];
+        const latestRound = chain.at(-1) ?? null;
+        const unknownReview = found.run.gateRunId
+          ? this.qualityGate?.getUnknownCallReview(found.run.gateRunId, ws.root) ?? null
+          : null;
+        const brief = {
+          version: 1,
+          goalId: found.epic.id,
+          goalTitle: found.epic.title,
+          taskId: found.node.id,
+          taskTitle: found.node.title,
+          runId: found.run.runId,
+          attempt: found.run.attempt,
+          sessionId: found.run.sessionId,
+          status: found.run.status,
+          summary: found.run.summary ?? found.node.statusReason ?? `${found.node.title} (${found.run.status})`,
+          startTreeOid: found.run.startTreeOid ?? null,
+          endTreeOid: found.run.endTreeOid ?? null,
+          archSnapshotId: found.run.archSnapshotId ?? null,
+          stepsCount: recorded?.steps.length ?? 0,
+          latestVerification: latestRound,
+          unknownCallReview: unknownReview,
+          startedAt: found.run.startedAt,
+          finishedAt: found.run.finishedAt,
+        };
+        return okReady({
+          brief,
+          digest: sha256Hex(JSON.stringify(brief)),
+        });
+      }
 
       case 'executions/running-commands': {
         const running = [...this.commands.values()]
@@ -2177,10 +2373,73 @@ export class WorkbenchHostAdapter {
         return okReady({ items: running });
       }
 
-      case 'executions/resolve-unknown':
-      case 'unknown-call-reviews/hold':
-      case 'unknown-call-reviews/release-hold':
-        return okCommitted({ resolved: true });
+      case 'unknown-call-reviews/read': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId);
+        const review = runId && this.qualityGate ? this.qualityGate.getUnknownCallReview(runId, ws.root) : null;
+        if (!review) return reject(404, 'not_found', '找不到对应的未知副作用复核单');
+        return okReady({ review });
+      }
+
+      case 'unknown-call-reviews/list': {
+        const statusFilter = asStr(input.status) as 'open' | 'held' | 'resolved' | '';
+        const reviews = this.qualityGate
+          ? this.qualityGate.listUnknownCallReviews({
+              workspaceRoot: ws.root,
+              ...(asStr(input.ticketId) ? { ticketId: asStr(input.ticketId) } : {}),
+              ...(asStr(input.epicId) ? { epicId: asStr(input.epicId) } : {}),
+              ...(statusFilter ? { status: statusFilter } : {}),
+            })
+          : [];
+        return okReady({ reviews });
+      }
+
+      case 'executions/resolve-unknown': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId) || asStr(asRec(input.runRef).runId);
+        const decisionRaw = asStr(input.decision || asRec(input.disposition).choice);
+        const decision = decisionRaw === 'rework' ? 'rework' : 'approve';
+        const reason = asStr(input.reason || input.attestation || input.note);
+        const resolved =
+          runId && this.qualityGate
+            ? this.qualityGate.resolveUnknownCallReview(runId, {
+                decision,
+                ...(reason ? { reason } : {}),
+                resolvedBy: asStr(input.resolvedBy) || 'human',
+                workspaceRoot: ws.root,
+              })
+            : null;
+        this.emitChange(scope.projectId, ['other', 'executions', 'goals']);
+        return okCommitted({ resolved: Boolean(resolved), ...(resolved ? { review: resolved } : {}) });
+      }
+
+      case 'unknown-call-reviews/hold': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId);
+        const held =
+          runId && this.qualityGate
+            ? this.qualityGate.holdUnknownCallReview(runId, {
+                reason: asStr(input.reason),
+                workspaceRoot: ws.root,
+              })
+            : null;
+        this.emitChange(scope.projectId, ['other', 'executions']);
+        return okCommitted({ held: Boolean(held), ...(held ? { review: held } : {}) });
+      }
+
+      case 'unknown-call-reviews/release-hold': {
+        const revRef = asRec(input.reviewRef);
+        const runId = asStr(input.runId) || asStr(revRef.runId);
+        const released =
+          runId && this.qualityGate
+            ? this.qualityGate.releaseHoldUnknownCallReview(runId, {
+                reason: asStr(input.reason),
+                workspaceRoot: ws.root,
+              })
+            : null;
+        this.emitChange(scope.projectId, ['other', 'executions']);
+        return okCommitted({ released: Boolean(released), ...(released ? { review: released } : {}) });
+      }
 
       case 'completion-policies/read':
         return okReady({
@@ -2203,19 +2462,105 @@ export class WorkbenchHostAdapter {
         });
 
       case 'verification/round': {
-        const gid = asStr(asRec(input.goalRef ?? input.taskRef).goalId);
+        const roundRefInput = asRec(input.roundRef);
+        const taskRefInput = asRec(input.taskRef);
+        const gid = asStr(asRec(input.goalRef).goalId) || asStr(taskRefInput.goalId) || asStr(roundRefInput.goalId);
+        const taskIdFilter = asStr(taskRefInput.taskId) || asStr(roundRefInput.taskId);
         const { epic, gates } = this.getEpicAndGates(ws, gid);
         if (!epic) return reject(404, 'not_found', '找不到对应目标的验证轮次');
+
+        const chainFromGate = this.qualityGate?.listVerificationChain({
+          ticketId: epic.id,
+          repoKey: epic.repoKey,
+          epicId: epic.id,
+          ...(taskIdFilter && taskIdFilter !== '__epic_gate__' ? { nodeId: taskIdFilter } : {}),
+          workspaceRoot: ws.root,
+        })?.rounds ?? [];
+
+        const effectiveRounds =
+          chainFromGate.length > 0
+            ? chainFromGate
+            : gates.map((g, idx) => ({
+                runId: g.id,
+                ticketId: g.ticketId,
+                attempt: g.attempt,
+                ordinal: idx + 1,
+                predecessorRunId: idx > 0 ? gates[idx - 1]!.id : null,
+                verdict: g.verdict,
+                k3Effects: g.k3Effects,
+                stopReason: g.evidence['stopReason'] === 'auto_rework_cap_reached' ? 'auto_rework_cap_reached' : null,
+                escalated: g.verdict === 'escalated',
+                createdAt: g.createdAt,
+                outcomes: [],
+                feedback: gateFeedbackText(g),
+                review: null,
+              }));
+
         const latestGate = gates.at(-1) ?? null;
+        const latestRound = effectiveRounds.at(-1) ?? null;
         const reqState =
-          latestGate === null
+          latestRound === null
             ? epic.status === 'done'
               ? 'pass'
               : 'pending'
-            : latestGate.verdict === 'pass'
+            : latestRound.verdict === 'pass'
               ? 'pass'
               : 'fail';
+        const effectiveTaskId = taskIdFilter || '__epic_gate__';
+        const headRoundRef = {
+          aggregateType: 'VerificationRound' as const,
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
+          goalId: epic.id,
+          taskId: effectiveTaskId,
+          runId: latestRound?.runId ?? `round-${epic.id}`,
+        };
+
         return okReady({
+          roundRef: headRoundRef,
+          displayStatus: latestRound ? 'completed' : 'incomplete',
+          outcome: reqState === 'pending' ? null : reqState,
+          checks: latestRound
+            ? [
+                {
+                  checkId: latestRound.runId,
+                  phase: 'after',
+                  outcome: latestRound.verdict === 'pass' ? 'pass' : 'fail',
+                  incompleteCause: null,
+                  command: 'Pre-PR QualityGate',
+                  reason: latestRound.feedback ?? null,
+                },
+              ]
+            : [],
+          gaps: latestRound?.stopReason === 'auto_rework_cap_reached' ? [{ code: 'auto_rework_cap_reached' }] : [],
+          chain: {
+            ordinal: latestRound?.ordinal ?? 0,
+            autoCount: effectiveRounds.length,
+            reverify: null,
+            rounds: effectiveRounds.map((r) => ({
+              ordinal: r.ordinal,
+              runId: r.runId,
+              predecessorRunId: r.predecessorRunId,
+              verdict: r.verdict,
+              stopReason: r.stopReason,
+              escalated: r.escalated,
+              roundRef: {
+                aggregateType: 'VerificationRound' as const,
+                projectId: scope.projectId,
+                workspaceId: scope.workspaceId,
+                goalId: epic.id,
+                taskId: effectiveTaskId,
+                runId: r.runId,
+              },
+              status: 'finalized' as const,
+              outcome: r.verdict === 'pass' ? 'pass' : 'fail',
+              counts: {
+                total: Math.max(1, r.outcomes.length),
+                pass: r.verdict === 'pass' ? Math.max(1, r.outcomes.length) : r.outcomes.filter((o) => o.status === 'passed').length,
+                fail: r.verdict === 'pass' ? 0 : Math.max(1, r.outcomes.filter((o) => o.status === 'failed').length),
+              },
+            })),
+          },
           delivery: {
             obligations: [
               {
@@ -2237,7 +2582,7 @@ export class WorkbenchHostAdapter {
                 checks: latestGate
                   ? [
                       {
-                        roundOrdinal: latestGate.attempt,
+                        roundOrdinal: latestRound?.ordinal ?? latestGate.attempt,
                         checkId: latestGate.id,
                         outcome: latestGate.verdict === 'pass' ? 'pass' : 'fail',
                         incompleteCause: null,
@@ -2257,7 +2602,7 @@ export class WorkbenchHostAdapter {
               inconclusive: 0,
               pending: reqState === 'pending' ? 1 : 0,
               missing: 0,
-              rounds: gates.length,
+              rounds: effectiveRounds.length,
             },
           },
         });
@@ -2426,6 +2771,35 @@ export class WorkbenchHostAdapter {
         return okReady(result);
       }
 
+      case 'traces/export': {
+        const gid = asStr(asRec(input.goalRef).goalId) || asStr(input.epicId) || this.listEpicsForWorkspace(ws)[0]?.id || '';
+        if (!gid) return reject(404, 'not_found', '找不到可供导出轨迹的 Epic 目标');
+        const bundle = await exportEpicEvalBundle(
+          {
+            rolesEpic: this.rolesEpic,
+            qualityGate: this.qualityGate,
+            codeAnalysis: this.codeAnalysis,
+            workbenchGraph: this.workbenchGraph,
+            getRunSteps: (runId, root) => this.getRunStepsEntry(runId, root ?? ws.root)?.steps ?? [],
+          },
+          {
+            epicId: gid,
+            workspaceRoot: ws.root,
+            projectId: scope.projectId,
+            redactSecrets: input.redactSecrets !== false,
+          },
+        );
+        const fmt = asStr(input.format).toLowerCase();
+        if (fmt === 'jsonl') {
+          return okReady({
+            format: 'jsonl',
+            content: formatEvalBundleJsonl(bundle),
+            bundle,
+          });
+        }
+        return okReady(bundle);
+      }
+
       case 'commands/read': {
         const cmdId = asStr(input.commandId);
         const found = cmdId ? this.commands.get(cmdId) : [...this.commands.values()].at(-1);
@@ -2522,6 +2896,125 @@ export class WorkbenchHostAdapter {
       default:
         return reject(404, 'not_found', `未实现的核心路由 ${route}`);
     }
+  }
+
+  /** 记录一次执行步骤（写入 RunStepStore 内存与可选 `.workbench/local/run-steps/` JSONL）。 */
+  recordRunStep(input: {
+    runId?: string;
+    sessionId?: string;
+    step: DistributiveOmit<RunStepV1, 'position'> & { position?: number };
+    workspaceRoot?: string;
+    projectId?: string;
+    live?: boolean;
+  }): RunStepV1 | null {
+    const resolvedRunId =
+      input.runId
+      || (input.sessionId ? this.runIdBySession.get(input.sessionId) : undefined)
+      || (input.sessionId && this.rolesEpic
+        ? this.rolesEpic.findNodeBySession(input.sessionId)?.node.attempts?.at(-1)?.runId
+        : undefined)
+      || (input.sessionId ? `session:${input.sessionId}` : undefined);
+    if (!resolvedRunId) return null;
+    if (input.runId && input.sessionId) {
+      this.runIdBySession.set(input.sessionId, input.runId);
+    }
+
+    const wsRoot = input.workspaceRoot;
+    const nowIso = new Date().toISOString();
+    const existing = this.getRunStepsEntry(resolvedRunId, wsRoot);
+    const activeBucket: { steps: RunStepV1[]; summary: RunStepsSummaryV1 } = existing ?? {
+      steps: [],
+      summary: {
+        startedAt: nowIso,
+        lastAt: nowIso,
+        live: input.live ?? true,
+        reads: 0,
+        changedFiles: { definite: 0, possible: 0, possiblyIncomplete: false },
+        commands: 0,
+      },
+    };
+    if (!existing) {
+      this.runSteps.set(resolvedRunId, activeBucket);
+    }
+
+    const position = input.step.position ?? activeBucket.steps.length + 1;
+    const step = { ...input.step, position } as RunStepV1;
+    activeBucket.steps.push(step);
+    activeBucket.summary.lastAt = 'startedAt' in step ? step.startedAt : step.at;
+    if (input.live !== undefined) activeBucket.summary.live = input.live;
+    if (step.kind === 'read' && step.status === 'done') activeBucket.summary.reads += 1;
+    if (step.kind === 'edit' && step.status === 'done') {
+      activeBucket.summary.changedFiles.definite += 1;
+    }
+    if (step.kind === 'command') activeBucket.summary.commands += 1;
+
+    if (this.persistUiState && wsRoot) {
+      try {
+        const safe = resolvedRunId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+        const dir = path.join(path.resolve(wsRoot), '.workbench', 'local', 'run-steps');
+        mkdirSync(dir, { recursive: true });
+        appendFileSync(path.join(dir, `${safe}.jsonl`), JSON.stringify(step) + '\n', 'utf8');
+      } catch {
+        // 忽略只读环境持久化失败。
+      }
+    }
+
+    this.emitChange(input.projectId ?? 'default', ['executions']);
+    return step;
+  }
+
+  private getRunStepsEntry(
+    runId: string,
+    workspaceRoot?: string,
+  ): { steps: RunStepV1[]; summary: RunStepsSummaryV1 } | null {
+    const cached = this.runSteps.get(runId);
+    if (cached) return cached;
+    if (!workspaceRoot) return null;
+    try {
+      const safe = runId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const file = path.join(path.resolve(workspaceRoot), '.workbench', 'local', 'run-steps', `${safe}.jsonl`);
+      if (!existsSync(file)) return null;
+      const raw = readFileSync(file, 'utf8');
+      const steps: RunStepV1[] = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        steps.push(JSON.parse(line) as RunStepV1);
+      }
+      if (steps.length === 0) return null;
+      const firstTs = 'startedAt' in steps[0]! ? steps[0]!.startedAt : steps[0]!.at;
+      const lastStep = steps[steps.length - 1]!;
+      const lastTs = 'startedAt' in lastStep ? lastStep.startedAt : lastStep.at;
+      const summary: RunStepsSummaryV1 = {
+        startedAt: firstTs,
+        lastAt: lastTs,
+        live: false,
+        reads: steps.filter((s) => s.kind === 'read' && s.status === 'done').length,
+        changedFiles: {
+          definite: steps.filter((s) => s.kind === 'edit' && s.status === 'done').length,
+          possible: 0,
+          possiblyIncomplete: false,
+        },
+        commands: steps.filter((s) => s.kind === 'command').length,
+      };
+      const hydrated = { steps, summary };
+      this.runSteps.set(runId, hydrated);
+      return hydrated;
+    } catch {
+      return null;
+    }
+  }
+
+  private findAttemptByRunId(
+    ws: WorkspaceRegistration,
+    runId: string,
+  ): { epic: EpicRecord; node: EpicRecord['nodes'][number]; run: NonNullable<EpicRecord['nodes'][number]['attempts']>[number] } | null {
+    for (const epic of this.listEpicsForWorkspace(ws)) {
+      for (const node of epic.nodes) {
+        const matched = (node.attempts ?? []).find((r) => r.runId === runId);
+        if (matched) return { epic, node, run: matched };
+      }
+    }
+    return null;
   }
 
   /** 安全读取并解码工作区内 `.workbench/notes/` Markdown 笔记；不存在或解码失败时返回 null。 */

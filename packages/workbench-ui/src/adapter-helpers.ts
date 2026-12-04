@@ -11,7 +11,7 @@ import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/pr
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import type { GateRunRecord } from '@dsh-workbench/quality-gate';
+import type { GateRunRecord, UnknownCallReviewRecord } from '@dsh-workbench/quality-gate';
 import type {
   EpicDagNode,
   EpicNodeDisposition,
@@ -1201,6 +1201,7 @@ export function projectDecisionQueue(params: {
   gateRunsByEpic: ReadonlyMap<string, readonly GateRunRecord[]>;
   lintReport: KnowledgeDriftReport | null;
   rolesEpic?: RolesEpicService;
+  unknownReviews?: readonly UnknownCallReviewRecord[];
   answeredCards: ReadonlyMap<string, { optionId: string; text: string; respondedAt: string }>;
   seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>>;
 }): {
@@ -1220,7 +1221,7 @@ export function projectDecisionQueue(params: {
   displayToken: string | null;
   capabilities: Array<{ source: string; availability: 'available' }>;
 } {
-  const { scope, epics, gateRunsByEpic, lintReport, rolesEpic, answeredCards, seenThrough } = params;
+  const { scope, epics, gateRunsByEpic, lintReport, rolesEpic, unknownReviews = [], answeredCards, seenThrough } = params;
   const waitingAnswer: Array<Record<string, unknown>> = [];
   const history: Array<Record<string, unknown>> = [];
   const notices: Array<Record<string, unknown>> = [];
@@ -1343,7 +1344,7 @@ export function projectDecisionQueue(params: {
       });
     }
 
-    // 3. QualityGate 失败或升级卡
+    // 3. QualityGate 失败、自动返工封顶或升级卡
     const gates = gateRunsByEpic.get(epic.id) ?? [];
     const latestGate = gates.at(-1);
     if (latestGate && (latestGate.verdict === 'retry' || latestGate.verdict === 'escalated')) {
@@ -1354,6 +1355,7 @@ export function projectDecisionQueue(params: {
         goalId: epic.id,
         runId: latestGate.id,
       };
+      const isReworkCap = latestGate.evidence['stopReason'] === 'auto_rework_cap_reached';
       buildCard({
         cardKey: `gate-fail:${epic.id}:${latestGate.id}`,
         source: {
@@ -1371,7 +1373,10 @@ export function projectDecisionQueue(params: {
           {
             kind: 'aggregate',
             pin: { ref: runRef, revision: latestGate.attempt },
-            label: `质量门禁未通过（第 ${latestGate.attempt} 次）：${gateFeedbackText(latestGate)}`,
+            label: isReworkCap
+              ? `自动返工达上限（第 ${latestGate.attempt} 轮）：${gateFeedbackText(latestGate)}`
+              : `质量门禁未通过（第 ${latestGate.attempt} 次）：${gateFeedbackText(latestGate)}`,
+            ...(isReworkCap ? { stopReason: 'auto_rework_cap_reached' } : {}),
           },
         ],
         options: [
@@ -1380,6 +1385,81 @@ export function projectDecisionQueue(params: {
         ],
       });
     }
+  }
+
+  // 3b. 未知副作用复核卡（open / held / resolved）
+  for (const rev of unknownReviews) {
+    const gid = rev.epicId ?? epics[0]?.id ?? 'default';
+    const goalRef = makeGoalRef(scope.projectId, gid);
+    const subject: DecisionSubjectV1 = { kind: 'goal', goalRef };
+    const runRef = {
+      aggregateType: 'Run' as const,
+      projectId: scope.projectId,
+      goalId: gid,
+      runId: rev.runId,
+    };
+    const isResolvedOnStore = rev.status === 'resolved';
+    const cardKey = `unknown-review:${rev.runId}`;
+    if (isResolvedOnStore && !answeredCards.has(cardKey)) {
+      // 持久化层已被直接裁决（如经 executions/resolve-unknown），归入历史列表避免继续滞留待答。
+      history.push({
+        cardKey,
+        source: { kind: 'goal_cause', key: cardKey, subject, pins: [{ ref: runRef, revision: 1 }] },
+        state: 'applied',
+        subject,
+        senderSessionRef: { projectId: scope.projectId, sessionId: presetSessionId('adviser') },
+        requestRef: null,
+        objects: rev.observations.map((o) => ({ kind: 'observation', label: `${o.kind}: ${o.summary}` })),
+        options: [
+          { id: 'approve', label: '确认无副作用并批准放行', effect: 'apply' },
+          { id: 'rework', label: '打回返工清理副作用', effect: 'apply' },
+          { id: 'hold', label: '暂缓处理（Hold）', effect: 'defer' },
+        ],
+        answer: {
+          decision: { selection: { kind: 'option', optionId: rev.decision ?? 'approve' } },
+          respondedAt: rev.resolvedAt ?? rev.updatedAt,
+          bodyRef: null,
+        },
+        answerMessageRef: null,
+        application: { appliedAt: rev.resolvedAt ?? rev.updatedAt },
+        openedAt: rev.createdAt,
+        taskRef: rev.nodeId ? { projectId: scope.projectId, goalId: gid, taskId: rev.nodeId } : null,
+        runRef,
+        readOnly: false,
+        actions: ['resolve_unknown'],
+      });
+      continue;
+    }
+
+    buildCard({
+      cardKey,
+      source: {
+        kind: 'goal_cause',
+        key: cardKey,
+        subject,
+        pins: [{ ref: runRef, revision: 1 }],
+      },
+      subject,
+      openedAt: rev.createdAt,
+      taskRef: rev.nodeId ? { projectId: scope.projectId, goalId: gid, taskId: rev.nodeId } : null,
+      runRef,
+      actions: ['resolve_unknown'],
+      objects: [
+        ...rev.observations.map((o) => ({
+          kind: 'observation',
+          label: `${o.kind}: ${o.summary}`,
+        })),
+        {
+          kind: 'status',
+          label: rev.status === 'held' ? '当前已暂缓（Hold），仍阻塞最终放行' : '等待人工确认 K3 未知副作用',
+        },
+      ],
+      options: [
+        { id: 'approve', label: '确认无副作用并批准放行', effect: 'apply' },
+        { id: 'rework', label: '打回返工清理副作用', effect: 'apply' },
+        { id: 'hold', label: '暂缓处理（Hold）', effect: 'defer' },
+      ],
+    });
   }
 
   // 4. 知识库漂移 / 陈旧笔记复核卡与通知

@@ -8,6 +8,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as codeAnalysisPlugin from '../src/index.js';
 import {
+  captureWorktreeTreeOid,
   CodeAnalysisService,
   createCodeAnalysisTools,
   type CodeFileIndexRecord,
@@ -848,8 +849,15 @@ describe('M1 Batch 3 新鲜度策略、写穿控制、失效代次与审阅者�
       emitResult('tools/result', { name: 'edit_file', arguments: { file_path: 'src/calc.ts' } }, { isError: false });
       expect(pathSpy).toHaveBeenCalledWith(repo, 'src/calc.ts');
 
-      // bash 即便出错也按工作区整体失效。
-      emitResult('tools/result', { name: 'bash', arguments: { command: 'false' } }, { isError: true });
+      // 默认 incremental 模式下，未改动任何文件的 bash 命令（即便非零退出）不触发整库失效。
+      const bashExec = { name: 'bash', arguments: { command: 'false' } };
+      emitResult('tools/pre-execute', bashExec, undefined);
+      emitResult('tools/result', bashExec, { isError: true });
+      await svc.waitForPendingProbes();
+      expect(wsSpy).not.toHaveBeenCalled();
+
+      // 写入 workspace 级配置文件（如 tsconfig.json）触发整库失效。
+      emitResult('tools/result', { name: 'write_file', arguments: { path: 'tsconfig.json' } }, { isError: false });
       expect(wsSpy).toHaveBeenCalledWith(repo);
     } finally {
       await fork.dispose();
@@ -1138,6 +1146,76 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       expect(addSym?.referencedBy.some(r => r.path === 'src/api/routeB.ts' && r.line === 3)).toBe(true);
     } finally {
       await svc.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe('M5-A 工具驱动增量缓存观察与非破坏性 tree OID 捕获', () => {
+  it('captureWorktreeTreeOid 支持无提交空仓库且不污染真实 .git/index，读取与 shell diff 精准维护缓存与轨迹', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-m5a-ca-'));
+    const ctx = new Context();
+    await runGit(tmpRepo, ['init']);
+    await runGit(tmpRepo, ['config', 'user.name', 'Test']);
+    await runGit(tmpRepo, ['config', 'user.email', 'test@example.com']);
+    await mkdir(join(tmpRepo, 'src'), { recursive: true });
+    await writeFile(join(tmpRepo, 'src/a.ts'), 'export function fnA() { return 1; }\n', 'utf8');
+    await writeFile(join(tmpRepo, 'src/b.ts'), 'export function fnB() { return 2; }\n', 'utf8');
+
+    // 未有 HEAD 提交前即可捕获 tree OID，且真实暂存区仍为空。
+    const unbornOid1 = await captureWorktreeTreeOid(tmpRepo);
+    expect(unbornOid1).toMatch(/^[0-9a-f]{40,64}$/);
+    const stagedBeforeCommit = await runGit(tmpRepo, ['diff', '--cached', '--name-only']);
+    expect(stagedBeforeCommit).toBe('');
+
+    await runGit(tmpRepo, ['add', '.']);
+    await runGit(tmpRepo, ['commit', '-m', 'init']);
+
+    const fork = await ctx.plugin(codeAnalysisPlugin, {
+      defaultWorkspaceRoot: tmpRepo,
+      registerTools: false,
+    });
+
+    try {
+      const svc = ctx.get('codeAnalysis') as CodeAnalysisService;
+      const emit = (ctx as unknown as {
+        emit: (event: string, exec: unknown, result?: unknown) => void;
+      }).emit.bind(ctx);
+
+      // 1. Read-Through 预热：agent 读取 src/a.ts 后自动预热工作集缓存并记入访问轨迹。
+      emit('tools/result', { name: 'read_file', arguments: { path: 'src/a.ts' } }, { isError: false });
+      await svc.waitForPendingProbes();
+      expect(svc.getWorkingSetStats().entries).toBeGreaterThanOrEqual(1);
+      expect(svc.getAccessTrace(tmpRepo).some(ev => ev.kind === 'read' && ev.path === 'src/a.ts')).toBe(true);
+
+      // 同时预热 src/b.ts 缓存以便后续验证精准单路径失效。
+      await svc.warmPathCache(tmpRepo, 'src/b.ts');
+      const pathSpy = vi.spyOn(svc, 'invalidatePath');
+      const wsSpy = vi.spyOn(svc, 'invalidateWorkspace');
+
+      // 2. 只读 bash 命令：tree OID 一致 -> 0 失效，保留现有工作集缓存。
+      const roExec = { name: 'bash', arguments: { command: 'git status' } };
+      emit('tools/pre-execute', roExec);
+      await svc.waitForPendingProbes();
+      emit('tools/result', roExec, { isError: false });
+      await svc.waitForPendingProbes();
+      expect(wsSpy).not.toHaveBeenCalled();
+      expect(pathSpy).not.toHaveBeenCalled();
+
+      // 3. 写文件型 bash 命令：只对实际变更的 src/b.ts 精准标脏并记入 shell_diff 轨迹。
+      const mutExec = { name: 'bash', arguments: { command: 'echo changed >> src/b.ts' } };
+      emit('tools/pre-execute', mutExec);
+      await svc.waitForPendingProbes();
+      await writeFile(join(tmpRepo, 'src/b.ts'), 'export function fnB() { return 200; }\n', 'utf8');
+      emit('tools/result', mutExec, { isError: false });
+      await svc.waitForPendingProbes();
+
+      expect(wsSpy).not.toHaveBeenCalled();
+      expect(pathSpy).toHaveBeenCalledWith(tmpRepo, 'src/b.ts');
+      expect(pathSpy).not.toHaveBeenCalledWith(tmpRepo, 'src/a.ts');
+      expect(svc.getAccessTrace(tmpRepo).some(ev => ev.kind === 'shell_diff' && ev.path === 'src/b.ts')).toBe(true);
+    } finally {
+      await fork.dispose();
       await rm(tmpRepo, { recursive: true, force: true });
     }
   }, 20_000);

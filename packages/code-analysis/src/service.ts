@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { extname, posix, resolve } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { extname, join, posix, relative, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import * as ts from 'typescript';
 import type { ArchitectureSourceSnapshotV1 } from './contracts/architecture-source.js';
 import type { CoreCallContext } from './contracts/core/call-context.js';
@@ -37,7 +41,7 @@ import type {
 } from './workspace/ports.js';
 import { UNCOMMITTED_FILES_MAX_PATHS } from './workspace/ports.js';
 import { navigationItemsOf } from './workspace/single-file-syntax.js';
-import { gitBlobId, pickObjectFormat, readHead, readRef } from './workspace/workspace-change-capture.js';
+import { gitBlobId, gitTopLevel, pickObjectFormat, readHead, readRef } from './workspace/workspace-change-capture.js';
 import { createWorkspaceAccessFactory } from './workspace/access.js';
 import { WorkingSetCodeIndex } from './workspace/working-set-index.js';
 import {
@@ -176,6 +180,69 @@ type WorkspaceEntry = {
   native: NativeSingleFilePort;
   cppIndex: CppSourceIndex;
 };
+
+export interface FileAccessEvent {
+  seq: number;
+  ts: string;
+  workspaceRoot: string;
+  kind: 'read' | 'write' | 'shell_diff';
+  path: string;
+  toolName: string;
+  cached?: boolean;
+}
+
+export interface BashProbeDirtyResult {
+  mode: 'incremental' | 'full_fallback' | 'clean';
+  dirtyPaths: string[];
+  baselineTreeOid?: string | null;
+  currentTreeOid?: string | null;
+  reason?: string;
+}
+
+const execFileAsync = promisify(execFile);
+const TREE_CAPTURE_TIMEOUT_MS = 10_000;
+const BASH_PROBE_MAX_INCREMENTAL_PATHS = 200;
+
+function normalizeWorkspaceRelPath(resolvedRoot: string, rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  const candidate = trimmed.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(trimmed)
+    ? relative(resolvedRoot, resolve(trimmed))
+    : trimmed;
+  const normalized = posix.normalize(candidate.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, ''));
+  if (!normalized || normalized === '.' || normalized.startsWith('..')) return null;
+  return normalized;
+}
+
+/**
+ * 捕获工作区当前快照（已提交 + 暂存区 + 工作区未忽略改动）对应的 Git tree OID。
+ * 全程使用独立临时 GIT_INDEX_FILE，绝不污染真实 `.git/index` 或执行写入操作。
+ */
+export async function captureWorktreeTreeOid(workspaceRoot: string): Promise<string | null> {
+  const resolvedRoot = resolve(workspaceRoot);
+  const topLevel = await gitTopLevel(resolvedRoot).catch(() => null);
+  if (!topLevel) return null;
+
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-wb-tree-'));
+  const tmpIndex = join(tmpDir, 'index');
+  const gitEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+  const baseArgs = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-C', resolvedRoot];
+
+  try {
+    const headOid = await readHead(resolvedRoot).catch(() => null);
+    if (headOid) {
+      await execFileAsync('git', [...baseArgs, 'read-tree', 'HEAD'], { env: gitEnv, timeout: TREE_CAPTURE_TIMEOUT_MS });
+    }
+    await execFileAsync('git', [...baseArgs, 'add', '-A', '--', '.'], { env: gitEnv, timeout: TREE_CAPTURE_TIMEOUT_MS });
+    const { stdout } = await execFileAsync('git', [...baseArgs, 'write-tree'], { env: gitEnv, timeout: TREE_CAPTURE_TIMEOUT_MS });
+    const oid = stdout.trim();
+    return oid.length > 0 ? oid : null;
+  } catch {
+    return null;
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 let cachedPythonScriptDigest: string | null = null;
 function getPythonScriptDigest(): string {
@@ -411,6 +478,12 @@ export class CodeAnalysisService {
   // 按工作区和按路径记录失效代次，防止失效前启动的慢解析在事后回填旧缓存。
   private readonly workspaceInvalidationGen = new Map<string, number>();
   private readonly pathInvalidationGen = new Map<string, number>();
+  // M5-A 工具驱动增量缓存观察：读取/写入/Shell diff 轨迹环形缓冲与基线 tree OID 缓存。
+  private readonly accessTrace: FileAccessEvent[] = [];
+  private accessSeq = 0;
+  private readonly maxAccessTraceEntries = 2000;
+  private readonly lastShellTreeByWorkspace = new Map<string, string>();
+  private readonly pendingProbes = new Set<Promise<unknown>>();
 
   constructor(private readonly options: CodeAnalysisServiceOptions = {}) {
     this.deniedPrefixes = options.deniedPrefixes ?? WORKSPACE_DENIED_PREFIXES;
@@ -423,6 +496,227 @@ export class CodeAnalysisService {
 
   getWorkingSetStats(): { entries: number; accountedBytes: number; maxBytes: number; evictions: number } {
     return this.workingSet.stats();
+  }
+
+  /** 记录工作区文件访问/变更轨迹（用于 M5-A 缓存观察与 M5-D 轨迹重建）。 */
+  recordFileAccess(
+    workspaceRoot: string,
+    event: Omit<FileAccessEvent, 'seq' | 'ts' | 'workspaceRoot'>,
+  ): FileAccessEvent | null {
+    const resolvedRoot = resolve(workspaceRoot);
+    const normalizedPath = normalizeWorkspaceRelPath(resolvedRoot, event.path) ?? event.path.trim();
+    if (!normalizedPath) return null;
+    this.accessSeq += 1;
+    const recorded: FileAccessEvent = {
+      seq: this.accessSeq,
+      ts: new Date().toISOString(),
+      workspaceRoot: resolvedRoot,
+      kind: event.kind,
+      path: normalizedPath,
+      toolName: event.toolName,
+      ...(event.cached !== undefined ? { cached: event.cached } : {}),
+    };
+    this.accessTrace.push(recorded);
+    if (this.accessTrace.length > this.maxAccessTraceEntries) {
+      this.accessTrace.splice(0, this.accessTrace.length - this.maxAccessTraceEntries);
+    }
+    return recorded;
+  }
+
+  /** 读取记录的文件读写轨迹（可选按工作区根目录过滤）。 */
+  getAccessTrace(workspaceRoot?: string): FileAccessEvent[] {
+    if (!workspaceRoot) return [...this.accessTrace];
+    const resolvedRoot = resolve(workspaceRoot);
+    return this.accessTrace.filter(ev => ev.workspaceRoot === resolvedRoot);
+  }
+
+  /** Read-Through 缓存预热：agent 读取源码文件后异步填充单文件符号缓存。 */
+  async warmPathCache(workspaceRoot: string, rawPath: string): Promise<boolean> {
+    const resolvedRoot = resolve(workspaceRoot);
+    const normalized = normalizeWorkspaceRelPath(resolvedRoot, rawPath);
+    if (!normalized || withinKnowledgeDirectory(normalized)) return false;
+    const lang = detectLanguage(normalized);
+    if (!lang) return false;
+    try {
+      const res = await this.querySymbols(resolvedRoot, {
+        path: normalized,
+        operation: 'symbols',
+        freshnessMode: 'hybrid',
+        limit: 200,
+      });
+      return res.status === 'ready';
+    } catch {
+      return false;
+    }
+  }
+
+  /** 捕获并记录工作区当前 tree OID，供 bash/pwsh 前后精确 diff 比较。 */
+  async snapshotWorkspaceTree(workspaceRoot: string): Promise<string | null> {
+    const resolvedRoot = resolve(workspaceRoot);
+    const treeOid = await captureWorktreeTreeOid(resolvedRoot);
+    if (treeOid) {
+      this.lastShellTreeByWorkspace.set(resolvedRoot, treeOid);
+    }
+    return treeOid;
+  }
+
+  /** 跟踪后台增量探测任务，便于优雅关闭与确定性测试等待。 */
+  trackBackgroundProbe<T>(task: Promise<T>): Promise<T> {
+    this.pendingProbes.add(task);
+    void task.finally(() => {
+      this.pendingProbes.delete(task);
+    });
+    return task;
+  }
+
+  /** 等待所有正在运行的工具驱动缓存预热与增量 diff 探测任务结束。 */
+  async waitForPendingProbes(): Promise<void> {
+    while (this.pendingProbes.size > 0) {
+      await Promise.allSettled([...this.pendingProbes]);
+    }
+  }
+
+  /**
+   * 针对 bash/pwsh 命令执行后的确定性增量探测：
+   * 对比基线与当前非破坏性工作区 tree OID（或 git status），只对真实变更路径精准标脏；
+   * 若工作区完全未发生文件改动，则 0 失效保留全部既有缓存。
+   */
+  async probeDirtyPaths(
+    workspaceRoot: string,
+    baselineTreeOid?: string | null,
+  ): Promise<BashProbeDirtyResult> {
+    const resolvedRoot = resolve(workspaceRoot);
+    const currentTreeOid = await captureWorktreeTreeOid(resolvedRoot);
+    if (!currentTreeOid) {
+      this.invalidateWorkspace(resolvedRoot);
+      return {
+        mode: 'full_fallback',
+        dirtyPaths: [],
+        baselineTreeOid: baselineTreeOid ?? null,
+        currentTreeOid: null,
+        reason: 'tree_capture_unavailable',
+      };
+    }
+
+    const effectiveBaseline = baselineTreeOid !== undefined
+      ? baselineTreeOid
+      : (this.lastShellTreeByWorkspace.get(resolvedRoot) ?? null);
+    this.lastShellTreeByWorkspace.set(resolvedRoot, currentTreeOid);
+
+    let dirtyPaths: string[] = [];
+    if (effectiveBaseline) {
+      if (effectiveBaseline === currentTreeOid) {
+        return {
+          mode: 'clean',
+          dirtyPaths: [],
+          baselineTreeOid: effectiveBaseline,
+          currentTreeOid,
+        };
+      }
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          [
+            '--no-optional-locks',
+            '-c',
+            'core.fsmonitor=false',
+            '-C',
+            resolvedRoot,
+            'diff-tree',
+            '-r',
+            '--name-only',
+            '-z',
+            '--no-commit-id',
+            '--relative',
+            effectiveBaseline,
+            currentTreeOid,
+          ],
+          { timeout: TREE_CAPTURE_TIMEOUT_MS, encoding: 'utf8' },
+        );
+        dirtyPaths = stdout
+          .split('\0')
+          .map(p => normalizeWorkspaceRelPath(resolvedRoot, p))
+          .filter((p): p is string => Boolean(p));
+      } catch {
+        this.invalidateWorkspace(resolvedRoot);
+        return {
+          mode: 'full_fallback',
+          dirtyPaths: [],
+          baselineTreeOid: effectiveBaseline,
+          currentTreeOid,
+          reason: 'diff_tree_failed',
+        };
+      }
+    } else {
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', resolvedRoot, 'status', '--porcelain=v1', '-z', '-uall'],
+          { timeout: TREE_CAPTURE_TIMEOUT_MS, encoding: 'utf8' },
+        );
+        const tokens = stdout.split('\0').filter(Boolean);
+        const parsed = new Set<string>();
+        for (let i = 0; i < tokens.length; i += 1) {
+          const entry = tokens[i]!;
+          if (entry.length < 4) continue;
+          const status = entry.slice(0, 2);
+          const rawPath = entry.slice(3);
+          const norm = normalizeWorkspaceRelPath(resolvedRoot, rawPath);
+          if (norm) parsed.add(norm);
+          if ((status.includes('R') || status.includes('C')) && i + 1 < tokens.length) {
+            i += 1;
+            const prevNorm = normalizeWorkspaceRelPath(resolvedRoot, tokens[i]!);
+            if (prevNorm) parsed.add(prevNorm);
+          }
+        }
+        dirtyPaths = [...parsed];
+      } catch {
+        this.invalidateWorkspace(resolvedRoot);
+        return {
+          mode: 'full_fallback',
+          dirtyPaths: [],
+          baselineTreeOid: null,
+          currentTreeOid,
+          reason: 'git_status_failed',
+        };
+      }
+    }
+
+    const deduped = [...new Set(dirtyPaths)];
+    if (deduped.length === 0) {
+      return {
+        mode: 'clean',
+        dirtyPaths: [],
+        baselineTreeOid: effectiveBaseline,
+        currentTreeOid,
+      };
+    }
+
+    if (deduped.length > BASH_PROBE_MAX_INCREMENTAL_PATHS) {
+      this.invalidateWorkspace(resolvedRoot);
+      return {
+        mode: 'full_fallback',
+        dirtyPaths: deduped,
+        baselineTreeOid: effectiveBaseline,
+        currentTreeOid,
+        reason: 'exceeded_incremental_threshold',
+      };
+    }
+
+    for (const p of deduped) {
+      this.invalidatePath(resolvedRoot, p);
+      this.recordFileAccess(resolvedRoot, {
+        kind: 'shell_diff',
+        path: p,
+        toolName: 'bash_probe',
+      });
+    }
+    return {
+      mode: 'incremental',
+      dirtyPaths: deduped,
+      baselineTreeOid: effectiveBaseline,
+      currentTreeOid,
+    };
   }
 
   /** 对单个工作区路径立即标脏并清理内存 LRU（异步写库延迟到后续校验或显式清理）。 */
@@ -1807,7 +2101,9 @@ export class CodeAnalysisService {
    * Release all cached workspace handles, clear in-memory working-set cache, and shut down resident Python / libclang analyzers.
    */
   async close(): Promise<void> {
+    await this.waitForPendingProbes();
     this.workingSet.clear();
+    this.lastShellTreeByWorkspace.clear();
     const closing = [...this.entries.values()].map(async entry => {
       await Promise.allSettled([entry.native.close(), entry.handle.close()]);
     });

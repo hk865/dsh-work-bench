@@ -23,6 +23,8 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+export type ShellProbeMode = 'incremental' | 'eager';
+
 export interface CodeAnalysisPluginConfig {
   pythonPath?: string;
   cppLibraryPath?: string;
@@ -30,6 +32,7 @@ export interface CodeAnalysisPluginConfig {
   registerTools?: boolean;
   freshnessMode?: FreshnessMode;
   writeThrough?: boolean;
+  shellProbeMode?: ShellProbeMode;
 }
 
 export const name = 'dsh-workbench-code-analysis';
@@ -41,7 +44,29 @@ export const Config = Schema.object({
   registerTools: Schema.boolean().default(true).description('Register flat code_symbols and workspace_diff tools on each created agent.'),
   freshnessMode: Schema.union(['cache_first', 'hybrid', 'strict']).default('hybrid').description('Index freshness strategy (defaults to hybrid).'),
   writeThrough: Schema.boolean().default(true).description('Populate LRU and SQLite index on verified hybrid/cache_first reads.'),
+  shellProbeMode: Schema.union(['incremental', 'eager']).default('incremental').description('Post-shell cache invalidation mode (defaults to incremental git tree diff).'),
 });
+
+const FILE_READ_TOOL_NAMES = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'cat',
+]);
+
+const WORKSPACE_CONFIG_BASENAMES = new Set([
+  'package.json',
+  'tsconfig.json',
+  'pyproject.toml',
+  'compile_commands.json',
+  'cmakelists.txt',
+]);
+
+function isWorkspaceConfigFile(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/').trim();
+  const base = (normalized.split('/').pop() ?? '').toLowerCase();
+  return WORKSPACE_CONFIG_BASENAMES.has(base);
+}
 
 const FILE_WRITE_TOOL_NAMES = new Set([
   'write',
@@ -142,7 +167,21 @@ export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void
     if (typeof offCreated === 'function') disposers.push(offCreated);
   }
 
-  // 事件失效监听独立于 registerTools，保证不挂载工具的会话修改文件或执行 shell 后也能同步标脏。
+  // M5-A: 记录 bash/pwsh 执行前的非破坏性 tree OID，以便 tools/result 时做精确增量 diff 标脏。
+  const preShellTrees = new WeakMap<object, Promise<string | null>>();
+  const offPreExec = ctxLike.on('tools/pre-execute', rawExec => {
+    const exec = rawExec as { name?: unknown; agent?: DshAgentLike } | undefined;
+    if (!exec || typeof exec !== 'object') return;
+    const toolName = typeof exec.name === 'string' ? exec.name : '';
+    if (toolName !== 'bash' && toolName !== 'pwsh') return;
+    const root = resolveAgentWorkspaceRootStrict(ctx, exec.agent, config.defaultWorkspaceRoot);
+    if (!root) return;
+    const snapTask = service.trackBackgroundProbe(service.snapshotWorkspaceTree(root));
+    preShellTrees.set(exec, snapTask);
+  });
+  if (typeof offPreExec === 'function') disposers.push(offPreExec);
+
+  // 事件失效监听独立于 registerTools，保证不挂载工具的会话读/写文件或执行 shell 后也能同步预热/标脏。
   const offResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
     const exec = rawExec as { name?: unknown; arguments?: unknown; args?: unknown; agent?: DshAgentLike } | undefined;
     const result = rawResult as { isError?: unknown } | undefined;
@@ -151,8 +190,25 @@ export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void
     if (!root) return;
 
     if (toolName === 'bash' || toolName === 'pwsh') {
-      // shell 即使返回非零退出码也可能已产生部分磁盘改动，统一按工作区推进失效代次。
-      service.invalidateWorkspace(root);
+      if (config.shellProbeMode === 'eager') {
+        // 显式要求急切模式时按旧语义整库失效。
+        service.invalidateWorkspace(root);
+        return;
+      }
+      const prePromise = exec && typeof exec === 'object' ? preShellTrees.get(exec) : undefined;
+      void service.trackBackgroundProbe((async () => {
+        const baseline = prePromise ? await prePromise.catch(() => null) : undefined;
+        await service.probeDirtyPaths(root, baseline);
+      })()).catch(() => {});
+      return;
+    }
+
+    if (FILE_READ_TOOL_NAMES.has(toolName) && result?.isError !== true) {
+      const readPaths = extractWrittenPaths(exec?.arguments ?? exec?.args);
+      for (const p of readPaths) {
+        service.recordFileAccess(root, { kind: 'read', path: p, toolName });
+        void service.trackBackgroundProbe(service.warmPathCache(root, p)).catch(() => {});
+      }
       return;
     }
 
@@ -162,7 +218,12 @@ export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void
         service.invalidateWorkspace(root);
       } else {
         for (const p of writtenPaths) {
-          service.invalidatePath(root, p);
+          if (isWorkspaceConfigFile(p)) {
+            service.invalidateWorkspace(root);
+          } else {
+            service.invalidatePath(root, p);
+          }
+          service.recordFileAccess(root, { kind: 'write', path: p, toolName });
         }
       }
     }
@@ -183,12 +244,15 @@ export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void
 
 export { PathBoundary, type PathBoundaryOptions, type BoundaryReadFile, type BoundaryBatchResult } from './path-boundary.js';
 export {
+  captureWorktreeTreeOid,
   CodeAnalysisService,
   gitBlobId,
   messageOf,
+  type BashProbeDirtyResult,
   type CodeAnalysisServiceOptions,
   type CodeLanguage,
   type CompactSymbolHit,
+  type FileAccessEvent,
   type FileGraphOptions,
   type FileGraphResult,
   type FreshnessMode,

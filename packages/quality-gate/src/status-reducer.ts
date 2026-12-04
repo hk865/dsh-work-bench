@@ -296,10 +296,20 @@ export function canRelease(
   currentAnchor: WorkspaceAnchor | null | undefined,
   policy: VerificationPolicy,
   humanApproval?: HumanApprovalRecord | null,
+  extra: { hasOpenUnknownCallReview?: boolean; stopReason?: string | null } = {},
 ): ReleaseDecision {
   const summary = reduceVerification(latestRun, currentAnchor, policy);
 
-  if (summary.conclusion === 'verified_pass' && summary.blockers.length === 0) {
+  if (extra.hasOpenUnknownCallReview) {
+    return {
+      allowed: false,
+      via: 'blocked',
+      summary,
+      blockers: [...summary.blockers, 'unknown_call_review_pending'],
+    };
+  }
+
+  if (summary.conclusion === 'verified_pass' && summary.blockers.length === 0 && extra.stopReason !== 'auto_rework_cap_reached') {
     return {
       allowed: true,
       via: 'verified_pass',
@@ -309,6 +319,9 @@ export function canRelease(
   }
 
   const blockers = [...summary.blockers];
+  if (extra.stopReason === 'auto_rework_cap_reached') {
+    blockers.push('auto_rework_cap_reached');
+  }
   if (humanApproval) {
     if (policy.allowHumanApproval === false) {
       blockers.push('human_approval_disallowed_by_policy');

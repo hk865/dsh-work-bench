@@ -14,8 +14,11 @@ import {
   createDshWorkerLauncher,
   EpicDispatcher,
   type DispatchRunnableResult,
+  type EpicIsolationMode,
   type EpicLifecycleEvent,
+  type OverlapGateRecord,
 } from './dispatcher.js';
+import type { GitWorktreeManager } from './worktree-manager.js';
 import {
   detectClaimOverlaps,
   EpicDagService,
@@ -46,6 +49,7 @@ import {
 import {
   findRoleSkillByPreset,
   registerScopedRoleSkill,
+  registerWorkbenchSkillProvider,
   WORKBENCH_ROLE_SKILLS,
   type DshSkillsRegistryLike,
 } from './role-skills.js';
@@ -114,6 +118,13 @@ export interface RolesEpicService {
   askReadOnly(input: AskReadOnlyInput): Promise<AskReadOnlyResult>;
   interveneSafepoint(input: InterveneSafepointInput): Promise<InterveneSafepointResult>;
   registerPresets(): Promise<RegisterPresetsResult>;
+  listOverlapGates(epicId: string, workspaceRoot?: string): OverlapGateRecord[];
+  releaseOverlapGate(
+    epicId: string,
+    gateId: string,
+    opts?: { releasedBy?: string; resolution?: string; workspaceRoot?: string },
+  ): OverlapGateRecord | null;
+  readonly worktreeManager: GitWorktreeManager;
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -280,6 +291,14 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     askReadOnly: input => askReadOnly(ctxLike, input),
     interveneSafepoint: input => interveneSafepoint(ctxLike, input),
     registerPresets: () => registerWorkbenchPresets(ctxLike),
+    listOverlapGates: (epicId, workspaceRoot) =>
+      dispatcher.listOverlapGates(epicId, workspaceRoot ?? config.defaultWorkspaceRoot),
+    releaseOverlapGate: (epicId, gateId, opts) =>
+      dispatcher.releaseOverlapGate(epicId, gateId, {
+        ...(opts ?? {}),
+        ...(opts?.workspaceRoot ? {} : config.defaultWorkspaceRoot ? { workspaceRoot: config.defaultWorkspaceRoot } : {}),
+      }),
+    worktreeManager: dispatcher.getWorktreeManager(),
   };
 
   // 若 sessionController 在 roles-epic 之后异步就绪，则自动补挂默认 Worker 派发器。
@@ -313,6 +332,12 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   };
 
   void ensurePresetsRegistered(ctxLike);
+
+  // M5-A: 注册渐进式披露 SkillProvider，支持从工作区 .workbench/skills/ 覆盖默认角色规程。
+  const disposeSkillProvider = registerWorkbenchSkillProvider(ctxLike, {
+    ...(config.defaultWorkspaceRoot ? { defaultWorkspaceRoot: config.defaultWorkspaceRoot } : {}),
+  });
+  syncDisposers.push(disposeSkillProvider);
 
   // 非阻塞动态监听：避免因 agentPresets 挂载时机晚于 roles-epic 而阻塞启动。
   (ctx as unknown as { inject?: (deps: string[], callback: (child: Context) => void) => void }).inject?.(
@@ -445,3 +470,4 @@ export * from './epic-service.js';
 export * from './interaction.js';
 export * from './tools.js';
 export * from './dispatcher.js';
+export * from './worktree-manager.js';

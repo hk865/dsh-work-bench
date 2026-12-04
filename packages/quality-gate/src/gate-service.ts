@@ -24,7 +24,21 @@ import {
   type K3Effects,
   type RunActivityFactsLike,
 } from './k3-effects.js';
-import type { CheckRunView, GraderOutcome } from './status-reducer.js';
+import {
+  canRelease,
+  type CheckRunView,
+  type GraderOutcome,
+  type HumanApprovalRecord,
+  type ReleaseDecision,
+  type VerificationPolicy,
+} from './status-reducer.js';
+import {
+  UnknownCallReviewStore,
+  type UnknownCallReviewDecision,
+  type UnknownCallReviewObservation,
+  type UnknownCallReviewRecord,
+  type UnknownCallReviewStatus,
+} from './unknown-call-review.js';
 
 export type GateVerdict = 'pass' | 'retry' | 'escalated';
 export type GateCheckStatus = 'disabled' | 'not_applicable' | 'passed' | 'failed';
@@ -94,6 +108,10 @@ export interface EvaluatePrePrGateInput {
   runFormalDiff?: boolean;
   runDuplicateCheck?: boolean;
   maxRetries?: number;
+  reworkCap?: number;
+  repoKey?: string;
+  epicId?: string;
+  nodeId?: string;
   k3Facts?: RunActivityFactsLike;
 }
 
@@ -101,8 +119,12 @@ export interface GateEvaluationResult {
   id: string;
   ticketId: string;
   attempt: number;
+  ordinal?: number;
+  predecessorRunId?: string | null;
   verdict: GateVerdict;
   k3Effects: K3Effects;
+  stopReason?: 'auto_rework_cap_reached' | null;
+  unknownCallReview?: UnknownCallReviewRecord | null;
   failedCommand?: string;
   exitCode?: number;
   stderrTail?: string;
@@ -115,6 +137,22 @@ export interface GateEvaluationResult {
   outcomes?: readonly GraderOutcome[];
   rescueTier?: RescueTier;
   reviewerSessionId?: string | null;
+}
+
+export interface VerificationChainRound {
+  runId: string;
+  ticketId: string;
+  attempt: number;
+  ordinal: number;
+  predecessorRunId: string | null;
+  verdict: GateVerdict;
+  k3Effects: K3Effects;
+  stopReason: 'auto_rework_cap_reached' | null;
+  escalated: boolean;
+  createdAt: string;
+  outcomes: GraderOutcome[];
+  feedback?: string;
+  review?: UnknownCallReviewRecord | null;
 }
 
 export interface GateRunRecord {
@@ -269,6 +307,7 @@ export class QualityGateService {
   private readonly probeFn?: KnowledgeProbeFn;
   private readonly invariantCheckers = new Map<string, InvariantChecker>();
   private readonly inFlightTickets = new Map<string, number>();
+  private readonly unknownReviews = new UnknownCallReviewStore();
 
   constructor(options: QualityGateServiceOptions = {}) {
     this.resolveCodeAnalysis = options.resolveCodeAnalysis;
@@ -646,6 +685,7 @@ export class QualityGateService {
 
     const k3Effects: K3Effects = input.k3Facts ? effectsOf(input.k3Facts) : 'none';
     const maxRetries = Math.max(1, input.maxRetries ?? 3);
+    const reworkCap = Math.max(1, input.reworkCap ?? maxRetries);
 
     const deterministicPassed =
       failedCommand === undefined
@@ -728,11 +768,39 @@ export class QualityGateService {
     const createdAt = new Date().toISOString();
 
     const persisted = this.store.atomic(() => {
-      const prevRow = this.store.db
-        .prepare('SELECT COALESCE(MAX(attempt), 0) AS max_attempt FROM workbench_gate_runs WHERE ticket_id = ?')
-        .get(ticketId) as { max_attempt: number } | undefined;
-      const attempt = (prevRow?.max_attempt ?? 0) + 1;
-      const verdict: GateVerdict = passed ? 'pass' : attempt >= maxRetries ? 'escalated' : 'retry';
+      const priorRows = this.store.db
+        .prepare('SELECT * FROM workbench_gate_runs WHERE ticket_id = ? ORDER BY attempt ASC')
+        .all(ticketId) as unknown as RawGateRunRow[];
+      const prevRow = priorRows.length > 0 ? priorRows[priorRows.length - 1]! : undefined;
+      const attempt = (prevRow?.attempt ?? 0) + 1;
+
+      // M5-B: 统计同一 (repoKey, epicId, nodeId) 或同 ticket 的验证链轮次与前驱 runId。
+      let chainRows = priorRows;
+      if (input.epicId && input.nodeId) {
+        const allRows = this.store.db
+          .prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC')
+          .all() as unknown as RawGateRunRow[];
+        chainRows = allRows.filter(r => {
+          if (r.ticket_id === ticketId) return true;
+          try {
+            const ev = JSON.parse(r.evidence_json) as { repoKey?: string; epicId?: string; nodeId?: string };
+            return (
+              ev.epicId === input.epicId
+              && ev.nodeId === input.nodeId
+              && (!input.repoKey || ev.repoKey === input.repoKey)
+            );
+          } catch {
+            return false;
+          }
+        });
+      }
+      const predecessorRunId = chainRows.length > 0 ? chainRows[chainRows.length - 1]!.id : null;
+      const ordinal = chainRows.length + 1;
+
+      const hitReworkCap = !passed && (ordinal >= reworkCap || attempt >= maxRetries);
+      const stopReason: 'auto_rework_cap_reached' | null =
+        !passed && ordinal >= reworkCap ? 'auto_rework_cap_reached' : null;
+      const verdict: GateVerdict = passed ? 'pass' : hitReworkCap ? 'escalated' : 'retry';
       // 达到重试阈值当次（attempt <= maxRetries）触发 Tier1 方向纠偏；超阈值后（attempt > maxRetries）升级 Tier2 交接/重置。
       const rescueTier: RescueTier | undefined =
         verdict === 'escalated'
@@ -770,11 +838,14 @@ export class QualityGateService {
       if (k3Effects !== 'none') {
         reasons.push(`K3 side-effect check reported "${k3Effects}" unresolved/unverified effects.`);
       }
+      if (stopReason === 'auto_rework_cap_reached') {
+        reasons.push(`Auto-rework cap reached (${ordinal}/${reworkCap}); escalated for human decision.`);
+      }
 
       const feedback = passed
         ? `Pre-PR quality gate passed (attempt ${attempt}).`
         : verdict === 'escalated'
-          ? `[ESCALATED(${rescueTier}): attempt ${attempt}/${maxRetries} reached]\n${reasons.join('\n')}`
+          ? `[ESCALATED(${rescueTier}): attempt ${attempt}/${maxRetries}${stopReason ? ` stopReason=${stopReason}` : ''}]\n${reasons.join('\n')}`
           : `[RETRY: attempt ${attempt}/${maxRetries}]\n${reasons.join('\n')}`;
 
       const evidence = {
@@ -788,6 +859,13 @@ export class QualityGateService {
         k3Effects,
         anchor,
         outcomes,
+        ordinal,
+        predecessorRunId,
+        stopReason,
+        workspaceRoot: input.workspaceRoot,
+        ...(input.repoKey ? { repoKey: input.repoKey } : {}),
+        ...(input.epicId ? { epicId: input.epicId } : {}),
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
         ...(rescueTier !== undefined ? { rescueTier } : {}),
         feedback,
       };
@@ -809,15 +887,59 @@ export class QualityGateService {
           createdAt,
         );
 
-      return { attempt, verdict, feedback, rescueTier };
+      return { attempt, ordinal, predecessorRunId, stopReason, verdict, feedback, rescueTier };
     });
+
+    let unknownCallReview: UnknownCallReviewRecord | null = null;
+    if (k3Effects === 'unknown') {
+      const obs: UnknownCallReviewObservation[] = [];
+      if (input.k3Facts?.window?.unresolvedCalls) {
+        obs.push({
+          kind: 'unresolved_calls',
+          summary: `${input.k3Facts.window.unresolvedCalls} unresolved tool call(s) reported during turn`,
+        });
+      }
+      if (input.k3Facts?.window?.turnTerminal === false) {
+        obs.push({
+          kind: 'non_terminal_turn',
+          summary: 'Turn ended without clean terminal confirmation',
+        });
+      }
+      for (const p of input.k3Facts?.changedFiles?.possible ?? []) {
+        obs.push({
+          kind: 'possible_file_effect',
+          target: p,
+          summary: `Unverified side-effect candidate on path "${p}"`,
+        });
+      }
+      if (obs.length === 0) {
+        obs.push({
+          kind: 'unknown_side_effect',
+          summary: 'K3 activity tracker reported unknown side-effect state requiring human review',
+        });
+      }
+      unknownCallReview = this.unknownReviews.openOrUpdate({
+        runId: id,
+        ticketId,
+        ...(input.repoKey ? { repoKey: input.repoKey } : {}),
+        ...(input.epicId ? { epicId: input.epicId } : {}),
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        workspaceRoot: input.workspaceRoot,
+        reason: `Pre-PR gate ${id} detected unknown side effects`,
+        observations: obs,
+      });
+    }
 
     return {
       id,
       ticketId,
       attempt: persisted.attempt,
+      ordinal: persisted.ordinal,
+      predecessorRunId: persisted.predecessorRunId,
       verdict: persisted.verdict,
       k3Effects,
+      stopReason: persisted.stopReason,
+      ...(unknownCallReview ? { unknownCallReview } : {}),
       ...(failedCommand !== undefined ? { failedCommand, exitCode, stderrTail } : {}),
       feedback: persisted.feedback,
       findingsCount,
@@ -879,6 +1001,155 @@ export class QualityGateService {
       .prepare('SELECT * FROM workbench_gate_runs WHERE ticket_id = ? ORDER BY attempt ASC')
       .all(ticketId) as unknown as RawGateRunRow[];
     return rows.map(hydrateGateRow);
+  }
+
+  /** 按 ticketId 或 `(repoKey, epicId, nodeId)` 检索有序验证链。 */
+  listVerificationChain(filter: {
+    ticketId?: string;
+    repoKey?: string;
+    epicId?: string;
+    nodeId?: string;
+    workspaceRoot?: string;
+  }): { rounds: VerificationChainRound[] } {
+    let records: GateRunRecord[];
+    if (filter.epicId && filter.nodeId) {
+      const allRows = this.store.db
+        .prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC')
+        .all() as unknown as RawGateRunRow[];
+      records = allRows
+        .map(hydrateGateRow)
+        .filter(rec => {
+          if (filter.ticketId && rec.ticketId === filter.ticketId) return true;
+          const evEpic = typeof rec.evidence['epicId'] === 'string' ? rec.evidence['epicId'] : undefined;
+          const evNode = typeof rec.evidence['nodeId'] === 'string' ? rec.evidence['nodeId'] : undefined;
+          const evRepo = typeof rec.evidence['repoKey'] === 'string' ? rec.evidence['repoKey'] : undefined;
+          return (
+            evEpic === filter.epicId
+            && evNode === filter.nodeId
+            && (!filter.repoKey || evRepo === filter.repoKey)
+          );
+        });
+    } else if (filter.ticketId) {
+      records = this.listGateRuns(filter.ticketId);
+    } else {
+      records = [];
+    }
+
+    const rounds: VerificationChainRound[] = records.map((rec, idx) => {
+      const ordinal = typeof rec.evidence['ordinal'] === 'number' ? rec.evidence['ordinal'] : idx + 1;
+      const predecessorRunId =
+        typeof rec.evidence['predecessorRunId'] === 'string'
+          ? rec.evidence['predecessorRunId']
+          : idx > 0
+            ? records[idx - 1]!.id
+            : null;
+      const stopReason =
+        rec.evidence['stopReason'] === 'auto_rework_cap_reached' ? 'auto_rework_cap_reached' : null;
+      const feedback = typeof rec.evidence['feedback'] === 'string' ? rec.evidence['feedback'] : undefined;
+      const ws =
+        filter.workspaceRoot
+        ?? (typeof rec.evidence['workspaceRoot'] === 'string' ? rec.evidence['workspaceRoot'] : undefined);
+      const review = this.unknownReviews.get(rec.id, ws);
+      return {
+        runId: rec.id,
+        ticketId: rec.ticketId,
+        attempt: rec.attempt,
+        ordinal,
+        predecessorRunId,
+        verdict: rec.verdict,
+        k3Effects: rec.k3Effects,
+        stopReason,
+        escalated: rec.verdict === 'escalated',
+        createdAt: rec.createdAt,
+        outcomes: parseStoredOutcomes(rec.evidence['outcomes']),
+        ...(feedback !== undefined ? { feedback } : {}),
+        review,
+      };
+    });
+
+    return { rounds };
+  }
+
+  getUnknownCallReview(runId: string, workspaceRoot?: string): UnknownCallReviewRecord | null {
+    return this.unknownReviews.get(runId, workspaceRoot);
+  }
+
+  listUnknownCallReviews(filter: {
+    status?: UnknownCallReviewStatus;
+    ticketId?: string;
+    epicId?: string;
+    nodeId?: string;
+    workspaceRoot?: string;
+  } = {}): UnknownCallReviewRecord[] {
+    return this.unknownReviews.list(filter);
+  }
+
+  holdUnknownCallReview(
+    runId: string,
+    opts: { reason?: string; resolvedBy?: string; workspaceRoot?: string } = {},
+  ): UnknownCallReviewRecord | null {
+    return this.unknownReviews.hold(runId, opts);
+  }
+
+  releaseHoldUnknownCallReview(
+    runId: string,
+    opts: { reason?: string; workspaceRoot?: string } = {},
+  ): UnknownCallReviewRecord | null {
+    return this.unknownReviews.releaseHold(runId, opts);
+  }
+
+  resolveUnknownCallReview(
+    runId: string,
+    opts: { decision: 'approve' | 'rework'; reason?: string; resolvedBy?: string; workspaceRoot?: string },
+  ): UnknownCallReviewRecord | null {
+    return this.unknownReviews.resolve(runId, opts);
+  }
+
+  /**
+   * 综合验证结果 + 工作区锚点 + 持久化未知副作用复核 + 自动返工封顶状态判定是否可放行。
+   */
+  evaluateReleaseGate(input: {
+    ticketId: string;
+    currentAnchor?: WorkspaceAnchor | null;
+    policy: VerificationPolicy;
+    humanApproval?: HumanApprovalRecord | null;
+    workspaceRoot?: string;
+  }): ReleaseDecision {
+    const latestRunView = this.getLatestCheckRunView(input.ticketId);
+    const latestRecord = this.getLatestGateRun(input.ticketId);
+    const stopReason =
+      latestRecord?.evidence['stopReason'] === 'auto_rework_cap_reached' ? 'auto_rework_cap_reached' : null;
+    const ws =
+      input.workspaceRoot
+      ?? (typeof latestRecord?.evidence['workspaceRoot'] === 'string' ? latestRecord.evidence['workspaceRoot'] : undefined);
+    const ticketReviews = this.unknownReviews.list({
+      ticketId: input.ticketId,
+      ...(ws ? { workspaceRoot: ws } : {}),
+    });
+    const hasOpenUnknownCallReview = ticketReviews.some(r => r.status === 'open' || r.status === 'held');
+    const latestReview = ticketReviews.length > 0 ? ticketReviews[ticketReviews.length - 1] : null;
+
+    const decision = canRelease(latestRunView, input.currentAnchor ?? latestRunView?.anchor, input.policy, input.humanApproval, {
+      hasOpenUnknownCallReview,
+      stopReason,
+    });
+
+    if (
+      latestRecord
+      && latestRecord.verdict !== 'pass'
+      && latestReview?.status === 'resolved'
+      && latestReview.decision === 'rework'
+      && !decision.blockers.includes('unknown_call_review_rework_requested')
+    ) {
+      return {
+        allowed: false,
+        via: 'blocked',
+        summary: decision.summary,
+        blockers: [...decision.blockers, 'unknown_call_review_rework_requested'],
+      };
+    }
+
+    return decision;
   }
 
   close(): void {

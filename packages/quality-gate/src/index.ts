@@ -427,4 +427,5 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
 
 export * from './k3-effects.js';
 export * from './status-reducer.js';
+export * from './unknown-call-review.js';
 export * from './gate-service.js';

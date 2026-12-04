@@ -321,6 +321,8 @@ export type CoreRouteSuffix =
   | 'tasks/requeue'
   | 'tasks/hold/release'
   | 'executions/brief'
+  // M5-D: export reconstructed trajectory & eval bundle (json / jsonl).
+  | 'traces/export'
   // P1 (decision 121-147): one Work Run's or Query round's steps (think/read/edit/command/message/tool).
   | 'executions/steps'
   // R-P1 (E4): the frozen prompt record, read without texts unless the caller asks.

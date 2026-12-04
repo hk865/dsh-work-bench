@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import type { RoleKind } from '@dsh-workbench/workbench-graph';
 
 export interface WorkbenchRoleSkillSpec {
@@ -6,6 +9,38 @@ export interface WorkbenchRoleSkillSpec {
   readonly roleKind: RoleKind;
   readonly description: string;
   readonly content: string;
+}
+
+export interface DshSkillCandidateLike {
+  readonly path?: string;
+  readonly name: string;
+  readonly description: string;
+  readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean };
+  readonly source: string;
+  readonly provider: string;
+  readonly rank: number;
+  readonly locator: unknown;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface DshSkillDefinitionLike {
+  readonly path?: string;
+  readonly name: string;
+  readonly description: string;
+  readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean };
+  readonly source: string;
+  readonly provider: string;
+  readonly content: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface DshSkillProviderLike {
+  readonly name: string;
+  readonly list: (options: { cwd?: string; signal?: AbortSignal }) => Promise<readonly DshSkillCandidateLike[]>;
+  readonly get: (
+    candidate: DshSkillCandidateLike,
+    options: { cwd?: string; signal?: AbortSignal },
+  ) => Promise<DshSkillDefinitionLike | undefined>;
 }
 
 export interface DshSkillsRegistryLike {
@@ -21,7 +56,9 @@ export interface DshSkillsRegistryLike {
     scope?: unknown,
   ) => (() => unknown) | Promise<(() => unknown) | void> | void;
   /** 真实 DSH 全局 SkillRegistry 具备 registerProvider 且 register 仅单参。 */
-  registerProvider?: unknown;
+  registerProvider?: (
+    create: (control: { signal: AbortSignal; invalidate: () => void }) => DshSkillProviderLike,
+  ) => (() => void) | void;
 }
 
 /**
@@ -191,4 +228,201 @@ export async function registerScopedRoleSkill(
     // 技能注册名冲突或宿主暂未开启 skills 服务时不阻断会话创建。
   }
   return async () => undefined;
+}
+
+export interface WorkspaceSkillOverride {
+  readonly name: string;
+  readonly description: string;
+  readonly content: string;
+  readonly filePath: string;
+}
+
+function normalizeSkillSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-');
+  return cleaned || 'custom-workbench-skill';
+}
+
+function parseSkillMarkdown(rawText: string, fallbackName: string): { name: string; description: string; content: string } {
+  let name = normalizeSkillSlug(fallbackName);
+  let description = '';
+  let body = rawText.trim();
+
+  const fmMatch = rawText.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (fmMatch) {
+    const frontmatter = fmMatch[1] ?? '';
+    body = (fmMatch[2] ?? '').trim();
+    for (const line of frontmatter.split(/\r?\n/)) {
+      const m = line.match(/^\s*(name|description)\s*:\s*(.+)\s*$/);
+      if (!m) continue;
+      const key = m[1];
+      const val = (m[2] ?? '').trim().replace(/^['"]|['"]$/g, '');
+      if (key === 'name' && val) name = normalizeSkillSlug(val);
+      if (key === 'description' && val) description = val;
+    }
+  }
+
+  if (!description) {
+    const firstUseful = body
+      .split(/\r?\n/)
+      .map(l => l.trim().replace(/^#+\s*/, ''))
+      .find(l => l.length > 0);
+    description = firstUseful ? firstUseful.slice(0, 160) : `Workspace skill override (${name})`;
+  }
+
+  return { name, description, content: body };
+}
+
+/**
+ * 扫描工作区 `<root>/.workbench/skills/*.md` 与 `.workbench/skills/<dir>/SKILL.md` 覆盖文件。
+ * 供 `skill` 工具按需渐进式加载，不预先注入长正文到系统提示词。
+ */
+export async function loadWorkspaceSkillOverrides(workspaceRoot: string): Promise<WorkspaceSkillOverride[]> {
+  const skillsDir = join(resolve(workspaceRoot), '.workbench', 'skills');
+  if (!existsSync(skillsDir)) return [];
+
+  let entries;
+  try {
+    entries = await readdir(skillsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const overrides: WorkspaceSkillOverride[] = [];
+  for (const entry of entries) {
+    let filePath: string | null = null;
+    let fallbackName = entry.name;
+    if (entry.isFile() && entry.name.endsWith('.md')) {
+      filePath = join(skillsDir, entry.name);
+      fallbackName = basename(entry.name, '.md');
+    } else if (entry.isDirectory()) {
+      const nested = join(skillsDir, entry.name, 'SKILL.md');
+      if (existsSync(nested)) {
+        filePath = nested;
+        fallbackName = entry.name;
+      }
+    }
+    if (!filePath) continue;
+
+    try {
+      const raw = await readFile(filePath, 'utf8');
+      const parsed = parseSkillMarkdown(raw, fallbackName);
+      overrides.push({
+        name: parsed.name,
+        description: parsed.description,
+        content: parsed.content,
+        filePath,
+      });
+    } catch {
+      // 单个损坏或不可读的技能文件不阻断其他技能加载。
+    }
+  }
+  return overrides;
+}
+
+const WORKBENCH_SKILL_PROVIDER_NAME = 'dsh-workbench-role-skills';
+
+/**
+ * 向真实 DSH 全局 `SkillRegistry` 注册按需渐进披露 Provider：
+ * - `.workbench/skills/` 同名覆盖项以 `rank: 180` 优先于内置默认规程（`rank: 550`）；
+ * - 列表仅暴露元信息，只有模型主动调用 `skill` 工具时才在 `get()` 中加载完整正文。
+ */
+export function registerWorkbenchSkillProvider(
+  ctxLike: { get?: (key: string) => unknown },
+  options: { defaultWorkspaceRoot?: string } = {},
+): () => void {
+  const hostSkills = ctxLike.get?.('skills') as DshSkillsRegistryLike | undefined;
+  if (!hostSkills || typeof hostSkills.registerProvider !== 'function') {
+    return () => undefined;
+  }
+
+  try {
+    const maybeDisposer = hostSkills.registerProvider(() => ({
+      name: WORKBENCH_SKILL_PROVIDER_NAME,
+      list: async lookupOpts => {
+        const candidates: DshSkillCandidateLike[] = [];
+        const cwd = lookupOpts?.cwd ?? options.defaultWorkspaceRoot;
+        const overriddenNames = new Set<string>();
+
+        if (cwd) {
+          const overrides = await loadWorkspaceSkillOverrides(cwd);
+          for (const ov of overrides) {
+            overriddenNames.add(ov.name);
+            candidates.push({
+              path: ov.filePath,
+              name: ov.name,
+              description: ov.description,
+              invocation: { modelInvocable: true, userInvocable: false },
+              source: 'project-dsh',
+              provider: WORKBENCH_SKILL_PROVIDER_NAME,
+              rank: 180,
+              locator: { type: 'workspace', filePath: ov.filePath, name: ov.name },
+              metadata: { override: true },
+            });
+          }
+        }
+
+        for (const skill of WORKBENCH_ROLE_SKILLS) {
+          if (overriddenNames.has(skill.name)) continue;
+          candidates.push({
+            name: skill.name,
+            description: skill.description,
+            invocation: { modelInvocable: true, userInvocable: false },
+            source: 'custom',
+            provider: WORKBENCH_SKILL_PROVIDER_NAME,
+            rank: 550,
+            locator: { type: 'builtin', name: skill.name },
+            metadata: {
+              presetId: skill.presetId,
+              roleKind: skill.roleKind,
+            },
+          });
+        }
+        return candidates;
+      },
+      get: async (candidate, _lookupOpts) => {
+        const locator = candidate.locator as { type?: string; filePath?: string; name?: string } | undefined;
+        if (locator?.type === 'workspace' && typeof locator.filePath === 'string') {
+          try {
+            const raw = await readFile(locator.filePath, 'utf8');
+            const parsed = parseSkillMarkdown(raw, candidate.name);
+            return {
+              path: locator.filePath,
+              name: candidate.name,
+              description: parsed.description || candidate.description,
+              invocation: candidate.invocation,
+              source: candidate.source,
+              provider: WORKBENCH_SKILL_PROVIDER_NAME,
+              content: parsed.content,
+              ...(candidate.metadata ? { metadata: candidate.metadata } : {}),
+            };
+          } catch {
+            return undefined;
+          }
+        }
+
+        const builtin = WORKBENCH_ROLE_SKILLS.find(s => s.name === (locator?.name ?? candidate.name));
+        if (!builtin) return undefined;
+        return {
+          name: builtin.name,
+          description: builtin.description,
+          invocation: { modelInvocable: true, userInvocable: false },
+          source: 'custom',
+          provider: WORKBENCH_SKILL_PROVIDER_NAME,
+          content: builtin.content,
+          metadata: {
+            presetId: builtin.presetId,
+            roleKind: builtin.roleKind,
+          },
+        };
+      },
+    }));
+    return typeof maybeDisposer === 'function' ? maybeDisposer : () => undefined;
+  } catch {
+    return () => undefined;
+  }
 }

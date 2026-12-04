@@ -917,4 +917,164 @@ describe('@dsh-workbench/quality-gate', () => {
       await graphFork.dispose();
     }
   });
+
+  it('M5-B 串联多轮验证链、触发 3 轮自动返工封顶并持久化未知副作用复核与 release 阻断', async () => {
+    const db = new DatabaseSync(':memory:');
+    const store = wrapDatabaseSync(db);
+    const gate = new QualityGateService({ store });
+    const execAsync = promisify(execFile);
+
+    try {
+      await execAsync('git', ['init'], { cwd: workspace });
+      await execAsync('git', ['config', 'user.name', 'Test'], { cwd: workspace });
+      await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace });
+      await writeFile(join(workspace, '.gitignore'), '.workbench/local/\n', 'utf8');
+      await writeFile(join(workspace, 'index.ts'), 'export const a = 1;\n', 'utf8');
+      await execAsync('git', ['add', '.'], { cwd: workspace });
+      await execAsync('git', ['commit', '-m', 'init'], { cwd: workspace });
+      const r1 = await gate.evaluatePrePrGate({
+        ticketId: 'T-CHAIN-1',
+        repoKey: 'repo-chain',
+        epicId: 'epic-chain',
+        nodeId: 'n-chain',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(1)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        reworkCap: 3,
+      });
+      expect(r1.ordinal).toBe(1);
+      expect(r1.predecessorRunId).toBeNull();
+      expect(r1.verdict).toBe('retry');
+      expect(r1.stopReason).toBeNull();
+
+      const r2 = await gate.evaluatePrePrGate({
+        ticketId: 'T-CHAIN-1',
+        repoKey: 'repo-chain',
+        epicId: 'epic-chain',
+        nodeId: 'n-chain',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(1)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        reworkCap: 3,
+      });
+      expect(r2.ordinal).toBe(2);
+      expect(r2.predecessorRunId).toBe(r1.id);
+      expect(r2.verdict).toBe('retry');
+
+      // 第 3 轮触发自动返工上限并输出 stopReason=auto_rework_cap_reached。
+      const r3 = await gate.evaluatePrePrGate({
+        ticketId: 'T-CHAIN-1',
+        repoKey: 'repo-chain',
+        epicId: 'epic-chain',
+        nodeId: 'n-chain',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(1)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        reworkCap: 3,
+      });
+      expect(r3.ordinal).toBe(3);
+      expect(r3.predecessorRunId).toBe(r2.id);
+      expect(r3.verdict).toBe('escalated');
+      expect(r3.stopReason).toBe('auto_rework_cap_reached');
+
+      const chain = gate.listVerificationChain({
+        repoKey: 'repo-chain',
+        epicId: 'epic-chain',
+        nodeId: 'n-chain',
+        workspaceRoot: workspace,
+      });
+      expect(chain.rounds.map(r => [r.ordinal, r.predecessorRunId, r.stopReason])).toEqual([
+        [1, null, null],
+        [2, r1.id, null],
+        [3, r2.id, 'auto_rework_cap_reached'],
+      ]);
+
+      // 未知副作用（k3Effects === 'unknown'）自动创建持久化复核单并阻断放行。
+      const rUnknown = await gate.evaluatePrePrGate({
+        ticketId: 'T-UNK-M5B',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(0)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        k3Facts: {
+          status: 'unknown',
+          window: { turnTerminal: false, unresolvedCalls: 2 },
+          changedFiles: { possible: ['src/dirty.ts'] },
+        },
+      });
+      expect(rUnknown.k3Effects).toBe('unknown');
+      expect(rUnknown.unknownCallReview?.status).toBe('open');
+      expect(rUnknown.unknownCallReview?.observations.length).toBeGreaterThanOrEqual(2);
+
+      // 重新构造一个服务实例，验证磁盘 .workbench/local/unknown-call-reviews/ 持久化可重读。
+      const freshGate = new QualityGateService({ store });
+      const reloaded = freshGate.getUnknownCallReview(rUnknown.id, workspace);
+      expect(reloaded?.status).toBe('open');
+
+      const policy: qualityGatePlugin.VerificationPolicy = {
+        requiredDeterministicKeys: ['cmd:checks'],
+        allowHumanApproval: true,
+      };
+      const approval: qualityGatePlugin.HumanApprovalRecord = {
+        approvedBy: 'reviewer-human',
+        approvedAt: new Date().toISOString(),
+        anchor: rUnknown.anchor!,
+      };
+
+      // open/held 状态即使附带 humanApproval 也必须被 canRelease/evaluateReleaseGate 阻断。
+      const blockedOpen = freshGate.evaluateReleaseGate({
+        ticketId: 'T-UNK-M5B',
+        policy,
+        humanApproval: approval,
+        workspaceRoot: workspace,
+      });
+      expect(blockedOpen.allowed).toBe(false);
+      expect(blockedOpen.blockers).toContain('unknown_call_review_pending');
+
+      const held = freshGate.holdUnknownCallReview(rUnknown.id, {
+        reason: '暂停核对 dirty.ts',
+        workspaceRoot: workspace,
+      });
+      expect(held?.status).toBe('held');
+      const releasedHold = freshGate.releaseHoldUnknownCallReview(rUnknown.id, { workspaceRoot: workspace });
+      expect(releasedHold?.status).toBe('open');
+
+      // 决断 rework 后依然阻断；决断 approve 并带 humanApproval 后放行。
+      freshGate.resolveUnknownCallReview(rUnknown.id, {
+        decision: 'rework',
+        reason: '需先清理残留调用',
+        resolvedBy: 'human',
+        workspaceRoot: workspace,
+      });
+      const blockedRework = freshGate.evaluateReleaseGate({
+        ticketId: 'T-UNK-M5B',
+        policy,
+        humanApproval: approval,
+        workspaceRoot: workspace,
+      });
+      expect(blockedRework.allowed).toBe(false);
+      expect(blockedRework.blockers).toContain('unknown_call_review_rework_requested');
+
+      freshGate.resolveUnknownCallReview(rUnknown.id, {
+        decision: 'approve',
+        reason: '人工确认无副作用',
+        resolvedBy: 'human',
+        workspaceRoot: workspace,
+      });
+      const released = freshGate.evaluateReleaseGate({
+        ticketId: 'T-UNK-M5B',
+        policy,
+        humanApproval: approval,
+        workspaceRoot: workspace,
+      });
+      expect(released.allowed).toBe(true);
+      expect(released.via).toBe('human_approval');
+    } finally {
+      gate.close();
+      db.close();
+    }
+  });
 });

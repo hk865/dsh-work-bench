@@ -18,6 +18,7 @@ import {
   askReadOnly,
   detectClaimOverlaps,
   interveneSafepoint,
+  registerWorkbenchSkillProvider,
   registerWorkbenchPresets,
 } from '../src/index.js';
 
@@ -35,8 +36,9 @@ describe('@dsh-workbench/roles-epic', () => {
 
     for (const preset of WORKBENCH_ROLE_PRESETS) {
       expect(preset.allowTools.length).toBeGreaterThanOrEqual(6);
-      expect(preset.allowTools.length).toBeLessThanOrEqual(9);
+      expect(preset.allowTools.length).toBeLessThanOrEqual(10);
       expect(preset.allowTools.length).toBeLessThanOrEqual(15);
+      expect(preset.allowTools).toContain('skill');
     }
 
     const reviewer = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-reviewer')!;
@@ -48,9 +50,9 @@ describe('@dsh-workbench/roles-epic', () => {
     expect(reviewer.communicationPolicy.notifyChannel).toBe('folded_notify');
     expect(reviewer.systemPromptRole).toContain('.workbench/');
 
-    // 书记应保有完整的 9 项工具（含按需巡检与全量替换维护工具）及对应 SKILL 指引。
+    // 书记应保有完整的 10 项工具（含按需巡检、全量替换维护工具及渐进式 skill 工具）与对应 SKILL 指引。
     const scribe = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-scribe')!;
-    expect(scribe.allowTools).toHaveLength(9);
+    expect(scribe.allowTools).toHaveLength(10);
     expect(scribe.allowTools).toContain('graph_lint');
     expect(scribe.allowTools).toContain('graph_maintain');
     const scribeSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe');
@@ -391,7 +393,7 @@ describe('@dsh-workbench/roles-epic', () => {
 
       // Reviewer 排除 graph_look/graph_find 且绝不挂载 .workbench/ 动态上下文。
       expect(reviewerRestrict).toHaveBeenCalledWith({
-        allow: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff'],
+        allow: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff', 'skill'],
       });
       expect(reviewerContexts).toHaveLength(0);
 
@@ -714,6 +716,212 @@ describe('@dsh-workbench/roles-epic', () => {
       await fork.dispose();
     } finally {
       db.close();
+    }
+  });
+
+  it('M5-A 注册渐进式 SkillProvider（.workbench/skills/ 覆盖优先）并在调度结算时捕获 startTreeOid/endTreeOid', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-m5a-epic-'));
+    const db = new DatabaseSync(':memory:');
+    ensureWorkbenchSchema(wrapDatabaseSync(db));
+    const store = wrapDatabaseSync(db);
+    const execAsync = promisify(execFile);
+
+    try {
+      await execAsync('git', ['init'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+      await mkdir(join(tmpRepo, '.workbench', 'skills', 'dsh-workbench-worker-skill'), { recursive: true });
+      await writeFile(
+        join(tmpRepo, '.workbench', 'skills', 'dsh-workbench-worker-skill', 'SKILL.md'),
+        [
+          '---',
+          'name: dsh-workbench-worker-skill',
+          'description: 工作区定制执行者规程',
+          '---',
+          '',
+          '# Override Worker Skill Body',
+          '- Custom check rule',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(join(tmpRepo, 'app.ts'), 'export const v = 1;\n', 'utf8');
+      await execAsync('git', ['add', '.'], { cwd: tmpRepo });
+      await execAsync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+      let registeredProvider: rolesEpicPlugin.DshSkillProviderLike | null = null;
+      const disposeProvider = registerWorkbenchSkillProvider(
+        {
+          get: (key: string) =>
+            key === 'skills'
+              ? {
+                  registerProvider: (create: (ctrl: { signal: AbortSignal; invalidate: () => void }) => rolesEpicPlugin.DshSkillProviderLike) => {
+                    registeredProvider = create({ signal: new AbortController().signal, invalidate: () => undefined });
+                    return () => undefined;
+                  },
+                }
+              : undefined,
+        },
+        { defaultWorkspaceRoot: tmpRepo },
+      );
+
+      expect(registeredProvider).not.toBeNull();
+      const candidates = await registeredProvider!.list({ cwd: tmpRepo });
+      const workerCand = candidates.find(c => c.name === 'dsh-workbench-worker-skill')!;
+      expect(workerCand.rank).toBe(180);
+      expect(workerCand.source).toBe('project-dsh');
+      const loaded = await registeredProvider!.get(workerCand, { cwd: tmpRepo });
+      expect(loaded?.content).toContain('# Override Worker Skill Body');
+      disposeProvider();
+
+      // 验证 Dispatcher 在派发和结算时自动采集 startTreeOid 与 endTreeOid。
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: 'repo-tree',
+        title: 'Tree OID Epic',
+        mode: 'execute',
+        nodes: [{ id: 'n1', title: 'Write change', moduleId: 'core' }],
+      });
+      epics.confirmEpic(epic.id);
+
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        launcher: {
+          launch: async () => ({ sessionId: 'sess-tree-1' }),
+        },
+      });
+      const dispatchRes = await dispatcher.dispatchRunnable(epic.id, { workspaceRoot: tmpRepo });
+      expect(dispatchRes.status).toBe('dispatched');
+      const runId = dispatchRes.launched[0]!.runId;
+
+      await writeFile(join(tmpRepo, 'app.ts'), 'export const v = 2;\n', 'utf8');
+      await dispatcher.handleNodeOutcome(epic.id, 'n1', runId, {
+        outcome: 'passed',
+        workspaceRoot: tmpRepo,
+      });
+
+      const finishedAttempt = epics.getEpic(epic.id)?.nodes[0]?.attempts?.[0];
+      expect(finishedAttempt?.startTreeOid).toMatch(/^[0-9a-f]{40,64}$/);
+      expect(finishedAttempt?.endTreeOid).toMatch(/^[0-9a-f]{40,64}$/);
+      expect(finishedAttempt?.startTreeOid).not.toBe(finishedAttempt?.endTreeOid);
+    } finally {
+      db.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('M5-C 支持重叠门禁放行解锁及 GitWorktreeManager 多 Worker 写隔离、合并与冲突自动中止', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-m5c-wt-'));
+    const db = new DatabaseSync(':memory:');
+    ensureWorkbenchSchema(wrapDatabaseSync(db));
+    const store = wrapDatabaseSync(db);
+    const execAsync = promisify(execFile);
+
+    try {
+      await execAsync('git', ['init'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+      await writeFile(join(tmpRepo, '.gitignore'), '.workbench/local/\n', 'utf8');
+      await writeFile(join(tmpRepo, 'shared.ts'), 'export const line = "base";\n', 'utf8');
+      await writeFile(join(tmpRepo, 'feature.ts'), 'export const f = 0;\n', 'utf8');
+      await execAsync('git', ['add', '.'], { cwd: tmpRepo });
+      await execAsync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+      // 1) GitWorktreeManager: 创建两个工作树，一个无冲突合入，另一个制造冲突验证 git merge --abort 保持主干干净。
+      const wtMgr = new rolesEpicPlugin.GitWorktreeManager();
+      const leaseClean = await wtMgr.ensureWorktree(tmpRepo, 'worker-clean');
+      const leaseConflict = await wtMgr.ensureWorktree(tmpRepo, 'worker-conflict');
+      expect(leaseClean.branchName).toBe('wb/worker-clean');
+      expect(leaseConflict.branchName).toBe('wb/worker-conflict');
+
+      await writeFile(join(leaseClean.worktreePath, 'feature.ts'), 'export const f = 42;\n', 'utf8');
+      const diffRes = await wtMgr.diffWorktree(tmpRepo, 'worker-clean');
+      expect(diffRes.changedPaths).toContain('feature.ts');
+
+      const mergedClean = await wtMgr.mergeWorktree(tmpRepo, 'worker-clean');
+      expect(mergedClean.status).toBe('merged');
+      expect(mergedClean.commitOid).toMatch(/^[0-9a-f]{40,64}$/);
+
+      // 在主干修改 shared.ts 并提交，再在 leaseConflict 修改同文件同位置以触发真实合并冲突。
+      await writeFile(join(tmpRepo, 'shared.ts'), 'export const line = "main-edit";\n', 'utf8');
+      await execAsync('git', ['add', 'shared.ts'], { cwd: tmpRepo });
+      await execAsync('git', ['commit', '-m', 'main edit'], { cwd: tmpRepo });
+
+      await writeFile(join(leaseConflict.worktreePath, 'shared.ts'), 'export const line = "worker-edit";\n', 'utf8');
+      const mergedConflict = await wtMgr.mergeWorktree(tmpRepo, 'worker-conflict');
+      expect(mergedConflict.status).toBe('conflict');
+      expect(mergedConflict.conflictingPaths).toContain('shared.ts');
+
+      // 主干状态必须干净（merge --abort 已回滚冲突现场）。
+      const { stdout: mainStatus } = await execAsync('git', ['status', '--porcelain'], { cwd: tmpRepo });
+      expect(mainStatus.trim()).toBe('');
+
+      await wtMgr.removeWorktree(tmpRepo, 'worker-clean', { deleteBranch: true });
+      await wtMgr.removeWorktree(tmpRepo, 'worker-conflict', { deleteBranch: true });
+
+      // 2) EpicDispatcher: overlap_gate 模式打开重叠门禁并在放行后解锁；worktree 模式直接隔离并发派发。
+      const epics = new EpicDagService(store);
+      const epicGate = epics.createEpic({
+        repoKey: 'repo-m5c',
+        title: 'Overlap Gate Epic',
+        mode: 'execute',
+        nodes: [
+          { id: 'n1', title: 'Node 1', moduleId: 'core', claimPaths: ['src/core/'] },
+          { id: 'n2', title: 'Node 2', moduleId: 'core', claimPaths: ['src/core/sub.ts'] },
+        ],
+      });
+      epics.confirmEpic(epicGate.id);
+
+      const gateDispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        isolationMode: 'overlap_gate',
+        maxConcurrency: 2,
+        launcher: { launch: async req => ({ sessionId: `sess-${req.node.id}` }) },
+      });
+      const firstDispatch = await gateDispatcher.dispatchRunnable(epicGate.id, { workspaceRoot: tmpRepo });
+      expect(firstDispatch.launched.map(l => l.nodeId)).toEqual(['n1']);
+
+      const gates = gateDispatcher.listOverlapGates(epicGate.id, tmpRepo);
+      expect(gates).toHaveLength(1);
+      expect(gates[0]!.candidateNodeId).toBe('n2');
+      expect(gates[0]!.conflictingNodeIds).toEqual(['n1']);
+      expect(gates[0]!.status).toBe('open');
+
+      const releasedGate = gateDispatcher.releaseOverlapGate(epicGate.id, gates[0]!.gateId, {
+        releasedBy: 'human',
+        resolution: 'approved concurrent edit',
+        workspaceRoot: tmpRepo,
+      });
+      expect(releasedGate?.status).toBe('released');
+
+      const secondDispatch = await gateDispatcher.dispatchRunnable(epicGate.id, { workspaceRoot: tmpRepo });
+      expect(secondDispatch.launched.map(l => l.nodeId)).toEqual(['n2']);
+
+      // 3) worktree 模式：同模块多节点可并发在各自 worktree 中直接启动。
+      const epicWt = epics.createEpic({
+        repoKey: 'repo-m5c',
+        title: 'Worktree Isolated Epic',
+        mode: 'execute',
+        nodes: [
+          { id: 'w1', title: 'WT Node 1', moduleId: 'core' },
+          { id: 'w2', title: 'WT Node 2', moduleId: 'core' },
+        ],
+      });
+      epics.confirmEpic(epicWt.id);
+
+      const wtDispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        isolationMode: 'worktree',
+        maxConcurrency: 2,
+        launcher: { launch: async req => ({ sessionId: `sess-${req.node.id}`, workspaceRoot: req.workspaceRoot, lineRef: req.lineRef }) },
+      });
+      const wtDispatch = await wtDispatcher.dispatchRunnable(epicWt.id, { workspaceRoot: tmpRepo });
+      expect(wtDispatch.launched).toHaveLength(2);
+      expect(wtDispatch.launched[0]!.worktreePath).toContain('.workbench/local/worktrees/');
+      expect(wtDispatch.launched[1]!.worktreePath).toContain('.workbench/local/worktrees/');
+      expect(wtDispatch.launched[0]!.branchName).not.toBe(wtDispatch.launched[1]!.branchName);
+
+      await wtDispatcher.getWorktreeManager().removeWorktree(tmpRepo, `${epicWt.id.slice(0, 8)}-w1`, { deleteBranch: true });
+      await wtDispatcher.getWorktreeManager().removeWorktree(tmpRepo, `${epicWt.id.slice(0, 8)}-w2`, { deleteBranch: true });
+    } finally {
+      db.close();
+      await rm(tmpRepo, { recursive: true, force: true });
     }
   });
 });
