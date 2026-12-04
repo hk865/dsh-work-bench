@@ -306,6 +306,45 @@ export class GitWorktreeManager {
     }
   }
 
+  /**
+   * 校验指定工作树对应的 `wb/<id>` 分支是否已合并至主干 `HEAD` 或已不存在：
+   * - 分支不存在时返回 `{ mergedOrAbsent: true, branchExists: false }`；
+   * - 分支存在时通过 `git merge-base --is-ancestor` 判断是否已全部合入，未合入时返回 `{ mergedOrAbsent: false, branchExists: true, reason }`。
+   */
+  async isBranchMergedOrAbsent(
+    repoRoot: string,
+    rawWorktreeId: string,
+  ): Promise<{ mergedOrAbsent: boolean; branchExists: boolean; reason?: string }> {
+    const resolvedRoot = resolve(repoRoot);
+    const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
+    const worktreeId = sanitizeWorktreeId(rawWorktreeId);
+    const { branchName } = resolveManagedWorktreePaths(realRoot, worktreeId);
+
+    let branchExists = false;
+    try {
+      await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branchName}^{commit}`]);
+      branchExists = true;
+    } catch {
+      branchExists = false;
+    }
+
+    if (!branchExists) {
+      return { mergedOrAbsent: true, branchExists: false };
+    }
+
+    try {
+      await runGit(realRoot, ['merge-base', '--is-ancestor', `refs/heads/${branchName}`, 'HEAD']);
+      return { mergedOrAbsent: true, branchExists: true };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        mergedOrAbsent: false,
+        branchExists: true,
+        reason: `分支 ${branchName} 仍有未合入主干的提交: ${detail}`,
+      };
+    }
+  }
+
   /** 移除受管工作树并清理可选临时分支；Git 卸载失败时保留租约并向上抛错，严禁盲删目录。 */
   async removeWorktree(
     repoRoot: string,

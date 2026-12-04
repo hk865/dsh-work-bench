@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { captureWorktreeTreeOid } from '@dsh-workbench/code-analysis';
 import type {
   EpicDagNode,
@@ -455,6 +455,13 @@ export class EpicDispatcher {
           ticketId,
           lineRef: receipt.lineRef ?? lineRef,
           workspaceRoot: receipt.workspaceRoot ?? workspaceRoot,
+          ...(allocatedWorktreeId && allocatedWorktreePath
+            ? {
+                repoRoot: baseWorkspaceRoot,
+                worktreeId: allocatedWorktreeId,
+                worktreePath: allocatedWorktreePath,
+              }
+            : {}),
           commitOid: receipt.commitOid ?? epic.baseCommitOid ?? null,
           startTreeOid,
           archSnapshotId: receipt.archSnapshotId ?? node.archSnapshotId ?? epic.baseArchSnapshotId ?? null,
@@ -498,6 +505,84 @@ export class EpicDispatcher {
   }
 
   /**
+   * 结算前解析工作树绑定信息：
+   * 1) 优先命中进程内 `worktreeBindingsByRun`；
+   * 2) 进程重启后内存映射为空时，优先从持久化 `EpicNodeRun` 的 `repoRoot`/`worktreeId`/`worktreePath` 还原；
+   * 3) 向后兼容旧格式记录，结合 `wb/<id>` 分支前缀与受管工作树路径（或回退工作区根）确定性恢复绑定。
+   */
+  private resolveWorktreeBindingForSettlement(
+    epic: EpicRecord | null,
+    nodeId: string,
+    runId: string,
+    fallbackWorkspaceRoot?: string,
+  ): { repoRoot: string; worktreeId: string; worktreePath: string } | null {
+    const cached = this.worktreeBindingsByRun.get(runId);
+    if (cached) return cached;
+
+    const matchedNode = epic?.nodes.find(n => n.id === nodeId);
+    const matchedRun = matchedNode?.attempts?.find(a => a.runId === runId);
+
+    if (matchedRun?.repoRoot && matchedRun.worktreeId && matchedRun.worktreePath) {
+      return {
+        repoRoot: matchedRun.repoRoot,
+        worktreeId: matchedRun.worktreeId,
+        worktreePath: matchedRun.worktreePath,
+      };
+    }
+
+    if (matchedRun?.repoRoot && matchedRun.worktreeId) {
+      return {
+        repoRoot: matchedRun.repoRoot,
+        worktreeId: matchedRun.worktreeId,
+        worktreePath: resolve(matchedRun.repoRoot, '.workbench', 'local', 'worktrees', matchedRun.worktreeId),
+      };
+    }
+
+    const lineRef = matchedRun?.lineRef ?? matchedNode?.lineRef;
+    if (!lineRef || !lineRef.startsWith('wb/')) {
+      return null;
+    }
+
+    const worktreeId = lineRef.slice(3).trim();
+    if (!worktreeId || worktreeId === '.' || worktreeId === '..' || worktreeId.includes('/') || worktreeId.includes('\\')) {
+      return null;
+    }
+
+    const marker = `${sep}.workbench${sep}local${sep}worktrees${sep}${worktreeId}`;
+    const parseManagedPath = (candidate: string): { repoRoot: string; worktreeId: string; worktreePath: string } | null => {
+      const resolvedCandidate = resolve(candidate);
+      const idx = resolvedCandidate.lastIndexOf(marker);
+      if (idx < 0) return null;
+      const afterIdx = idx + marker.length;
+      if (afterIdx !== resolvedCandidate.length && resolvedCandidate[afterIdx] !== sep) {
+        return null;
+      }
+      const repoRoot = idx === 0 ? sep : resolvedCandidate.slice(0, idx);
+      const worktreePath = resolvedCandidate.slice(0, afterIdx);
+      return { repoRoot, worktreeId, worktreePath };
+    };
+
+    const persistedPath = matchedRun?.worktreePath ?? matchedNode?.workspaceRoot;
+    if (persistedPath) {
+      const parsed = parseManagedPath(persistedPath);
+      if (parsed) return parsed;
+    }
+
+    if (fallbackWorkspaceRoot) {
+      const parsedFallback = parseManagedPath(fallbackWorkspaceRoot);
+      if (parsedFallback) return parsedFallback;
+      const resolvedFallback = resolve(fallbackWorkspaceRoot);
+      return {
+        repoRoot: resolvedFallback,
+        worktreeId,
+        worktreePath: resolve(resolvedFallback, '.workbench', 'local', 'worktrees', worktreeId),
+      };
+    }
+
+    return null;
+  }
+
+  /**
    * 处理节点单轮执行与门禁结果：`passed` 时自动推进入队下游节点；`escalated` 时冻结当前分支等待人工决定。
    */
   async handleNodeOutcome(
@@ -517,11 +602,11 @@ export class EpicDispatcher {
   ): Promise<{ epic: EpicRecord; dispatchedNext: DispatchRunnableResult | null }> {
     const existingEpic = this.epics.getEpic(epicId);
     const matchedNode = existingEpic?.nodes.find(n => n.id === nodeId);
-    const binding = this.worktreeBindingsByRun.get(runId);
+    const binding = this.resolveWorktreeBindingForSettlement(existingEpic, nodeId, runId, input.workspaceRoot);
     const effectiveWorkspace = binding?.worktreePath ?? input.workspaceRoot ?? matchedNode?.workspaceRoot;
     const endTreeOid = input.endTreeOid !== undefined
       ? input.endTreeOid
-      : effectiveWorkspace
+      : effectiveWorkspace && existsSync(effectiveWorkspace)
         ? await this.captureTreeOid(effectiveWorkspace).catch(() => null)
         : undefined;
 
@@ -529,14 +614,27 @@ export class EpicDispatcher {
     let effectiveOutcome: EpicNodeRunOutcome = input.outcome;
     if (binding) {
       if (input.outcome === 'passed') {
-        const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
-        if (mergeRes.status === 'merged') {
-          await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
-          this.worktreeBindingsByRun.delete(runId);
+        if (existsSync(binding.worktreePath)) {
+          const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
+          if (mergeRes.status === 'merged') {
+            await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
+            this.worktreeBindingsByRun.delete(runId);
+          } else {
+            // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
+            effectiveOutcome = 'escalated';
+            mergeSummaryNote = `worktree merge ${mergeRes.status}: ${mergeRes.reason ?? mergeRes.conflictingPaths?.join(', ') ?? 'conflict'}`;
+          }
         } else {
-          // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
-          effectiveOutcome = 'escalated';
-          mergeSummaryNote = `worktree merge ${mergeRes.status}: ${mergeRes.reason ?? mergeRes.conflictingPaths?.join(', ') ?? 'conflict'}`;
+          // 工作树目录缺失时必须核验对应分支是否已合入或已不存在，严禁静默标记为 done。
+          const branchStatus = await this.worktreeManager.isBranchMergedOrAbsent(binding.repoRoot, binding.worktreeId);
+          if (!branchStatus.mergedOrAbsent) {
+            effectiveOutcome = 'escalated';
+            mergeSummaryNote = branchStatus.reason
+              ? `工作树缺失且分支尚未合入主干（${branchStatus.reason}）`
+              : '工作树缺失且分支尚未合入主干';
+          } else {
+            this.worktreeBindingsByRun.delete(runId);
+          }
         }
       } else if (input.outcome === 'cancelled') {
         await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});

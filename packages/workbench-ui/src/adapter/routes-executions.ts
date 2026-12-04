@@ -12,6 +12,7 @@ import type { CoreScope } from '../contracts/host-http.js';
 import type { QueryJobRef } from '../contracts/query-job.js';
 import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
 import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
+import type { ArchivedLinePageV1 } from '../contracts/work-line.js';
 import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
 import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
 import { projectActivityForEpic } from './project-activity.js';
@@ -108,13 +109,35 @@ export async function handleExecutionsRoute(
         return okReady({ section, items: [], nextCursor: null, sourceCursor: cursor });
       }
 
-      case 'lines/archived':
-        return okReady({
-          rows: [],
-          nextCursor: null,
-          sourceCursor: cursorFromIso(new Date().toISOString()),
-          withoutArchivedAt: { status: 'exact', value: 0 },
-        });
+      case 'lines/archived': {
+        const epics = ctx.listEpicsForWorkspace(ws);
+        const { archivedRows } = projectWorkLinesList(scope, epics, ctx.pinnedSessions, ctx.rolesEpic);
+        const pageInput = asRec(input.page);
+        // 每页条数默认 100，钳制在 1..200 之间
+        const rawLimit =
+          typeof pageInput.limit === 'number' && Number.isFinite(pageInput.limit)
+            ? Math.trunc(pageInput.limit)
+            : 100;
+        const limit = Math.min(Math.max(1, rawLimit), 200);
+        // 游标采用非负整数偏移字符串，非法游标按 0 容错处理
+        const rawCursor = asStr(pageInput.cursor);
+        const parsedOffset = /^\d+$/.test(rawCursor) ? Number.parseInt(rawCursor, 10) : 0;
+        const offset = Number.isSafeInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+        const rows = archivedRows.slice(offset, offset + limit);
+        const nextOffset = offset + rows.length;
+        const nextCursor = nextOffset < archivedRows.length ? String(nextOffset) : null;
+        // 外部历史会话归档索引尚未接入，按 ArchivedLinePageV1 契约返回 unavailable，不伪造 exact 0
+        const archivedPage: ArchivedLinePageV1 = {
+          rows,
+          nextCursor,
+          sourceCursor: cursorFromIso(new Date().toISOString()) as unknown as ArchivedLinePageV1['sourceCursor'],
+          withoutArchivedAt: {
+            status: 'unavailable',
+            reason: '仅投影当前仓库任务图已归档工作线，历史会话归档源尚未接入',
+          },
+        };
+        return okReady(archivedPage);
+      }
 
       case 'lines/pin': {
         const add = Array.isArray(input.add) ? input.add : [];

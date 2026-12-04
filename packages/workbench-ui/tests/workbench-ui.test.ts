@@ -1226,4 +1226,190 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     expect(dedupExport.value?.metrics.unknownCallCount).toBe(1);
     expect(dedupExport.value?.workspaceRoot).toBe(path.basename(repoDir));
   });
+
+  it('lines/archived 返回真实已归档工作线、支持分页翻页并真实标记 withoutArchivedAt 为 unavailable', async () => {
+    const repoDir = await initTempGitRepo();
+    cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+
+    const store = createStandaloneSqlStore(':memory:');
+    ensureWorkbenchSchema(store);
+    cleanups.push(async () => store.close());
+
+    const codeAnalysis = new CodeAnalysisService({ resolveCodeIndexStore: () => undefined });
+    const workbenchGraph = new WorkbenchGraphService({
+      store,
+      resolveCodeAnalysis: () => codeAnalysis,
+    });
+    const qualityGate = new QualityGateService({
+      store,
+      resolveCodeAnalysis: () => codeAnalysis,
+      resolveWorkbenchGraph: () => workbenchGraph,
+    });
+    let rolesEpic!: RolesEpicService;
+    const mockCtx = {
+      get: (k: string) => (k === 'workbenchGraph' ? workbenchGraph : undefined),
+      reflect: {
+        provide: (k: string, v: unknown) => {
+          if (k === 'rolesEpic') rolesEpic = v as RolesEpicService;
+        },
+      },
+      effect: (fn: () => void) => {
+        cleanups.push(async () => fn());
+        return () => undefined;
+      },
+      on: () => () => undefined,
+    };
+    applyRolesEpic(mockCtx as never, { defaultPlanOnly: true });
+
+    cleanups.push(() => workbenchGraph.close());
+    cleanups.push(async () => qualityGate.close());
+    cleanups.push(() => codeAnalysis.close());
+
+    const tOld = '2026-12-01T10:00:00.000Z';
+    const tNew = '2026-12-02T10:00:00.000Z';
+    rolesEpic.createEpic({
+      repoKey: repoDir,
+      title: '已归档工作线投影与分页验收',
+      mode: 'execute',
+      nodes: [
+        {
+          id: 'done-tie-b',
+          title: '同刻已完成任务 B',
+          assigneeRole: 'worker',
+          status: 'done',
+          sessionId: 'sess-arch-b',
+          attempts: [
+            {
+              runId: 'run-arch-b',
+              attempt: 1,
+              sessionId: 'sess-arch-b',
+              startedAt: '2026-12-01T09:00:00.000Z',
+              finishedAt: tOld,
+              status: 'passed',
+            },
+          ],
+        },
+        {
+          id: 'done-tie-a',
+          title: '同刻已完成任务 A（通过 lineRef 关联）',
+          assigneeRole: 'worker',
+          status: 'done',
+          lineRef: 'line-arch-a',
+          attempts: [
+            {
+              runId: 'run-arch-a',
+              attempt: 1,
+              startedAt: '2026-12-01T09:10:00.000Z',
+              finishedAt: tOld,
+              status: 'passed',
+            },
+          ],
+        },
+        {
+          id: 'done-latest',
+          title: '最新已完成任务',
+          assigneeRole: 'reviewer',
+          status: 'done',
+          sessionId: 'sess-arch-latest',
+          attempts: [
+            {
+              runId: 'run-arch-latest',
+              attempt: 1,
+              sessionId: 'sess-arch-latest',
+              startedAt: '2026-12-02T09:00:00.000Z',
+              finishedAt: tNew,
+              status: 'passed',
+            },
+          ],
+        },
+        {
+          id: 'active-node',
+          title: '仍在运行中的任务',
+          assigneeRole: 'worker',
+          status: 'active',
+          sessionId: 'sess-live-1',
+        },
+      ],
+    });
+
+    const srv = await startStandaloneWorkbenchServer({
+      workspaces: [{ projectId: 'proj-arch', workspaceId: 'main', root: repoDir }],
+      codeAnalysis,
+      workbenchGraph,
+      rolesEpic,
+      qualityGate,
+    });
+    cleanups.push(() => srv.close());
+
+    const origin = `http://127.0.0.1:${srv.port}`;
+    const scope = { projectId: 'proj-arch', workspaceId: 'main' };
+    const callPost = async <T>(route: string, input: unknown): Promise<{ status: string; value?: T }> => {
+      const r = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PLATFORM_TOKEN_HEADER]: srv.token },
+        body: JSON.stringify({ scope, input }),
+      });
+      return (await r.json()) as { status: string; value?: T };
+    };
+
+    // 1. lines/list 仅包含活跃线（不含已归档线），counts.archived 与真实已归档数量一致
+    const listRes = await callPost<{
+      rows: Array<{ key: { sessionId: string }; status: { bucket: string } }>;
+      counts: { archived: { status: string; value?: number } };
+    }>('lines/list', {});
+    expect(listRes.status).toBe('ready');
+    expect(listRes.value?.rows.some((r) => r.key.sessionId === 'sess-live-1')).toBe(true);
+    expect(listRes.value?.rows.every((r) => r.status.bucket !== 'archived')).toBe(true);
+    expect(listRes.value?.counts.archived.status).toBe('exact');
+    expect(listRes.value?.counts.archived.value).toBe(3);
+
+    // 2. lines/archived 返回全部已归档线（按 lastActivityAt 降序、同刻按 sessionId 升序），且不包含活跃线
+    const allArchivedRes = await callPost<{
+      rows: Array<{ key: { sessionId: string }; status: { bucket: string; archivedTag: string | null } }>;
+      nextCursor: string | null;
+      withoutArchivedAt: { status: string; reason?: string; value?: number };
+    }>('lines/archived', {});
+    expect(allArchivedRes.status).toBe('ready');
+    expect(allArchivedRes.value?.rows.map((r) => r.key.sessionId)).toEqual([
+      'sess-arch-latest',
+      'line-arch-a',
+      'sess-arch-b',
+    ]);
+    expect(allArchivedRes.value?.rows.every((r) => r.status.bucket === 'archived' && r.status.archivedTag === 'done')).toBe(true);
+    expect(allArchivedRes.value?.nextCursor).toBeNull();
+    expect(allArchivedRes.value?.withoutArchivedAt.status).toBe('unavailable');
+    expect(allArchivedRes.value?.withoutArchivedAt.value).toBeUndefined();
+    expect(allArchivedRes.value?.withoutArchivedAt.reason).toContain('尚未接入');
+
+    // 3. 验证 page: { limit: 1 } -> nextCursor 逐页翻页取回剩余项，以及非法游标容错按 0 处理
+    const page1 = await callPost<{
+      rows: Array<{ key: { sessionId: string } }>;
+      nextCursor: string | null;
+      withoutArchivedAt: { status: string };
+    }>('lines/archived', { page: { limit: 1 } });
+    expect(page1.value?.rows.map((r) => r.key.sessionId)).toEqual(['sess-arch-latest']);
+    expect(page1.value?.nextCursor).toBe('1');
+    expect(page1.value?.withoutArchivedAt.status).toBe('unavailable');
+
+    const page2 = await callPost<{
+      rows: Array<{ key: { sessionId: string } }>;
+      nextCursor: string | null;
+    }>('lines/archived', { page: { limit: 1, cursor: page1.value!.nextCursor } });
+    expect(page2.value?.rows.map((r) => r.key.sessionId)).toEqual(['line-arch-a']);
+    expect(page2.value?.nextCursor).toBe('2');
+
+    const page3 = await callPost<{
+      rows: Array<{ key: { sessionId: string } }>;
+      nextCursor: string | null;
+    }>('lines/archived', { page: { limit: 1, cursor: page2.value!.nextCursor } });
+    expect(page3.value?.rows.map((r) => r.key.sessionId)).toEqual(['sess-arch-b']);
+    expect(page3.value?.nextCursor).toBeNull();
+
+    const invalidCursorPage = await callPost<{
+      rows: Array<{ key: { sessionId: string } }>;
+      nextCursor: string | null;
+    }>('lines/archived', { page: { limit: 1, cursor: 'invalid-offset' } });
+    expect(invalidCursorPage.value?.rows.map((r) => r.key.sessionId)).toEqual(['sess-arch-latest']);
+    expect(invalidCursorPage.value?.nextCursor).toBe('1');
+  });
 });

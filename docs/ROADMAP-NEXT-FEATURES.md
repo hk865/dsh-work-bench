@@ -1,18 +1,26 @@
 # `dsh-workbench` 下一阶段演进路线图与 Swarm 协作设计（Next-Phase Roadmap）
 
-> 基线分支：`main`（commit `9991b1b`）  
-> 核心约束：**SQLite 严格维持 6 张表（`schema v3`）**；**严禁修改 `refs/` 目录源码**；**所有新增 TypeScript 代码与测试使用中文注释**；**所有 Node/pnpm 验证命令使用 Node 24（含 `node:sqlite`）**。
+> **相关文档**：[PRODUCT.md](PRODUCT.md)（产品原则与体验红线） · [ARCHITECTURE.md](ARCHITECTURE.md)（DSH 契约与扩展点） · [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)（双图技术设计全解）
+>
+> **基线状态**：`main`（已包含 M1–M5 落地及三项稳定性加固：`.eval-bench` A/B 单变量与 `cordis.patch.yml` Fail-Fast、Worktree 重启恢复 Fail-Closed、`lines/archived` 真实分页与 `unavailable` 语义）
+>
+> **核心约束**：**SQLite 严格维持 6 张表（`schema v3`）**；**严禁修改 `refs/` 目录源码**；**所有新增 TypeScript 代码与测试使用中文注释**；**所有 Node/pnpm 验证命令使用 Node 24（含 `node:sqlite`）**。
 
 ---
 
 ## 0. 全局架构原则：确定性代码层 vs LLM Agent 层
 
-经过 M1–M5 的落地与三路审查回归验证，`dsh-workbench` 确立如下分层红线，后续 4 个特性分支均严格遵守：
+经过 M1–M5 的落地与多轮审查加固，`dsh-workbench` 确立如下分层与低噪音节拍红线，后续 4 个特性分支均严格遵守：
 
 | 层次 | 承担主体 | 负责能力 | 禁止事项 |
 | :--- | :--- | :--- | :--- |
-| **确定性基础设施层** | TypeScript 服务 + Git / SQLite / Tree Probe | 零 Token 状态观测（`captureWorktreeTreeOid`、隔离临时对象库 diff-tree）、文件/导入拓扑图捕获、符号与声明签名提取、Worktree 隔离与冲突保护、严格 6 表存储、测试/构建/不变量门禁、Reviewer `.workbench/` 盲审隔离 | **严禁**编写脆弱的 shell 命令文本语法解析器；**严禁**在确定性层臆断语义是否失效 |
-| **模型推理层（Agent）** | Secretary / Advisor / Scribe / Worker / Reviewer | 语义笔记失效与改写判定、架构分层（1→2 层子模块与职责摘要）、跨 Worktree 接口变更的协同决策与定向纠偏、Eval 轨迹向可复用 Skill 规程的提炼 | **严禁**无节制全仓扫描与轮询唤醒；仅以紧凑事实卡/批次输入驱动按需介入 |
+| **确定性基础设施层** | TypeScript 服务 + Git / SQLite / Tree Probe | 零 Token 状态观测（`captureWorktreeTreeOid`、隔离临时对象库 diff-tree）、文件/导入拓扑图捕获、符号与声明签名提取、Worktree 隔离与重启合并保护、严格 6 表存储、测试/构建/不变量门禁、Reviewer `.workbench/` 四层盲审隔离 | **严禁**编写脆弱的 shell 命令文本语法解析器；**严禁**在确定性层臆断语义是否失效 |
+| **模型推理层（Agent）** | Secretary / Advisor / Scribe / Worker / Reviewer | 节点内 Worker 热上下文实时记录 `observed` 修改解释；Advisor 拆解 DAG、制定契约并在碰撞时受控下行纠偏；Scribe 在**阶段收口 / Pre-PR** 批处理核验语义笔记与深化模块结构；Secretary 仅在阶段切换做方案对齐；Reviewer 盲审源码 | **严禁**按每次改文件或每个小节点高频唤醒 Scribe/Secretary；**严禁**开放 Worker 间自由群聊或无节制全仓扫描 |
+
+### 三层低噪音语义维护节拍（红线约定）
+1. **零 Token 常驻记账**：确定性扫描仅维护 Suspect 漂移账本与跨 Worktree 导出符号碰撞状态，**不立刻拉起 LLM**。
+2. **节点内实时解释（直接复用 Worker 热上下文）**：Worker 改完代码时，由任务图节点规程引导其顺手用 `note_record` 补充所触达模块/接口的修改解释（默认 `trustState: 'observed'`），实现零额外会话启动开销的实时说明。
+3. **阶段收口批处理（按需唤醒 Scribe / Secretary）**：仅在 **Epic 阶段收口（Phase 完成 / `epic_completed`）、Pre-PR 门禁前置核验、或 Suspect/`observed` 积压超过阈值（及高优契约破坏）** 时，才将 `<= 16 KiB` 紧凑批次一次性交给 Scribe 核验转 `verified` 并整理模块结构；Secretary 仅在阶段告一段落、准备开启下一阶段时提供 2–3 个方向方案，不逐条审笔记。
 
 ### 既有 SQLite Schema（6 张逻辑表，红线不可突破）
 1. `workbench_knowledge_files` — `UNIQUE (repo_key, line_ref, path)`（多分支/多 worktree 叠加层复用 `line_ref`，**不增表**）
@@ -49,10 +57,10 @@
 2. **零 Token 跨 Worktree 碰撞雷达**：
    - 基于 `CodeAnalysisService.captureFileGraph` 与 `listFileExternalSymbols`，对比各活跃 Worktree 的已改文件路径、修改到的被外部引用导出符号（exported symbols）及 `claimPaths` 归属模块。
    - **确定性雷达事件**（不消耗模型 Token）：当检测到两个并发 Worktree 修改同一导出符号、同一接口边界文件或存在未声明跨模块边时，触发 `OverlayCollisionEvent`。
-3. **两类知识分层与事件驱动 Advisor 唤醒**：
-   - **共享契约笔记（Contract Notes，实时共享）**：`kind: 'contract'` / `note_record` 挂在 `workbench_epics.contracts_json` 或当前 Epic `line_ref`，通过 `RoleContextProvider` 实时投影到同一 Epic 下所有并发 Worker（不含 Reviewer），实现**代码物理隔离 + 语义契约共享**。
+3. **两类知识分层、受控通信与事件驱动 Advisor 纠偏**：
+   - **共享契约笔记（Contract Notes，实时共享）**：`kind: 'contract'` / `note_record` 挂在 `workbench_epics.contracts_json` 或当前 Epic `line_ref`，通过 `RoleContextProvider` 实时投影到同一 Epic 下所有并发 Worker（不含 Reviewer），实现**代码物理隔离 + 契约语义实时共享**（**禁止开放 Worker ↔ Worker 自由群聊**）。
    - **沉淀/经验笔记（结算入主线）**：节点完成并合入主分支后随目标代码一同进入主线 `.workbench/notes/`。
-   - **事件驱动 Advisor 介入（严禁轮询）**：仅在碰撞雷达触发 `boundary_changed` / `contract_changed` / `worktree_merge_conflict` 时唤醒 Advisor，并由 Advisor 调用既有 `interveneSafepoint` 对受影响的同级 Worker 定向注入 steer 指令。
+   - **受控下行纠偏与角色 Skill 协议**：Advisor 下行纠偏优先在现有 `epic_plan` 内扩展 `action: 'steer_node'`（复用 `interveneSafepoint`，**不增加工具数量，仍守住 `<= 10` 预算**）；仅在碰撞雷达触发 `boundary_changed` / `contract_changed` / `worktree_merge_conflict` 时唤醒 Advisor 定向 `steer` 受影响 Worker。相关契约升级与协同规程直接写进现有 Worker Skill 与 Advisor Skill（不单独拆分通信 Skill）。
 
 ### 2.3 核心接口与涉及文件
 - `packages/workbench-graph/src/`：
@@ -60,18 +68,19 @@
   - `service.ts`：暴露 Overlay 查询与清理方法；扩展 `ContextSlice` 支持 `shared_contracts`（仅非 Reviewer 角色切片）。
 - `packages/roles-epic/src/`：
   - `dispatcher.ts`：在 `dispatchRunnable` 与 `handleNodeOutcome` 间挂接 Worktree 碰撞雷达检查与 `OverlayCollisionEvent` 广播，连接冲突时触发 Advisor 边界协调。
+  - `tools.ts` & `role-skills.ts`：`epic_plan` 新增 `steer_node` 封装 `interveneSafepoint`；补充 Worker/Advisor 任务图协同规程。
   - `epic-service.ts`：维护 `workbench_epics.contracts_json` 读写与版本递进。
 - `packages/workbench-ui/src/`：
   - `adapter/project-architecture.ts`、`adapter/routes-architecture.ts`：在 `/workbench/architecture` 与 `goals/overlap-gates` 返回活跃 Worktree Overlay 叠加高亮与碰撞提示。
 
 ### 2.4 并行 Swarm Worker 切片建议
 - **Worker-A（Graph Overlay + 共享契约投影）**：负责 `packages/workbench-graph/src/overlay-ops.ts`、`context-projection.ts`、`service.ts` 及对应单测。
-- **Worker-B（Dispatcher 碰撞雷达与合并调度联动）**：负责 `packages/roles-epic/src/dispatcher.ts`、`epic-service.ts`、`worktree-manager.ts` 扩展及测试（遵循与 Worker-A 事先锁定的接口签名）。
+- **Worker-B（Dispatcher 碰撞雷达与 `steer_node` / Skill 规程）**：负责 `packages/roles-epic/src/dispatcher.ts`、`epic-service.ts`、`tools.ts`、`role-skills.ts`、`worktree-manager.ts` 扩展及测试（遵循与 Worker-A 事先锁定的接口签名）。
 - **Worker-C（UI Adapter Overlay 视图聚合）**：负责 `packages/workbench-ui/src/adapter/project-architecture.ts`、`routes-architecture.ts`、`routes-goals-tasks.ts`。
 - **Reviewer / Verifier（只读隔离审查与全量回归）**：核查 6 表红线、Reviewer 隔离零泄露与并发碰撞复现用例。
 
 ### 2.5 验收标准
-- 两个并发 Worktree 修改同一外部被引用导出符号时，确定性碰撞雷达 **100% 检出**并触发一次 `OverlayCollisionEvent`（非定时轮询）；Advisor 经 `interveneSafepoint` 仅向受影响 Worker 发送纠偏消息。
+- 两个并发 Worktree 修改同一外部被引用导出符号时，确定性碰撞雷达 **100% 检出**并触发一次 `OverlayCollisionEvent`（非定时轮询）；Advisor 经 `epic_plan(steer_node)` → `interveneSafepoint` 仅向受影响 Worker 发送纠偏消息。
 - 合并完成后，`wb/<id>` 的 Overlay 临时键被清理且无残留污染 `main` `.workbench/`；Reviewer 访问 `RoleContextProvider` / `graph_look` 依旧被完全阻断。
 
 ---
@@ -81,33 +90,40 @@
 ### 3.1 目标与核心问题
 当前 M2 知识漂移检测（`reconcile-ops.ts`）以整文件 `blobSha` 对比作为唯一依据：
 - 修改源码中一个注释或函数体内部两行不涉及导出签名的实现，也会将引用该文件的笔记全部标记为 `needs_verification`（假阳性漂移）。
-- 哪些笔记真正语义过期、哪些需要改写结论或归档，无法通过正则硬编码可靠判断，必须由 **Scribe Agent** 基于紧凑证据作出裁定。
+- 如果在每次文件修改或每个小节点结束时高频唤醒 Scribe 或 Secretary 逐条审查，会导致 Token 与延迟暴涨；且刚改完代码的 Worker 本身拥有最热的上下文。因此应采用 **“零 Token 常驻记账 + 节点内 Worker 热上下文顺手写 `observed` + 阶段收口/Pre-PR 时 Scribe 按 `<= 16 KiB` 批次一次整理”**。
 
-### 3.2 架构设计：符号指纹预筛 + 1-hop 传播 + Scribe 紧凑批裁定
-1. **第一阶段（确定性预筛 — 零 LLM Token）**：
+### 3.2 架构设计：符号指纹预筛 + 1-hop 记账 + 节点内解释 + 阶段收口 Scribe 批裁定
+1. **第一阶段（确定性常驻记账 — 零 LLM Token）**：
    - **符号/声明指纹（Symbol Digest）**：利用 `CodeAnalysisService.querySymbols` / `listFileExternalSymbols` 对笔记 `anchor` 与 `basisPaths` 提取声明级摘要（符号名、kind、一行签名、起止行哈希/AST 结构指纹）缓存入 `workbench_code_files.facts_json` 或笔记 `meta_json`。
-   - 若文件 `blobSha` 变化但相关声明签名集合完全一致，降级记录为轻量 `impl_only_changed`（可选静默刷新基线或低优先级），避免误报阻塞。
-   - **1-hop Import 传播**：当被依赖文件（exporter）的导出符号签名发生破坏性变更时，沿 `ProjectFileGraphV1` 仅向前/向后传播 **1 跳** 找出潜在受波及的相邻模块笔记作为**疑似漂移候选（Suspect Notes）**。
-2. **第二阶段（LLM 语义判定 — Scribe 批处理）**：
-   - **触发时机**：节点结算（`node_settled`）、工作区空闲窗口（`reconcileOnIdle`）或 Pre-PR 门禁前置核验。
-   - **紧凑上下文拼装**：按单次 `<= 16 KiB` 预算组装 `{ changedDiffSummary, symbolSignatureDelta, suspectNotes[] }` 批次，交由 Scribe Agent（使用既有 `note_record`、`graph_maintain(verify_note | archive_note)` 工具）逐条判定：
-     - 结论仍成立 → `verify_note` 刷新基线；
+   - 若文件 `blobSha` 变化但相关声明签名集合完全一致，降级记录为轻量 `impl_only_changed`，避免误报阻塞。
+   - **1-hop Import 传播**：当被依赖文件（exporter）的导出符号签名发生破坏性变更时，沿 `ProjectFileGraphV1` 仅向前/向后传播 **1 跳**，将本文件及直接依赖方命中的笔记登记进**疑似漂移账本（Suspect Notes）**，**仅记账不立刻拉起 LLM**。
+2. **节点内实时解释（直接复用 Worker 热上下文，零额外 Agent 启动）**：
+   - 在任务图节点 `acceptanceCriteria` 与 Worker Skill 中引导刚改完代码的 Worker 在节点收尾前顺手调用 `note_record`，针对本次触达的模块/接口补充修改说明或坑点更新（自动标注 `trustState: 'observed'`）。
+3. **第二阶段（阶段收口 / Pre-PR 按需唤醒 Scribe 批处理）**：
+   - **收紧触发时机（严禁高频逐条救火）**：**去掉**按单次源码改动、每个普通小节点 `node_settled` 或高频空闲轮询自动唤醒 Scribe 的触发；仅在以下收敛点按需拉起：
+     1. **阶段收口**：Epic Phase 完成或 `epic_completed`（开发告一段落、准备整理进入下一阶段）；
+     2. **Pre-PR 门禁前置核验**；
+     3. **积压/高危阈值命中**：Suspect 或未核验 `observed` 草稿超过阈值，或出现 P0/高优契约破坏。
+     - （Secretary 彻底不审核细粒度笔记，仅在阶段切换时帮人总结并给出下一阶段 2–3 个方向方案。）
+   - **紧凑上下文拼装**：按单次 `<= 16 KiB` 预算组装 `{ changedDiffSummary, symbolSignatureDelta, suspectNotes[], observedDrafts[] }` 批次，交由 Scribe Agent（使用既有 `note_record`、`graph_maintain(verify_note | archive_note | deepen_architecture)` 工具）一次性集中整理：
+     - 结论仍成立 → `verify_note` 刷新基线并将 `observed` 升级为 `verified`；
      - 契约/行为变化 → `note_record` 改写并建立 `supersedes` 链路；
-     - 符号或职责已消亡 → `archive_note`。
+     - 符号或职责已消亡 → `archive_note`；
+     - 模块边界膨胀 → 按需深化子模块，为下一阶段清地基。
 
 ### 3.3 核心接口与涉及文件
 - `packages/code-analysis/src/`：`symbol-query.ts` / `external-symbols.ts` 补充导出声明指纹生成函数 `computeSymbolSignatureMap`。
-- `packages/workbench-graph/src/`: `reconcile-ops.ts`、`note-helpers.ts`、`lint-ops.ts` 升级漂移判定与 1-hop 疑似筛选，新增 `buildScribeInvalidationBatch(workspaceRoot, opts)`。
-- `packages/roles-epic/src/`: `role-skills.ts`（更新 Scribe 规程引导批处理判定）与 `dispatcher.ts`（在 `node_settled` 时按需触发紧凑批裁定请求）。
+- `packages/workbench-graph/src/`: `reconcile-ops.ts`、`note-helpers.ts`、`lint-ops.ts` 升级漂移判定、Suspect 账本与 1-hop 疑似筛选，新增 `buildScribeInvalidationBatch(workspaceRoot, opts)`。
+- `packages/roles-epic/src/`: `role-skills.ts`（更新 Worker 节点内热上下文顺手记录 `observed` 规程 + Scribe 阶段收口批处理规程）与 `dispatcher.ts`（仅在阶段收口 / Pre-PR / 阈值命中时按需触发 Scribe 批次，不对普通小改动高频唤醒）。
 
 ### 3.4 并行 Swarm Worker 切片建议
 - **Worker-A（CodeAnalysis 符号指纹计算）**：`packages/code-analysis/src/` 添加 TS/Python 声明级签名稳定哈希与单测。
-- **Worker-B（Graph 1-hop 传播与疑似批次组装）**：`packages/workbench-graph/src/reconcile-ops.ts`、`lint-ops.ts`、`note-helpers.ts`。
-- **Worker-C（Scribe 工具/上下文与 Dispatcher 结算触发）**：`packages/roles-epic/src/` + `packages/workbench-ui/src/adapter/project-decisions.ts` 展示疑似批次来源。
+- **Worker-B（Graph 1-hop 传播、Suspect 账本与紧凑批次组装）**：`packages/workbench-graph/src/reconcile-ops.ts`、`lint-ops.ts`、`note-helpers.ts`。
+- **Worker-C（节点内 Worker Skill 自解释规程 + 阶段收口/Pre-PR 批次触发接线）**：`packages/roles-epic/src/` + `packages/workbench-ui/src/adapter/project-decisions.ts` 展示 Suspect/收口批次来源。
 
 ### 3.5 验收标准
-- 仅修改内部实现或注释（未改变导出签名）时，对应 `note` 不再错误升级为强阻塞失效。
-- 修改导出函数参数或重命名导出符号时，确定性预筛精确命中本文件笔记与 1-hop 直接依赖方笔记，生成的 Scribe 裁定批次体积严格 `<= 16 KiB`。
+- 仅修改内部实现或注释（未改变导出签名）时，对应 `note` 不再错误升级为强阻塞失效；普通小改动与单节点结束不额外唤醒 Scribe，仅零 Token 更新 Suspect 账本。
+- 修改导出函数参数或重命名导出符号时，确定性预筛精确命中本文件笔记与 1-hop 直接依赖方笔记；阶段收口 / Pre-PR 时生成的 Scribe 裁定批次体积严格 `<= 16 KiB` 并一次性完成核验与归档。
 
 ---
 

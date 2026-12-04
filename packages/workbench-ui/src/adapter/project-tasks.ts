@@ -536,15 +536,16 @@ function makeLineStatus(
 }
 
 /**
- * 将 `RolesEpicService` 的 5 个固定预设角色与活跃 Epic 节点工作线投影为 `WorkLineListV1`。
+ * 将 `RolesEpicService` 的 5 个固定预设角色与活跃/已归档 Epic 节点工作线投影为 `WorkLineListV1` 与 `archivedRows`。
  */
 export function projectWorkLinesList(
   scope: CoreScope,
   epics: readonly EpicRecord[],
   pinnedSessions: ReadonlySet<string>,
   rolesEpic?: RolesEpicService,
-): { list: WorkLineListV1; detailsBySessionId: Map<string, WorkLineDetailV1> } {
+): { list: WorkLineListV1; archivedRows: LineRowV1[]; detailsBySessionId: Map<string, WorkLineDetailV1> } {
   const rows: LineRowV1[] = [];
+  const archivedRows: LineRowV1[] = [];
   const detailsBySessionId = new Map<string, WorkLineDetailV1>();
   const nowIso = new Date().toISOString();
 
@@ -828,6 +829,8 @@ export function projectWorkLinesList(
       };
       if (bucket !== 'archived') {
         rows.push(row);
+      } else {
+        archivedRows.push(row);
       }
       detailsBySessionId.set(sid, {
         kind: 'line',
@@ -853,9 +856,32 @@ export function projectWorkLinesList(
     }
   }
 
+  // 已归档工作线按 lastActivityAt 降序、再按 sessionId 升序稳定排序，保证分页游标切片确定。
+  archivedRows.sort((a, b) => {
+    const timeA = Date.parse(a.lastActivityAt);
+    const timeB = Date.parse(b.lastActivityAt);
+    const validA = Number.isFinite(timeA);
+    const validB = Number.isFinite(timeB);
+    if (validA && validB && timeA !== timeB) {
+      return timeB - timeA;
+    }
+    if (validA !== validB) {
+      return validB ? 1 : -1;
+    }
+    if (a.lastActivityAt !== b.lastActivityAt) {
+      return a.lastActivityAt < b.lastActivityAt ? 1 : -1;
+    }
+    if (a.key.sessionId !== b.key.sessionId) {
+      return a.key.sessionId < b.key.sessionId ? -1 : 1;
+    }
+    return 0;
+  });
+
   const workingCount = rows.filter((r) => r.status.bucket === 'working').length;
   const standbyCount = rows.filter((r) => r.status.bucket === 'standby').length;
-  const archivedCount = Math.max(0, detailsBySessionId.size - rows.length);
+  // 当前工作台仅投影本仓库 Epic DAG 中的已完成节点工作线，counts.archived 与 lines/archived 列表保持一致，
+  // 确保前端 Rail 与 TaskMap 时间线（track-view.ts）在 0 条与 N 条时都能准确展示。
+  const archivedCount = archivedRows.length;
 
   return {
     list: {
@@ -877,6 +903,7 @@ export function projectWorkLinesList(
         to: cursorFromIso(nowIso) as unknown as WorkLineListV1['readWindow']['to'],
       },
     },
+    archivedRows,
     detailsBySessionId,
   };
 }

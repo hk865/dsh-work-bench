@@ -36,6 +36,12 @@ export interface EpicNodeRun {
   attempt: number;
   sessionId: string | null;
   lineRef?: string;
+  /** 隔离工作树所属主仓库根路径（持久化于 dag_json，用于进程重启后恢复合并/清理）。 */
+  repoRoot?: string;
+  /** 隔离工作树标识（持久化于 dag_json，对应分支 `wb/<worktreeId>`）。 */
+  worktreeId?: string;
+  /** 隔离工作树磁盘路径（持久化于 dag_json，用于重启后定位未提交变更与工作区状态）。 */
+  worktreePath?: string;
   commitOid?: string | null;
   startTreeOid?: string | null;
   endTreeOid?: string | null;
@@ -143,6 +149,12 @@ export interface StartNodeAttemptInput {
   ticketId?: string | null;
   lineRef?: string;
   workspaceRoot?: string;
+  /** 隔离工作树所属主仓库根路径（仅 worktree 隔离模式传入并持久化）。 */
+  repoRoot?: string;
+  /** 隔离工作树标识（仅 worktree 隔离模式传入并持久化）。 */
+  worktreeId?: string;
+  /** 隔离工作树磁盘路径（仅 worktree 隔离模式传入并持久化）。 */
+  worktreePath?: string;
   commitOid?: string | null;
   startTreeOid?: string | null;
   archSnapshotId?: string | null;
@@ -903,6 +915,9 @@ export class EpicDagService {
         const prevAttempts = node.attempts ?? [];
         const attempt = prevAttempts.length + 1;
         const lineRef = input.lineRef ?? node.lineRef ?? existing.lineRef;
+        const repoRoot = input.repoRoot?.trim() || undefined;
+        const worktreeId = input.worktreeId?.trim() || undefined;
+        const worktreePath = input.worktreePath?.trim() || undefined;
         const archSnapshotId =
           input.archSnapshotId !== undefined
             ? input.archSnapshotId
@@ -915,6 +930,9 @@ export class EpicDagService {
           attempt,
           sessionId: input.sessionId,
           ...(lineRef !== undefined ? { lineRef } : {}),
+          ...(repoRoot !== undefined ? { repoRoot } : {}),
+          ...(worktreeId !== undefined ? { worktreeId } : {}),
+          ...(worktreePath !== undefined ? { worktreePath } : {}),
           ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
           ...(input.startTreeOid !== undefined ? { startTreeOid: input.startTreeOid } : {}),
           ...(archSnapshotId !== undefined ? { archSnapshotId } : {}),

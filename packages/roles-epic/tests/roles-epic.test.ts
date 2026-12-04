@@ -1049,4 +1049,161 @@ describe('@dsh-workbench/roles-epic', () => {
       await rm(outsideFile, { force: true });
     }
   }, 20_000);
+
+  it('worktree 重启恢复：宿主重启后新 Dispatcher 仍可正常合入改动并清理工作树与 wb/* 分支', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-wt-restart-ok-'));
+    const db = new DatabaseSync(':memory:');
+    ensureWorkbenchSchema(wrapDatabaseSync(db));
+    const store = wrapDatabaseSync(db);
+    const execAsync = promisify(execFile);
+
+    try {
+      await execAsync('git', ['init'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+      await writeFile(join(tmpRepo, '.gitignore'), '.workbench/local/\n', 'utf8');
+      await writeFile(join(tmpRepo, 'base.ts'), 'export const base = 1;\n', 'utf8');
+      await execAsync('git', ['add', '.'], { cwd: tmpRepo });
+      await execAsync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+      const epics1 = new EpicDagService(store);
+      const epic = epics1.createEpic({
+        repoKey: tmpRepo,
+        title: '重启恢复正常合入 Epic',
+        mode: 'execute',
+        nodes: [{ id: 'n1', title: '在独立工作树修改文件', moduleId: 'core' }],
+      });
+      epics1.confirmEpic(epic.id);
+
+      // 使用 Dispatcher-1 在 worktree 模式下派发并修改/新建文件。
+      const dispatcher1 = new rolesEpicPlugin.EpicDispatcher(epics1, {
+        isolationMode: 'worktree',
+        launcher: {
+          launch: async req => {
+            await writeFile(join(req.workspaceRoot, 'base.ts'), 'export const base = 2;\n', 'utf8');
+            await writeFile(join(req.workspaceRoot, 'recovered.ts'), 'export const recovered = true;\n', 'utf8');
+            return { sessionId: 'sess-restart-ok', workspaceRoot: req.workspaceRoot, lineRef: req.lineRef };
+          },
+        },
+      });
+
+      const d1 = await dispatcher1.dispatchRunnable(epic.id, { workspaceRoot: tmpRepo });
+      expect(d1.status).toBe('dispatched');
+      expect(d1.launched).toHaveLength(1);
+      const launched = d1.launched[0]!;
+      expect(launched.worktreePath).toBeTruthy();
+      expect(launched.branchName).toMatch(/^wb\//);
+
+      // 验证持久化记录中已写入 repoRoot / worktreeId / worktreePath。
+      const persistedRun = epics1.getEpic(epic.id)?.nodes[0]?.attempts?.[0];
+      expect(persistedRun?.repoRoot).toBe(tmpRepo);
+      expect(persistedRun?.worktreeId).toBe(`${epic.id.slice(0, 8)}-n1`);
+      expect(persistedRun?.worktreePath).toBe(launched.worktreePath);
+
+      // 丢弃 Dispatcher-1，模拟宿主进程重启：共享同一 SQLite store 重建全新服务与空内存 Map。
+      const epics2 = new EpicDagService(store);
+      const wtMgr2 = new rolesEpicPlugin.GitWorktreeManager();
+      const dispatcher2 = new rolesEpicPlugin.EpicDispatcher(epics2, {
+        isolationMode: 'worktree',
+        worktreeManager: wtMgr2,
+      });
+
+      const settled = await dispatcher2.handleNodeOutcome(epic.id, 'n1', launched.runId, {
+        outcome: 'passed',
+      });
+
+      // 验证主仓已合入新增/修改的文件，worktree 目录与 wb/* 分支已清理，节点与 Epic 均进入 done。
+      const { existsSync } = await import('node:fs');
+      const { readFile } = await import('node:fs/promises');
+      expect(existsSync(join(tmpRepo, 'recovered.ts'))).toBe(true);
+      expect(await readFile(join(tmpRepo, 'base.ts'), 'utf8')).toBe('export const base = 2;\n');
+      expect(existsSync(launched.worktreePath!)).toBe(false);
+
+      const { stdout: branches } = await execAsync('git', ['branch', '--list', 'wb/*'], { cwd: tmpRepo });
+      expect(branches.trim()).toBe('');
+
+      expect(settled.epic.status).toBe('done');
+      expect(settled.epic.nodes.find(n => n.id === 'n1')?.status).toBe('done');
+    } finally {
+      db.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('worktree 重启恢复：工作树目录缺失但 wb/* 分支仍有未合并提交时必须 Fail-Closed 升级为 escalated/blocked', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-wt-restart-fc-'));
+    const db = new DatabaseSync(':memory:');
+    ensureWorkbenchSchema(wrapDatabaseSync(db));
+    const store = wrapDatabaseSync(db);
+    const execAsync = promisify(execFile);
+
+    try {
+      await execAsync('git', ['init'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+      await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+      await writeFile(join(tmpRepo, '.gitignore'), '.workbench/local/\n', 'utf8');
+      await writeFile(join(tmpRepo, 'base.ts'), 'export const base = 1;\n', 'utf8');
+      await execAsync('git', ['add', '.'], { cwd: tmpRepo });
+      await execAsync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+      const epics1 = new EpicDagService(store);
+      const epic = epics1.createEpic({
+        repoKey: tmpRepo,
+        title: '工作树缺失 Fail-Closed Epic',
+        mode: 'execute',
+        nodes: [{ id: 'n1', title: '提交到隔离分支后工作树丢失', moduleId: 'core' }],
+      });
+      epics1.confirmEpic(epic.id);
+
+      const dispatcher1 = new rolesEpicPlugin.EpicDispatcher(epics1, {
+        isolationMode: 'worktree',
+        launcher: {
+          launch: async req => {
+            await writeFile(join(req.workspaceRoot, 'unmerged.ts'), 'export const unmerged = true;\n', 'utf8');
+            await execAsync('git', ['add', 'unmerged.ts'], { cwd: req.workspaceRoot });
+            await execAsync('git', ['commit', '-m', 'unmerged worktree commit'], { cwd: req.workspaceRoot });
+            return { sessionId: 'sess-restart-fc', workspaceRoot: req.workspaceRoot, lineRef: req.lineRef };
+          },
+        },
+      });
+
+      const d1 = await dispatcher1.dispatchRunnable(epic.id, { workspaceRoot: tmpRepo });
+      expect(d1.status).toBe('dispatched');
+      const launched = d1.launched[0]!;
+      expect(launched.worktreePath).toBeTruthy();
+
+      // 手动删除 worktree 目录，保留未合入主干的 wb/* 分支提交。
+      await rm(launched.worktreePath!, { recursive: true, force: true });
+      const { existsSync } = await import('node:fs');
+      expect(existsSync(launched.worktreePath!)).toBe(false);
+
+      // 模拟宿主重启后的全新 Dispatcher 进行结算。
+      const epics2 = new EpicDagService(store);
+      const wtMgr2 = new rolesEpicPlugin.GitWorktreeManager();
+      const dispatcher2 = new rolesEpicPlugin.EpicDispatcher(epics2, {
+        isolationMode: 'worktree',
+        worktreeManager: wtMgr2,
+      });
+
+      const events: rolesEpicPlugin.EpicLifecycleEvent[] = [];
+      dispatcher2.onEvent(ev => events.push(ev));
+
+      const settled = await dispatcher2.handleNodeOutcome(epic.id, 'n1', launched.runId, {
+        outcome: 'passed',
+      });
+
+      // 严禁静默标为 done，必须升级为 escalated（节点变为 blocked），并附带明确失败摘要。
+      const node = settled.epic.nodes.find(n => n.id === 'n1')!;
+      const run = node.attempts?.find(a => a.runId === launched.runId)!;
+      expect(settled.epic.status).not.toBe('done');
+      expect(node.status).toBe('blocked');
+      expect(run.status).toBe('escalated');
+      expect(run.summary).toContain('工作树缺失且分支尚未合入主干');
+      expect(existsSync(join(tmpRepo, 'unmerged.ts'))).toBe(false);
+      expect(events.some(e => e.type === 'node_escalated')).toBe(true);
+    } finally {
+      db.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
