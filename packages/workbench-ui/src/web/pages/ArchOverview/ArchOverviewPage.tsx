@@ -100,13 +100,7 @@ export function ArchOverviewPage() {
     const words = s.q.trim();
     if (words === '') { setNeedle(''); return undefined; }
     const timer = setTimeout(() => setNeedle(words), SEARCH_PAUSE_MS);
-    const openArchFile = useCallback((filePath: string) => {
-    if (!ctx || !nav) return;
-    const hit = Object.values(ctx.map.repo.byId).find((node) => node.kind === 'file' && node.path === filePath);
-    if (hit) nav.show(hit.id)();
-  }, [ctx, nav]);
-
-  return () => clearTimeout(timer);
+    return () => clearTimeout(timer);
   }, [s.q]);
   /* the selected file or module reads its note */
   const nextAnchor = ready ? anchorOf(ready.map, s.asel) : null;

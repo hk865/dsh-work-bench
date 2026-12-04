@@ -1779,7 +1779,13 @@ export function adaptDecide(source: DecideSource, ui: DecideUi): DecideData {
       ? source.proposalFiles?.[card.cardKey] : undefined;
     const firstFile = proposalFiles ? proposalFileFactsOf(proposalFiles, source.workspaceNames ?? {})
       .flatMap((fact) => (fact.files ?? []).map((file) => ({ word: fact.k, path: file.path })))[0] : undefined;
-    const label = conflict ? conflictTitleOf(goalOf(ordered[1]), goalOf(ordered[0]))
+    const firstObjLabel = Array.isArray(card.objects)
+      ? asText(asRecord(card.objects[0]).label)
+      : '';
+    const isUnknownReview = card.cardKey.startsWith('unknown-review:');
+    const label = conflict
+      ? (ordered.length >= 2 ? conflictTitleOf(goalOf(ordered[1]), goalOf(ordered[0])) : '并发声明路径重叠')
+      : isUnknownReview ? '复核未知副作用'
       : cause !== null ? goalCauseSentenceOf(cause, graph as TaskGraph | null) || '需要你决定'
         : card.source.kind === 'candidate' ? candidateLineOf(card, source.candidates?.[card.cardKey])
           : release !== undefined ? asked(release.action === 'stop' ? '叫停' : '派活', triple?.taskId ?? '')
@@ -1793,6 +1799,7 @@ export function adaptDecide(source: DecideSource, ui: DecideUi): DecideData {
        release's reason, a rerun request's reason) */
     const why = conflict && files.length > 0
       ? '都要改 ' + files[0]!.path + (files.length > 1 ? ' 等 ' + String(files.length) + ' 个文件' : '')
+      : isUnknownReview ? firstObjLabel
       : cause !== null ? failureWhyOf(taskRow) : release?.reason ?? rerunLineOf(card, '原因：');
     if (cause?.code === 'change_pending') pendingOn.set(card.cardKey, asText(asRecord(pinsFor(card, 'PlanProposal')[0]?.ref).proposalId));
     if (cause !== null) causeCode.set(card.cardKey, asText(cause.code));

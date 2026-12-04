@@ -7,8 +7,9 @@
  * 输出结构化 Eval 指标与可读可写规则衍生 Skill 候选。
  */
 import { execFile } from 'node:child_process';
+import * as path from 'node:path';
 import { promisify } from 'node:util';
-import type { CodeAnalysisService, FileAccessEvent } from '@dsh-workbench/code-analysis';
+import { getWorkspaceProbeGitEnv, type CodeAnalysisService, type FileAccessEvent } from '@dsh-workbench/code-analysis';
 import type {
   QualityGateService,
   UnknownCallReviewRecord,
@@ -112,7 +113,7 @@ export interface ExportEpicEvalDeps {
   qualityGate?: QualityGateService;
   codeAnalysis?: CodeAnalysisService;
   workbenchGraph?: WorkbenchGraphService;
-  getRunSteps?: (runId: string, workspaceRoot?: string) => RunStepV1[];
+  getRunSteps?: (runId: string, workspaceRoot?: string, sessionId?: string) => RunStepV1[];
 }
 
 export interface ExportEpicEvalInput {
@@ -162,7 +163,7 @@ async function computeGitNumstat(
     const { stdout } = await execFileAsync(
       'git',
       ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', workspaceRoot, 'diff', '--numstat', '-z', startTreeOid, endTreeOid],
-      { timeout: 10_000, encoding: 'utf8' },
+      { timeout: 10_000, encoding: 'utf8', env: getWorkspaceProbeGitEnv(workspaceRoot) },
     );
     const out: EvalDiffFileStat[] = [];
     for (const entry of stdout.split('\0')) {
@@ -202,12 +203,13 @@ export async function exportEpicEvalBundle(
   const projectId = input.projectId ?? 'default';
 
   const overlapGates = deps.rolesEpic?.listOverlapGates?.(epic.id, input.workspaceRoot) ?? [];
-  const rawAccessTrace = deps.codeAnalysis?.getAccessTrace(input.workspaceRoot) ?? [];
-  const accessTrace = redactUnknown(rawAccessTrace, redact);
+  const rawWorkspaceTrace = deps.codeAnalysis?.getAccessTrace(input.workspaceRoot) ?? [];
 
   const attempts: EvalAttemptTrajectory[] = [];
   const timelineRaw: Array<Omit<EvalTrajectoryEvent, 'seq'>> = [];
   const seenFiles = new Set<string>();
+  const countedRoundIds = new Set<string>();
+  const countedReviewIds = new Set<string>();
   let totalAddedLines = 0;
   let totalDeletedLines = 0;
   let autoReworkCapHitCount = 0;
@@ -216,6 +218,8 @@ export async function exportEpicEvalBundle(
   let nodesWithAttempts = 0;
   let nodesFirstPass = 0;
   let totalRoundsCount = 0;
+  let minAttemptStartMs = Infinity;
+  let maxAttemptEndMs = -Infinity;
 
   for (const node of epic.nodes) {
     const nodeAttempts = node.attempts ?? [];
@@ -226,56 +230,89 @@ export async function exportEpicEvalBundle(
       }
     }
 
-    for (const run of nodeAttempts) {
+    // 每个节点仅查询并计数一次验证链与未知副作用复核，避免多 attempt 重复统计与重复进入时间线。
+    const ticketId = node.ticketId ?? `${epic.id.slice(0, 12)}-${node.id}`;
+    const nodeChainAll = deps.qualityGate?.listVerificationChain({
+      ticketId,
+      repoKey: epic.repoKey,
+      epicId: epic.id,
+      nodeId: node.id,
+      workspaceRoot: input.workspaceRoot,
+    })?.rounds ?? [];
+    const nodeChain = nodeChainAll.filter(r => {
+      if (countedRoundIds.has(r.runId)) return false;
+      countedRoundIds.add(r.runId);
+      return true;
+    });
+
+    const nodeUnknownAll = deps.qualityGate?.listUnknownCallReviews({
+      ticketId,
+      workspaceRoot: input.workspaceRoot,
+    }) ?? [];
+    const nodeUnknown = nodeUnknownAll.filter(r => {
+      if (countedReviewIds.has(r.runId)) return false;
+      countedReviewIds.add(r.runId);
+      return true;
+    });
+
+    totalRoundsCount += nodeChain.length;
+    unknownCallCount += nodeUnknown.length;
+
+    for (const round of nodeChain) {
+      if (round.stopReason === 'auto_rework_cap_reached') {
+        autoReworkCapHitCount += 1;
+      }
+      timelineRaw.push({
+        ts: round.createdAt,
+        track: 'control',
+        kind: 'verification_round',
+        nodeId: node.id,
+        runId: round.runId,
+        detail: redactUnknown(
+          {
+            ordinal: round.ordinal,
+            verdict: round.verdict,
+            k3Effects: round.k3Effects,
+            stopReason: round.stopReason,
+          },
+          redact,
+        ),
+      });
+    }
+
+    const linkedGateRunIds = new Set(nodeAttempts.map(a => a.gateRunId).filter((id): id is string => Boolean(id)));
+    const unlinkedChain = nodeChain.filter(r => !linkedGateRunIds.has(r.runId));
+    const unlinkedReviews = nodeUnknown.filter(r => !linkedGateRunIds.has(r.runId));
+
+    for (let idx = 0; idx < nodeAttempts.length; idx += 1) {
+      const run = nodeAttempts[idx]!;
+      const startMs = Date.parse(run.startedAt);
+      if (Number.isFinite(startMs)) minAttemptStartMs = Math.min(minAttemptStartMs, startMs);
+      const endMs = run.finishedAt ? Date.parse(run.finishedAt) : startMs;
+      if (Number.isFinite(endMs)) maxAttemptEndMs = Math.max(maxAttemptEndMs, endMs);
+
       const startOid = run.startTreeOid ?? null;
       const endOid = run.endTreeOid ?? null;
-      const diffFiles = await computeGitNumstat(input.workspaceRoot, startOid, endOid);
+      const runRoot = node.workspaceRoot ?? input.workspaceRoot;
+      const diffFiles = redactUnknown(await computeGitNumstat(runRoot, startOid, endOid), redact);
       for (const df of diffFiles) {
         seenFiles.add(df.path);
         totalAddedLines += df.added;
         totalDeletedLines += df.deleted;
       }
 
-      const rawSteps = deps.getRunSteps?.(run.runId, input.workspaceRoot) ?? [];
+      const rawSteps = deps.getRunSteps?.(run.runId, runRoot, run.sessionId ?? undefined) ?? [];
       const steps = redactUnknown(rawSteps, redact);
 
-      const ticketId = node.ticketId ?? `${epic.id.slice(0, 12)}-${node.id}`;
-      const chain = deps.qualityGate?.listVerificationChain({
-        ticketId,
-        repoKey: epic.repoKey,
-        epicId: epic.id,
-        nodeId: node.id,
-        workspaceRoot: input.workspaceRoot,
-      })?.rounds ?? [];
-
-      const unknownReviews = deps.qualityGate?.listUnknownCallReviews({
-        ticketId,
-        workspaceRoot: input.workspaceRoot,
-      }) ?? [];
-      unknownCallCount += unknownReviews.length;
-
-      totalRoundsCount += chain.length;
-      for (const round of chain) {
-        if (round.stopReason === 'auto_rework_cap_reached') {
-          autoReworkCapHitCount += 1;
-        }
-        timelineRaw.push({
-          ts: round.createdAt,
-          track: 'control',
-          kind: 'verification_round',
-          nodeId: node.id,
-          runId: round.runId,
-          detail: redactUnknown(
-            {
-              ordinal: round.ordinal,
-              verdict: round.verdict,
-              k3Effects: round.k3Effects,
-              stopReason: round.stopReason,
-            },
-            redact,
-          ),
-        });
-      }
+      const isLastAttempt = idx === nodeAttempts.length - 1;
+      const attemptRounds = [
+        ...nodeChain.filter(r => run.gateRunId && r.runId === run.gateRunId),
+        ...(isLastAttempt ? unlinkedChain : []),
+      ];
+      const attemptReviews = [
+        ...nodeUnknown.filter(r => run.gateRunId && r.runId === run.gateRunId),
+        ...(isLastAttempt ? unlinkedReviews : []),
+      ];
 
       timelineRaw.push({
         ts: run.startedAt,
@@ -313,7 +350,7 @@ export async function exportEpicEvalBundle(
 
       attempts.push({
         nodeId: node.id,
-        nodeTitle: node.title,
+        nodeTitle: redact ? redactSecretText(node.title) : node.title,
         ...(node.moduleId ? { moduleId: node.moduleId } : {}),
         runId: run.runId,
         attempt: run.attempt,
@@ -325,12 +362,23 @@ export async function exportEpicEvalBundle(
         endTreeOid: endOid,
         diffFiles,
         steps,
-        verificationRounds: redactUnknown(chain, redact),
-        unknownReviews: redactUnknown(unknownReviews, redact),
+        verificationRounds: redactUnknown(attemptRounds, redact),
+        unknownReviews: redactUnknown(attemptReviews, redact),
         ...(run.summary !== undefined ? { summary: redact ? redactSecretText(run.summary) : run.summary } : {}),
       });
     }
   }
+
+  // 当 Epic 存在明确执行窗口时按时间窗过滤读写轨迹，避免同一工作区内其他 Epic 的历史活动混入导出。
+  const windowedTrace =
+    Number.isFinite(minAttemptStartMs) && Number.isFinite(maxAttemptEndMs)
+      ? rawWorkspaceTrace.filter(ev => {
+          const evMs = Date.parse(ev.ts);
+          if (!Number.isFinite(evMs)) return true;
+          return evMs >= minAttemptStartMs - 1000 && evMs <= maxAttemptEndMs + 1000;
+        })
+      : rawWorkspaceTrace;
+  const accessTrace = redactUnknown(windowedTrace, redact);
 
   for (const ev of accessTrace) {
     timelineRaw.push({
@@ -427,11 +475,15 @@ export async function exportEpicEvalBundle(
     });
   }
 
+  const safeWorkspaceRoot = redact
+    ? (path.basename(path.resolve(input.workspaceRoot)) || '<workspace>')
+    : input.workspaceRoot;
+
   return {
     version: 1,
     exportedAt: new Date().toISOString(),
     projectId,
-    workspaceRoot: input.workspaceRoot,
+    workspaceRoot: safeWorkspaceRoot,
     epic: {
       id: epic.id,
       title: redact ? redactSecretText(epic.title) : epic.title,
@@ -446,7 +498,7 @@ export async function exportEpicEvalBundle(
     accessTrace,
     architectureDiff: redactUnknown(architectureDiff, redact),
     timeline,
-    skillCandidates,
+    skillCandidates: redactUnknown(skillCandidates, redact),
   };
 }
 

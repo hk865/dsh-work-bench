@@ -181,6 +181,10 @@ export class EpicDispatcher {
   private readonly captureTreeOid: (workspaceRoot: string) => Promise<string | null>;
   private readonly worktreeManager: GitWorktreeManager;
   private readonly overlapGates = new Map<string, OverlapGateRecord[]>();
+  // 进程内原子认领集合（key: `${epicId}\0${nodeId}`），在首个 await 前占位避免并发重复派发。
+  private readonly claimedNodeKeys = new Set<string>();
+  // 记录通过 worktree 模式派发的 runId 对应的主仓根、工作树路径与 ID，供结算期自动合并/清理。
+  private readonly worktreeBindingsByRun = new Map<string, { repoRoot: string; worktreeId: string; worktreePath: string }>();
 
   constructor(
     private readonly epics: EpicDagService,
@@ -323,8 +327,18 @@ export class EpicDispatcher {
     }
 
     const activeNodes = epic.nodes.filter(n => n.status === 'active');
-    const availableSlots = Math.max(0, this.maxConcurrency - activeNodes.length);
-    const candidates = this.epics.getRunnableNodes(epicId);
+    const claimedPrefix = `${epicId}\0`;
+    let inFlightClaimedCount = 0;
+    const claimedNodesForEpic: EpicDagNode[] = [];
+    for (const key of this.claimedNodeKeys) {
+      if (!key.startsWith(claimedPrefix)) continue;
+      inFlightClaimedCount += 1;
+      const nid = key.slice(claimedPrefix.length);
+      const found = epic.nodes.find(n => n.id === nid);
+      if (found) claimedNodesForEpic.push({ ...found, status: 'active' });
+    }
+    const availableSlots = Math.max(0, this.maxConcurrency - activeNodes.length - inFlightClaimedCount);
+    const candidates = this.epics.getRunnableNodes(epicId).filter(n => !this.claimedNodeKeys.has(`${claimedPrefix}${n.id}`));
     if (availableSlots === 0 || candidates.length === 0) {
       return { status: 'idle', epicId, launched: [] };
     }
@@ -339,38 +353,18 @@ export class EpicDispatcher {
     }
 
     const effectiveIsolation = opts.isolationMode ?? this.isolationMode;
-    const runningGroup = [...activeNodes];
-    const launched: DispatchRunnableResult['launched'] = [];
+    const runningGroup = [...activeNodes, ...claimedNodesForEpic];
+    const reserved: Array<{ node: EpicDagNode; claimKey: string; baseWorkspaceRoot: string; ticketId: string }> = [];
     let overlapSkipped = false;
 
+    // 在首个 await 前同步完成冲突检查与原子认领，防止并发调用 dispatchRunnable 重复启动同一节点。
     for (const node of candidates) {
-      if (launched.length >= availableSlots) break;
-      const ticketId = node.ticketId ?? `${epic.id.slice(0, 12)}-${node.id}`;
+      if (reserved.length >= availableSlots) break;
+      const claimKey = `${claimedPrefix}${node.id}`;
+      if (this.claimedNodeKeys.has(claimKey)) continue;
       const baseWorkspaceRoot = node.workspaceRoot ?? opts.workspaceRoot ?? process.cwd();
-      let workspaceRoot = baseWorkspaceRoot;
-      let lineRef = node.lineRef ?? epic.lineRef;
-      let allocatedWorktreePath: string | undefined;
-      let allocatedBranchName: string | undefined;
-
       const conflicts = claimConflictNodeIds(node, runningGroup);
-      if (effectiveIsolation === 'worktree') {
-        try {
-          const lease = await this.worktreeManager.ensureWorktree(
-            baseWorkspaceRoot,
-            `${epic.id.slice(0, 8)}-${node.id}`,
-          );
-          workspaceRoot = lease.worktreePath;
-          lineRef = lease.branchName;
-          allocatedWorktreePath = lease.worktreePath;
-          allocatedBranchName = lease.branchName;
-        } catch {
-          if (conflicts.length > 0) {
-            this.recordOverlapConflict(epic.id, node.id, conflicts, baseWorkspaceRoot);
-            overlapSkipped = true;
-            continue;
-          }
-        }
-      } else if (conflicts.length > 0) {
+      if (effectiveIsolation !== 'worktree' && conflicts.length > 0) {
         const gates = this.listOverlapGates(epic.id, baseWorkspaceRoot);
         const released = gates.some(g => g.candidateNodeId === node.id && g.status === 'released');
         if (!released) {
@@ -379,57 +373,127 @@ export class EpicDispatcher {
           continue;
         }
       }
-
-      const baseReq = {
-        epicId: epic.id,
-        epicTitle: epic.title,
-        node,
-        ticketId,
-        workspaceRoot,
-        ...(lineRef ? { lineRef } : {}),
-        ...(epic.baseCommitOid !== undefined ? { baseCommitOid: epic.baseCommitOid } : {}),
-        ...(epic.baseArchSnapshotId !== undefined ? { baseArchSnapshotId: epic.baseArchSnapshotId } : {}),
-      };
-      const startTreeOid = await this.captureTreeOid(workspaceRoot).catch(() => null);
-      const receipt = await this.launcher.launch(
-        {
-          ...baseReq,
-          prompt: buildWorkerTaskPrompt(baseReq),
-        },
-        opts.signal,
-      );
-      const started = this.epics.recordNodeAttemptStart(epic.id, node.id, {
-        sessionId: receipt.sessionId,
-        ticketId,
-        lineRef: receipt.lineRef ?? lineRef,
-        workspaceRoot: receipt.workspaceRoot ?? workspaceRoot,
-        commitOid: receipt.commitOid ?? epic.baseCommitOid ?? null,
-        startTreeOid,
-        archSnapshotId: receipt.archSnapshotId ?? node.archSnapshotId ?? epic.baseArchSnapshotId ?? null,
-      });
-
+      this.claimedNodeKeys.add(claimKey);
       runningGroup.push({ ...node, status: 'active' });
-      launched.push({
-        nodeId: node.id,
-        runId: started.run.runId,
-        sessionId: started.run.sessionId,
-        ticketId,
-        ...(allocatedWorktreePath ? { worktreePath: allocatedWorktreePath } : {}),
-        ...(allocatedBranchName ? { branchName: allocatedBranchName } : {}),
+      reserved.push({
+        node,
+        claimKey,
+        baseWorkspaceRoot,
+        ticketId: node.ticketId ?? `${epic.id.slice(0, 12)}-${node.id}`,
       });
-      this.emitEvent({
-        type: 'node_dispatched',
-        epicId: epic.id,
-        nodeId: node.id,
-        run: started.run,
-      });
+    }
+
+    if (reserved.length === 0) {
+      return {
+        status: overlapSkipped ? 'blocked_by_overlap' : 'idle',
+        epicId,
+        launched: [],
+        ...(overlapSkipped ? { skippedReason: 'candidate nodes overlap active modules/paths' } : {}),
+      };
+    }
+
+    const launched: DispatchRunnableResult['launched'] = [];
+    let worktreeFailureReason: string | undefined;
+
+    for (const item of reserved) {
+      const { node, claimKey, baseWorkspaceRoot, ticketId } = item;
+      let workspaceRoot = baseWorkspaceRoot;
+      let lineRef = node.lineRef ?? epic.lineRef;
+      let allocatedWorktreeId: string | undefined;
+      let allocatedWorktreePath: string | undefined;
+      let allocatedBranchName: string | undefined;
+      let worktreePreexisted = false;
+
+      try {
+        if (effectiveIsolation === 'worktree') {
+          const wtId = `${epic.id.slice(0, 8)}-${node.id}`;
+          worktreePreexisted = this.worktreeManager.getLease(wtId, baseWorkspaceRoot) !== null;
+          try {
+            const lease = await this.worktreeManager.ensureWorktree(baseWorkspaceRoot, wtId);
+            allocatedWorktreeId = wtId;
+            workspaceRoot = lease.worktreePath;
+            lineRef = lease.branchName;
+            allocatedWorktreePath = lease.worktreePath;
+            allocatedBranchName = lease.branchName;
+          } catch (error) {
+            // 显式 worktree 隔离模式下创建失败不得静默回退到共享工作区，跳过该节点并保留错误信息。
+            worktreeFailureReason = error instanceof Error ? error.message : String(error);
+            overlapSkipped = true;
+            continue;
+          }
+        }
+
+        const baseReq = {
+          epicId: epic.id,
+          epicTitle: epic.title,
+          node,
+          ticketId,
+          workspaceRoot,
+          ...(lineRef ? { lineRef } : {}),
+          ...(epic.baseCommitOid !== undefined ? { baseCommitOid: epic.baseCommitOid } : {}),
+          ...(epic.baseArchSnapshotId !== undefined ? { baseArchSnapshotId: epic.baseArchSnapshotId } : {}),
+        };
+        const startTreeOid = await this.captureTreeOid(workspaceRoot).catch(() => null);
+        let receipt: WorkerLaunchReceipt;
+        try {
+          receipt = await this.launcher.launch(
+            {
+              ...baseReq,
+              prompt: buildWorkerTaskPrompt(baseReq),
+            },
+            opts.signal,
+          );
+        } catch (launchError) {
+          if (allocatedWorktreeId && !worktreePreexisted) {
+            await this.worktreeManager.removeWorktree(baseWorkspaceRoot, allocatedWorktreeId, { deleteBranch: true }).catch(() => {});
+          }
+          throw launchError;
+        }
+
+        const started = this.epics.recordNodeAttemptStart(epic.id, node.id, {
+          sessionId: receipt.sessionId,
+          ticketId,
+          lineRef: receipt.lineRef ?? lineRef,
+          workspaceRoot: receipt.workspaceRoot ?? workspaceRoot,
+          commitOid: receipt.commitOid ?? epic.baseCommitOid ?? null,
+          startTreeOid,
+          archSnapshotId: receipt.archSnapshotId ?? node.archSnapshotId ?? epic.baseArchSnapshotId ?? null,
+        });
+
+        if (allocatedWorktreeId && allocatedWorktreePath) {
+          this.worktreeBindingsByRun.set(started.run.runId, {
+            repoRoot: baseWorkspaceRoot,
+            worktreeId: allocatedWorktreeId,
+            worktreePath: allocatedWorktreePath,
+          });
+        }
+
+        launched.push({
+          nodeId: node.id,
+          runId: started.run.runId,
+          sessionId: started.run.sessionId,
+          ticketId,
+          ...(allocatedWorktreePath ? { worktreePath: allocatedWorktreePath } : {}),
+          ...(allocatedBranchName ? { branchName: allocatedBranchName } : {}),
+        });
+        this.emitEvent({
+          type: 'node_dispatched',
+          epicId: epic.id,
+          nodeId: node.id,
+          run: started.run,
+        });
+      } finally {
+        this.claimedNodeKeys.delete(claimKey);
+      }
     }
 
     return {
       status: launched.length > 0 ? 'dispatched' : overlapSkipped ? 'blocked_by_overlap' : 'idle',
       epicId,
       launched,
-      ...(launched.length === 0 && overlapSkipped ? { skippedReason: 'candidate nodes overlap active modules/paths' } : {}),
+      ...(launched.length === 0 && overlapSkipped
+        ? { skippedReason: worktreeFailureReason ? `worktree isolation failed: ${worktreeFailureReason}` : 'candidate nodes overlap active modules/paths' }
+        : {}),
     };
   }
 
@@ -453,20 +517,44 @@ export class EpicDispatcher {
   ): Promise<{ epic: EpicRecord; dispatchedNext: DispatchRunnableResult | null }> {
     const existingEpic = this.epics.getEpic(epicId);
     const matchedNode = existingEpic?.nodes.find(n => n.id === nodeId);
-    const effectiveWorkspace = input.workspaceRoot ?? matchedNode?.workspaceRoot;
+    const binding = this.worktreeBindingsByRun.get(runId);
+    const effectiveWorkspace = binding?.worktreePath ?? input.workspaceRoot ?? matchedNode?.workspaceRoot;
     const endTreeOid = input.endTreeOid !== undefined
       ? input.endTreeOid
       : effectiveWorkspace
         ? await this.captureTreeOid(effectiveWorkspace).catch(() => null)
         : undefined;
 
+    let mergeSummaryNote: string | undefined;
+    let effectiveOutcome: EpicNodeRunOutcome = input.outcome;
+    if (binding) {
+      if (input.outcome === 'passed') {
+        const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
+        if (mergeRes.status === 'merged') {
+          await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
+          this.worktreeBindingsByRun.delete(runId);
+        } else {
+          // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
+          effectiveOutcome = 'escalated';
+          mergeSummaryNote = `worktree merge ${mergeRes.status}: ${mergeRes.reason ?? mergeRes.conflictingPaths?.join(', ') ?? 'conflict'}`;
+        }
+      } else if (input.outcome === 'cancelled') {
+        await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
+        this.worktreeBindingsByRun.delete(runId);
+      }
+    }
+
+    const summary = mergeSummaryNote
+      ? [input.summary, mergeSummaryNote].filter(Boolean).join('\n')
+      : input.summary;
+
     const updated = this.epics.recordNodeAttemptFinish(epicId, nodeId, runId, {
-      outcome: input.outcome,
+      outcome: effectiveOutcome,
       ...(input.gateRunId !== undefined ? { gateRunId: input.gateRunId } : {}),
       ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
       ...(endTreeOid !== undefined ? { endTreeOid } : {}),
       ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
-      ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(summary !== undefined ? { summary } : {}),
     });
 
     this.emitEvent({
@@ -474,25 +562,26 @@ export class EpicDispatcher {
       epicId,
       nodeId,
       runId,
-      outcome: input.outcome,
+      outcome: effectiveOutcome,
     });
 
-    if (input.outcome === 'escalated') {
+    if (effectiveOutcome === 'escalated') {
       this.emitEvent({
         type: 'node_escalated',
         epicId,
         nodeId,
         runId,
-        ...(input.summary !== undefined ? { summary: input.summary } : {}),
+        ...(summary !== undefined ? { summary } : {}),
       });
     }
 
     let dispatchedNext: DispatchRunnableResult | null = null;
     if (updated.status === 'done') {
       this.emitEvent({ type: 'epic_completed', epicId });
-    } else if (input.outcome === 'passed' && updated.status === 'active' && updated.mode === 'execute') {
+    } else if (effectiveOutcome === 'passed' && updated.status === 'active' && updated.mode === 'execute') {
+      const dispatchRoot = binding?.repoRoot ?? input.workspaceRoot;
       dispatchedNext = await this.dispatchRunnable(epicId, {
-        ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+        ...(dispatchRoot ? { workspaceRoot: dispatchRoot } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     }

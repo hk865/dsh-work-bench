@@ -45,7 +45,46 @@ import type {
   WorkbenchGraphServiceOptions,
 } from './service-types.js';
 
-export * from './service-types.js';
+export {
+  CURRENT_CODEC_REV,
+  KNOWLEDGE_DENIED_PREFIXES,
+  MAX_KNOWLEDGE_FILE_BYTES,
+  MAX_OUTPUT_BYTES,
+  VERIFY_REASON_PRIORITY,
+  type ArchiveNoteResult,
+  type BootstrapArchitectureOptions,
+  type BootstrapArchitectureResult,
+  type CompareArchitectureResult,
+  type DeepenArchitectureOptions,
+  type DeepenArchitectureResult,
+  type ExistingKnowledgeRow,
+  type GraphFindHit,
+  type GraphFindResult,
+  type GraphLookResult,
+  type GraphServiceHost,
+  type IndexedNoteSummary,
+  type KnowledgeFileRow,
+  type KnowledgeScanCoverage,
+  type KnowledgeScanResult,
+  type LoadedArchitectureCatalog,
+  type NoteRoutingCard,
+  type PendingVerifyReason,
+  type ReconcileReport,
+  type ReconcileTrigger,
+  type RecordNoteInput,
+  type RecordNoteResult,
+  type ScannedKnowledgeFile,
+  type SemanticFlowRecord,
+  type SemanticFlowStepRecord,
+  type SemanticLinkCheckResult,
+  type SemanticLinkEndpointInfo,
+  type SemanticLinkRecord,
+  type SemanticVerificationState,
+  type VerifyNoteResult,
+  type VerifyReason,
+  type VerifyState,
+  type WorkbenchGraphServiceOptions,
+} from './service-types.js';
 
 export class WorkbenchGraphService {
   private readonly store: WorkbenchSqlStore;

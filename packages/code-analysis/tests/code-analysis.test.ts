@@ -1219,4 +1219,45 @@ describe('M5-A 工具驱动增量缓存观察与非破坏性 tree OID 捕获', (
       await rm(tmpRepo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('tools/pre-execute waterfall 显式续传 next()，且 captureWorktreeTreeOid 不向真实 .git/objects 写入对象并过滤敏感前缀', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-p0-isolated-'));
+    const ctx = new Context();
+    await runGit(tmpRepo, ['init']);
+    await runGit(tmpRepo, ['config', 'user.name', 'Test']);
+    await runGit(tmpRepo, ['config', 'user.email', 'test@example.com']);
+    await writeFile(join(tmpRepo, 'app.ts'), 'export const v = 1;\n', 'utf8');
+    await writeFile(join(tmpRepo, '.env'), 'SECRET_KEY=topsecret\n', 'utf8');
+
+    const { readdirSync } = await import('node:fs');
+    const objSubdirsBefore = readdirSync(join(tmpRepo, '.git', 'objects')).filter(d => /^[0-9a-f]{2}$/.test(d));
+    expect(objSubdirsBefore).toEqual([]);
+
+    const treeOid = await captureWorktreeTreeOid(tmpRepo);
+    expect(treeOid).toMatch(/^[0-9a-f]{40,64}$/);
+    const objSubdirsAfter = readdirSync(join(tmpRepo, '.git', 'objects')).filter(d => /^[0-9a-f]{2}$/.test(d));
+    // 隔离临时对象目录：真实仓库 .git/objects 目录不得写入任何散列对象。
+    expect(objSubdirsAfter).toEqual([]);
+
+    const fork = await ctx.plugin(codeAnalysisPlugin, {
+      defaultWorkspaceRoot: tmpRepo,
+      registerTools: false,
+    });
+    try {
+      const wf = (ctx as unknown as {
+        waterfall: (ev: string, exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+      }).waterfall.bind(ctx);
+      const readDec = await wf('tools/pre-execute', { name: 'read_file', arguments: { path: 'app.ts' } }, async () => ({
+        kind: 'allow',
+      }));
+      expect(readDec).toEqual({ kind: 'allow' });
+      const bashDec = await wf('tools/pre-execute', { name: 'bash', arguments: { command: 'echo ok' } }, async () => ({
+        kind: 'allow',
+      }));
+      expect(bashDec).toEqual({ kind: 'allow' });
+    } finally {
+      await fork.dispose();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

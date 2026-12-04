@@ -353,8 +353,11 @@ export async function handleExecutionsRoute(
           || asStr(asRec(ref.queryRunRef).queryRunId);
         const after = typeof input.after === 'number' ? input.after : null;
         const limit = Math.min(Math.max(1, Number(input.limit ?? RUN_STEPS_PAGE_LIMIT) || RUN_STEPS_PAGE_LIMIT), RUN_STEPS_PAGE_LIMIT);
-        const recorded = runId ? ctx.runStepStore.getEntry(runId, ws.root) : null;
         const matchedAttempt = runId ? ctx.findAttemptByRunId(ws, runId) : null;
+        const stepRoot = matchedAttempt?.node.workspaceRoot ?? ws.root;
+        const recorded = runId
+          ? ctx.runStepStore.getEntry(runId, stepRoot, matchedAttempt?.run.sessionId ?? undefined)
+          : null;
         if (!recorded && !matchedAttempt) {
           return okReady({ kind: 'not_entered', steps: [], next: null, runningFrom: null });
         }
@@ -410,7 +413,8 @@ export async function handleExecutionsRoute(
         if (!found) {
           return reject(404, 'not_found', '暂无交接简报');
         }
-        const recorded = ctx.runStepStore.getEntry(found.run.runId, ws.root);
+        const stepRoot = found.node.workspaceRoot ?? ws.root;
+        const recorded = ctx.runStepStore.getEntry(found.run.runId, stepRoot, found.run.sessionId ?? undefined);
         const ticketId = found.node.ticketId ?? `${found.epic.id.slice(0, 12)}-${found.node.id}`;
         const chain = ctx.qualityGate?.listVerificationChain({
           ticketId,
@@ -492,20 +496,32 @@ export async function handleExecutionsRoute(
       case 'executions/resolve-unknown': {
         const revRef = asRec(input.reviewRef);
         const runId = asStr(input.runId) || asStr(revRef.runId) || asStr(asRec(input.runRef).runId);
+        if (!runId) {
+          return reject(400, 'invalid', '缺少必填参数 runId');
+        }
         const decisionRaw = asStr(input.decision || asRec(input.disposition).choice);
-        const decision = decisionRaw === 'rework' ? 'rework' : 'approve';
+        if (decisionRaw !== 'approve' && decisionRaw !== 'rework') {
+          return reject(400, 'invalid', 'decision 必须显式指定为 approve 或 rework');
+        }
+        const existing = ctx.qualityGate?.getUnknownCallReview(runId, ws.root) ?? null;
+        if (!existing) {
+          return reject(404, 'not_found', `未找到当前工作区下的未知副作用复核单 ${runId}`);
+        }
+        if (existing.status === 'resolved') {
+          return reject(409, 'conflict', `复核单 ${runId} 已处于已裁决状态，不可重复提交`);
+        }
         const reason = asStr(input.reason || input.attestation || input.note);
-        const resolved =
-          runId && ctx.qualityGate
-            ? ctx.qualityGate.resolveUnknownCallReview(runId, {
-                decision,
-                ...(reason ? { reason } : {}),
-                resolvedBy: asStr(input.resolvedBy) || 'human',
-                workspaceRoot: ws.root,
-              })
-            : null;
+        const resolved = ctx.qualityGate!.resolveUnknownCallReview(runId, {
+          decision: decisionRaw,
+          ...(reason ? { reason } : {}),
+          resolvedBy: asStr(input.resolvedBy) || 'human',
+          workspaceRoot: ws.root,
+        });
+        if (!resolved) {
+          return reject(404, 'not_found', `未找到当前工作区下的未知副作用复核单 ${runId}`);
+        }
         ctx.emitChange(scope.projectId, ['other', 'executions', 'goals']);
-        return okCommitted({ resolved: Boolean(resolved), ...(resolved ? { review: resolved } : {}) });
+        return okCommitted({ resolved: true, review: resolved });
       }
 
       case 'unknown-call-reviews/hold': {
@@ -867,21 +883,29 @@ export async function handleExecutionsRoute(
       }
 
       case 'traces/export': {
-        const gid = asStr(asRec(input.goalRef).goalId) || asStr(input.epicId) || ctx.listEpicsForWorkspace(ws)[0]?.id || '';
-        if (!gid) return reject(404, 'not_found', '找不到可供导出轨迹的 Epic 目标');
+        const workspaceEpics = ctx.listEpicsForWorkspace(ws);
+        const requestedGid = asStr(asRec(input.goalRef).goalId) || asStr(input.epicId);
+        const targetEpic = requestedGid
+          ? workspaceEpics.find((e) => e.id === requestedGid)
+          : workspaceEpics[0];
+        if (!targetEpic) {
+          return reject(404, 'not_found', '当前工作区找不到可供导出轨迹的 Epic 目标');
+        }
         const bundle = await exportEpicEvalBundle(
           {
             rolesEpic: ctx.rolesEpic,
             qualityGate: ctx.qualityGate,
             codeAnalysis: ctx.codeAnalysis,
             workbenchGraph: ctx.workbenchGraph,
-            getRunSteps: (runId, root) => ctx.runStepStore.getEntry(runId, root ?? ws.root)?.steps ?? [],
+            getRunSteps: (runId, root, sessionId) =>
+              ctx.runStepStore.getEntry(runId, root ?? ws.root, sessionId)?.steps ?? [],
           },
           {
-            epicId: gid,
+            epicId: targetEpic.id,
             workspaceRoot: ws.root,
             projectId: scope.projectId,
-            redactSecrets: input.redactSecrets !== false,
+            // 经 HTTP 路由导出时强制开启密钥脱敏，禁止调用方绕过脱敏。
+            redactSecrets: true,
           },
         );
         const fmt = asStr(input.format).toLowerCase();

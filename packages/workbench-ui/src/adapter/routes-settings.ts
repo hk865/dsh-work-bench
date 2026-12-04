@@ -103,6 +103,7 @@ export async function handleSettingsRoute(
       case 'automation/save': {
         if (typeof body.autoReworkLimit === 'number' && Number.isFinite(body.autoReworkLimit)) {
           ctx.settingsState.automation.autoReworkLimit = Math.max(0, Math.min(20, Math.round(body.autoReworkLimit)));
+          ctx.qualityGate?.setDefaultReworkCap?.(ctx.settingsState.automation.autoReworkLimit);
         }
         if (body.resumeOnStartup === 'auto' || body.resumeOnStartup === 'ask' || body.resumeOnStartup === 'off') {
           ctx.settingsState.automation.resumeOnStartup = body.resumeOnStartup;

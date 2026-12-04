@@ -87,7 +87,7 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
     persistUiState: config.persistUiState !== false,
   });
 
-  // 订阅 M3 Epic 生命周期事件以实时驱动前端 SSE 刷新
+  // 订阅 M3 Epic 生命周期事件以实时驱动前端 SSE 刷新，并在节点派发时迁移早到的 session 步骤
   const unsubs: Array<() => void> = [];
   if (rolesEpic?.onEpicEvent) {
     unsubs.push(
@@ -95,17 +95,29 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
         const wsList = adapter.handleBootstrap(false).workspaces;
         const epicRepo = rolesEpic.getEpic(evt.epicId)?.repoKey;
         const matchedWs = wsList.find((w) => epicRepo && w.root === epicRepo) ?? wsList[0];
+        if (evt.type === 'node_dispatched' && evt.run.sessionId) {
+          const epic = rolesEpic.getEpic(evt.epicId);
+          const nodeWs = epic?.nodes.find((n) => n.id === evt.nodeId)?.workspaceRoot;
+          adapter.bindSessionRun(
+            evt.run.sessionId,
+            evt.run.runId,
+            nodeWs ?? matchedWs?.root ?? defaultRoot,
+          );
+        }
         const projectId = matchedWs?.scope.projectId ?? 'default';
         changeFeed.publish(projectId, ['goals', 'tasks', 'executions']);
       }),
     );
   }
 
-  // M5-A: 订阅运行期 tools/result 与 session/event，实时记录执行步骤进 RunStepStore。
+  // M5-A: 订阅运行期 tools/result，实时记录执行步骤进 RunStepStore（优先读取 DSH callId，并用单调计数器兜底）。
+  let fallbackCallSeq = 0;
   if (typeof ctxLike.on === 'function') {
     const offToolResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
       const exec = rawExec as {
         id?: unknown;
+        callId?: unknown;
+        toolCallId?: unknown;
         name?: unknown;
         runId?: unknown;
         sessionId?: unknown;
@@ -138,7 +150,12 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
       const projectId = wsList.find((w) => w.root === wsRoot)?.scope.projectId ?? 'default';
       const nowIso = new Date().toISOString();
       const status = result?.isError === true ? 'failed' : 'done';
-      const callId = typeof exec?.id === 'string' ? exec.id : `call_${Date.now()}`;
+      fallbackCallSeq += 1;
+      const callId =
+        (typeof exec?.callId === 'string' && exec.callId)
+        || (typeof exec?.toolCallId === 'string' && exec.toolCallId)
+        || (typeof exec?.id === 'string' && exec.id)
+        || `call_${fallbackCallSeq}`;
 
       if (toolName === 'read' || toolName === 'read_file' || toolName === 'view_file') {
         adapter.recordRunStep({
@@ -220,11 +237,14 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
     if (typeof offToolResult === 'function') unsubs.push(offToolResult);
 
     const normalizedPrefix = (config.routePrefix || '/workbench').replace(/\/+$/, '') || '/workbench';
-    const offEntryUrl = ctxLike.on('webserver/entry-url', (_baseUrl, entries) => {
-      if (Array.isArray(entries) && !entries.some((e) => (e as { path?: string })?.path === normalizedPrefix)) {
+    const offEntryUrl = ctxLike.on('webserver/entry-url', (baseUrl, entries) => {
+      const normalizedBase = typeof baseUrl === 'string' ? baseUrl.replace(/\/+$/, '') : '';
+      const fullUrl = normalizedBase ? `${normalizedBase}${normalizedPrefix}/` : `${normalizedPrefix}/`;
+      if (Array.isArray(entries) && !entries.some((e) => (e as { url?: string })?.url === fullUrl)) {
         (entries as Array<Record<string, unknown>>).push({
-          label: 'DSH Workbench',
-          path: normalizedPrefix,
+          label: 'dsh workbench',
+          url: fullUrl,
+          open: false,
         });
       }
     });
@@ -257,23 +277,19 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
         kind: 'prefix',
         path: normalizedPrefix,
         auth: 'anonymous',
-        handler: (req, res) => {
-          void handleWorkbenchHttpRequest(req, res, runtime);
-        },
+        handler: (req, res) => handleWorkbenchHttpRequest(req, res, runtime).then(() => undefined),
       });
       if (typeof disposeRoute === 'function') {
         unsubs.push(disposeRoute);
       }
     } else if (typeof wsService.registerRoute === 'function') {
-      wsService.registerRoute(runtime.routePrefix, (req, res) => {
-        void handleWorkbenchHttpRequest(req, res, runtime);
-      });
+      wsService.registerRoute(runtime.routePrefix, (req, res) =>
+        handleWorkbenchHttpRequest(req, res, runtime).then(() => undefined));
     } else if (typeof wsService.use === 'function') {
-      wsService.use((req, res, next) => {
-        void handleWorkbenchHttpRequest(req, res, runtime).then((handled) => {
+      wsService.use((req, res, next) =>
+        handleWorkbenchHttpRequest(req, res, runtime).then((handled) => {
           if (!handled) next();
-        });
-      });
+        }));
     }
   };
 

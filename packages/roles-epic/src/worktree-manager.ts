@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, realpath } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -32,8 +32,19 @@ export interface GitWorktreeMergeResult {
 }
 
 function sanitizeWorktreeId(raw: string): string {
-  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-  return cleaned || 'wt';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    throw new Error(`Invalid worktree id: ${JSON.stringify(raw)}`);
+  }
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.includes('..')) {
+    throw new Error(`Invalid worktree id after normalization: ${JSON.stringify(raw)}`);
+  }
+  return cleaned;
+}
+
+function leaseKey(resolvedRoot: string, worktreeId: string): string {
+  return `${resolvedRoot}\0${worktreeId}`;
 }
 
 async function runGit(cwd: string, args: readonly string[]): Promise<string> {
@@ -45,16 +56,57 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
   return stdout.trim();
 }
 
+async function listRegisteredWorktreePaths(resolvedRoot: string): Promise<Set<string>> {
+  const raw = await runGit(resolvedRoot, ['worktree', 'list', '--porcelain']).catch(() => '');
+  const paths = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.startsWith('worktree ')) continue;
+    const target = line.slice('worktree '.length).trim();
+    if (!target) continue;
+    try {
+      paths.add(await realpath(target));
+    } catch {
+      paths.add(resolve(target));
+    }
+  }
+  return paths;
+}
+
+function resolveManagedWorktreePaths(resolvedRoot: string, worktreeId: string): {
+  worktreesDir: string;
+  worktreePath: string;
+  branchName: string;
+} {
+  const worktreesDir = resolve(resolvedRoot, '.workbench', 'local', 'worktrees');
+  const worktreePath = resolve(worktreesDir, worktreeId);
+  if (worktreePath !== worktreesDir && !worktreePath.startsWith(worktreesDir + sep)) {
+    throw new Error(`Worktree path escapes managed directory: ${worktreePath}`);
+  }
+  return { worktreesDir, worktreePath, branchName: `wb/${worktreeId}` };
+}
+
 /**
  * 多 Worker 并发写隔离工作树管理器：
  * 将各并发任务节点的隔离目录落在 `<repoRoot>/.workbench/local/worktrees/<id>`，
- * 分支名为 `wb/<id>`，并提供差异查看、冲突安全回滚合并与回收清理。
+ * 分支名为 `wb/<id>`，按规范化仓库根 + 隔离 ID 索引租约并提供差异查看、冲突安全合并与回收。
  */
 export class GitWorktreeManager {
   private readonly leases = new Map<string, GitWorktreeLease>();
 
-  getLease(worktreeId: string): GitWorktreeLease | null {
-    return this.leases.get(sanitizeWorktreeId(worktreeId)) ?? null;
+  getLease(rawWorktreeId: string, repoRoot?: string): GitWorktreeLease | null {
+    let worktreeId: string;
+    try {
+      worktreeId = sanitizeWorktreeId(rawWorktreeId);
+    } catch {
+      return null;
+    }
+    if (repoRoot) {
+      return this.leases.get(leaseKey(resolve(repoRoot), worktreeId)) ?? null;
+    }
+    for (const lease of this.leases.values()) {
+      if (lease.worktreeId === worktreeId) return lease;
+    }
+    return null;
   }
 
   listLeases(repoRoot?: string): GitWorktreeLease[] {
@@ -62,70 +114,82 @@ export class GitWorktreeManager {
     return [...this.leases.values()].filter(l => !target || l.repoRoot === target);
   }
 
-  /** 为任务节点创建（或复用）独立 git worktree 与 `wb/<id>` 分支。 */
+  /** 为任务节点创建（或经校验后复用）独立 git worktree 与 `wb/<id>` 分支。 */
   async ensureWorktree(
     repoRoot: string,
     rawWorktreeId: string,
     opts: { baseRef?: string } = {},
   ): Promise<GitWorktreeLease> {
     const resolvedRoot = resolve(repoRoot);
+    const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
     const worktreeId = sanitizeWorktreeId(rawWorktreeId);
-    const branchName = `wb/${worktreeId}`;
-    const worktreesDir = join(resolvedRoot, '.workbench', 'local', 'worktrees');
-    const worktreePath = join(worktreesDir, worktreeId);
+    const key = leaseKey(realRoot, worktreeId);
+    const { worktreesDir, worktreePath, branchName } = resolveManagedWorktreePaths(realRoot, worktreeId);
 
-    const baseCommit = await runGit(resolvedRoot, ['rev-parse', '--verify', opts.baseRef ?? 'HEAD']);
+    const refSpec = (opts.baseRef ?? 'HEAD').trim();
+    if (!refSpec || refSpec.startsWith('-')) {
+      throw new Error(`Invalid baseRef: ${JSON.stringify(opts.baseRef)}`);
+    }
+    const baseCommit = await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', `${refSpec}^{commit}`]);
 
     if (existsSync(worktreePath)) {
-      const existing = this.leases.get(worktreeId);
+      const realWorktreePath = await realpath(worktreePath);
+      const registered = await listRegisteredWorktreePaths(realRoot);
+      if (!registered.has(realWorktreePath)) {
+        throw new Error(`Existing directory is not a registered git worktree for ${realRoot}: ${worktreePath}`);
+      }
+      const existing = this.leases.get(key);
       if (existing) return existing;
       const lease: GitWorktreeLease = {
         worktreeId,
-        repoRoot: resolvedRoot,
-        worktreePath,
+        repoRoot: realRoot,
+        worktreePath: realWorktreePath,
         branchName,
         baseCommit,
         createdAt: new Date().toISOString(),
       };
-      this.leases.set(worktreeId, lease);
+      this.leases.set(key, lease);
       return lease;
     }
 
     await mkdir(worktreesDir, { recursive: true });
     let branchExists = false;
     try {
-      await runGit(resolvedRoot, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
+      await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branchName}^{commit}`]);
       branchExists = true;
     } catch {
       branchExists = false;
     }
 
     if (branchExists) {
-      await runGit(resolvedRoot, ['worktree', 'add', worktreePath, branchName]);
+      await runGit(realRoot, ['worktree', 'add', '--', worktreePath, branchName]);
     } else {
-      await runGit(resolvedRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseCommit]);
+      await runGit(realRoot, ['worktree', 'add', '-b', branchName, '--', worktreePath, baseCommit]);
     }
 
+    const realWorktreePath = await realpath(worktreePath).catch(() => worktreePath);
     const lease: GitWorktreeLease = {
       worktreeId,
-      repoRoot: resolvedRoot,
-      worktreePath,
+      repoRoot: realRoot,
+      worktreePath: realWorktreePath,
       branchName,
       baseCommit,
       createdAt: new Date().toISOString(),
     };
-    this.leases.set(worktreeId, lease);
+    this.leases.set(key, lease);
     return lease;
   }
 
   /** 查看隔离工作树相对基线的变更文件与汇总。 */
   async diffWorktree(repoRoot: string, rawWorktreeId: string): Promise<GitWorktreeDiffResult> {
-    const worktreeId = sanitizeWorktreeId(rawWorktreeId);
-    const lease = this.leases.get(worktreeId);
     const resolvedRoot = resolve(repoRoot);
-    const worktreePath = lease?.worktreePath ?? join(resolvedRoot, '.workbench', 'local', 'worktrees', worktreeId);
-    const branchName = lease?.branchName ?? `wb/${worktreeId}`;
-    const baseCommit = lease?.baseCommit ?? (await runGit(resolvedRoot, ['rev-parse', '--verify', 'HEAD']));
+    const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
+    const worktreeId = sanitizeWorktreeId(rawWorktreeId);
+    const lease = this.leases.get(leaseKey(realRoot, worktreeId));
+    const managed = resolveManagedWorktreePaths(realRoot, worktreeId);
+    const worktreePath = lease?.worktreePath ?? managed.worktreePath;
+    const branchName = lease?.branchName ?? managed.branchName;
+    const baseCommit = lease?.baseCommit ?? (await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']));
 
     const committedRaw = await runGit(worktreePath, ['diff', '--name-only', `${baseCommit}..HEAD`]).catch(() => '');
     const statusStdout = await execFileAsync(
@@ -172,10 +236,12 @@ export class GitWorktreeManager {
     opts: { commitMessage?: string; abortOnConflict?: boolean } = {},
   ): Promise<GitWorktreeMergeResult> {
     const resolvedRoot = resolve(repoRoot);
+    const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
     const worktreeId = sanitizeWorktreeId(rawWorktreeId);
-    const lease = this.leases.get(worktreeId);
-    const worktreePath = lease?.worktreePath ?? join(resolvedRoot, '.workbench', 'local', 'worktrees', worktreeId);
-    const branchName = lease?.branchName ?? `wb/${worktreeId}`;
+    const lease = this.leases.get(leaseKey(realRoot, worktreeId));
+    const managed = resolveManagedWorktreePaths(realRoot, worktreeId);
+    const worktreePath = lease?.worktreePath ?? managed.worktreePath;
+    const branchName = lease?.branchName ?? managed.branchName;
 
     if (!existsSync(worktreePath)) {
       return { status: 'error', reason: `Worktree not found: ${worktreePath}` };
@@ -203,7 +269,7 @@ export class GitWorktreeManager {
     }
 
     try {
-      await runGit(resolvedRoot, [
+      await runGit(realRoot, [
         '-c',
         'user.name=DSH Workbench',
         '-c',
@@ -214,12 +280,12 @@ export class GitWorktreeManager {
         '-m',
         opts.commitMessage ?? `merge(${branchName}): integrate worker changes`,
       ]);
-      const commitOid = await runGit(resolvedRoot, ['rev-parse', 'HEAD']);
+      const commitOid = await runGit(realRoot, ['rev-parse', 'HEAD']);
       return { status: 'merged', commitOid };
     } catch (error) {
       let conflictingPaths: string[] = [];
       try {
-        const unmerged = await runGit(resolvedRoot, ['diff', '--name-only', '--diff-filter=U']);
+        const unmerged = await runGit(realRoot, ['diff', '--name-only', '--diff-filter=U']);
         conflictingPaths = unmerged
           .split(/\r?\n/)
           .map(s => s.trim())
@@ -229,7 +295,7 @@ export class GitWorktreeManager {
       }
 
       if (opts.abortOnConflict !== false) {
-        await runGit(resolvedRoot, ['merge', '--abort']).catch(() => undefined);
+        await runGit(realRoot, ['merge', '--abort']).catch(() => undefined);
       }
 
       return {
@@ -240,25 +306,35 @@ export class GitWorktreeManager {
     }
   }
 
-  /** 移除工作树并清理可选临时分支。 */
+  /** 移除受管工作树并清理可选临时分支；Git 卸载失败时保留租约并向上抛错，严禁盲删目录。 */
   async removeWorktree(
     repoRoot: string,
     rawWorktreeId: string,
     opts: { deleteBranch?: boolean } = {},
   ): Promise<void> {
     const resolvedRoot = resolve(repoRoot);
+    const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
     const worktreeId = sanitizeWorktreeId(rawWorktreeId);
-    const lease = this.leases.get(worktreeId);
-    const worktreePath = lease?.worktreePath ?? join(resolvedRoot, '.workbench', 'local', 'worktrees', worktreeId);
-    const branchName = lease?.branchName ?? `wb/${worktreeId}`;
+    const key = leaseKey(realRoot, worktreeId);
+    const lease = this.leases.get(key);
+    const managed = resolveManagedWorktreePaths(realRoot, worktreeId);
+    const worktreePath = lease?.worktreePath ?? managed.worktreePath;
+    const branchName = lease?.branchName ?? managed.branchName;
 
-    await runGit(resolvedRoot, ['worktree', 'remove', '--force', worktreePath]).catch(async () => {
-      await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
-      await runGit(resolvedRoot, ['worktree', 'prune']).catch(() => undefined);
-    });
-    if (opts.deleteBranch) {
-      await runGit(resolvedRoot, ['branch', '-D', branchName]).catch(() => undefined);
+    if (existsSync(worktreePath)) {
+      const realWorktreePath = await realpath(worktreePath).catch(() => worktreePath);
+      const registered = await listRegisteredWorktreePaths(realRoot);
+      if (!registered.has(realWorktreePath)) {
+        throw new Error(`Refusing to remove unregistered directory outside git worktree list: ${worktreePath}`);
+      }
+      await runGit(realRoot, ['worktree', 'remove', '--force', worktreePath]);
+    } else {
+      await runGit(realRoot, ['worktree', 'prune']).catch(() => undefined);
     }
-    this.leases.delete(worktreeId);
+
+    if (opts.deleteBranch) {
+      await runGit(realRoot, ['branch', '-D', branchName]).catch(() => undefined);
+    }
+    this.leases.delete(key);
   }
 }

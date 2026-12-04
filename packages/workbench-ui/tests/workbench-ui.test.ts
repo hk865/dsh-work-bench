@@ -812,13 +812,15 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     expect(registerCalls).toHaveLength(1);
     expect(registerCalls[0]).toMatchObject({ kind: 'prefix', path: '/workbench', auth: 'anonymous' });
 
-    const entryItems: Array<{ label: string; path: string }> = [];
+    const entryItems: Array<{ label: string; url: string; open: boolean }> = [];
     (cordis as unknown as { emit: (ev: string, a: unknown, b: unknown) => void }).emit(
       'webserver/entry-url',
       'http://127.0.0.1:3000',
       entryItems,
     );
-    expect(entryItems.some((e) => e.path === '/workbench')).toBe(true);
+    expect(
+      entryItems.some((e) => e.url === 'http://127.0.0.1:3000/workbench/' && e.open === false),
+    ).toBe(true);
     await uiFork.dispose();
     expect(registerDispose).toHaveBeenCalledTimes(1);
 
@@ -953,6 +955,7 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
       workbenchGraph,
       rolesEpic,
       qualityGate,
+      persistUiState: true,
     });
     cleanups.push(() => srv.close());
 
@@ -1134,5 +1137,93 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     expect(ogRelease.value.released).toBe(true);
     expect(ogRelease.value.gate?.status).toBe('released');
     expect(rolesEpic.listOverlapGates(overlapEpic.id, repoDir)[0]?.status).toBe('released');
+
+    // 验证 M5 加固：resolve-unknown 严格状态码（400/404/409）、RunStepStore 迁移与坏行容错、多 attempt 去重计数
+    const badDecisionRes = await fetch(`${origin}${CORE_API_PREFIX}executions/resolve-unknown`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin, [PLATFORM_TOKEN_HEADER]: srv.token },
+      body: JSON.stringify({ scope, input: { runId: unkGate.id, decision: 'invalid_choice' } }),
+    });
+    expect(badDecisionRes.status).toBe(400);
+
+    const missingReviewRes = await fetch(`${origin}${CORE_API_PREFIX}executions/resolve-unknown`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin, [PLATFORM_TOKEN_HEADER]: srv.token },
+      body: JSON.stringify({ scope, input: { runId: 'non-existent-run', decision: 'approve' } }),
+    });
+    expect(missingReviewRes.status).toBe(404);
+
+    const repeatResolveRes = await fetch(`${origin}${CORE_API_PREFIX}executions/resolve-unknown`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin, [PLATFORM_TOKEN_HEADER]: srv.token },
+      body: JSON.stringify({ scope, input: { runId: unkGate.id, decision: 'approve' } }),
+    });
+    expect(repeatResolveRes.status).toBe(409);
+
+    // 验证 RunStepStore 迁移早到 session 步骤 + JSONL 损坏尾部行容错 + 命令脱敏
+    srv.adapter.recordRunStep({
+      sessionId: 'sess-early-migrate',
+      workspaceRoot: repoDir,
+      projectId: 'proj-m5',
+      step: {
+        kind: 'command',
+        callId: 'c-early',
+        tool: 'bash',
+        status: 'done',
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        error: null,
+        command: { text: 'export API_KEY=supersecret999', truncated: false },
+        exitCode: 0,
+        stdout: null,
+        stderr: null,
+      },
+    });
+    srv.adapter.bindSessionRun('sess-early-migrate', 'run-migrated-1', repoDir);
+    const { appendFile: appendFsFile } = await import('node:fs/promises');
+    await appendFsFile(
+      path.join(repoDir, '.workbench', 'local', 'run-steps', 'run-migrated-1.jsonl'),
+      '{"corrupted_partial_line":\n',
+      'utf8',
+    );
+    const stepsMigrated = await callPost<{ kind: string; steps: Array<{ kind: string; command?: { text: string } }> }>(
+      'executions/steps',
+      { ref: { runId: 'run-migrated-1' } },
+    );
+    expect(stepsMigrated.value?.steps).toHaveLength(1);
+    expect(stepsMigrated.value?.steps[0]?.command?.text).toContain('[REDACTED]');
+    expect(stepsMigrated.value?.steps[0]?.command?.text).not.toContain('supersecret999');
+
+    // 验证多 attempt 节点导出不重复统计 unknownCallCount，且脱敏隐藏绝对 workspaceRoot
+    const dedupEpic = rolesEpic.createEpic({
+      repoKey: repoDir,
+      title: 'Multi Attempt Dedup Epic',
+      mode: 'execute',
+      nodes: [{ id: 'dn1', title: 'Dedup Node', moduleId: 'core' }],
+    });
+    rolesEpic.confirmEpic(dedupEpic.id);
+    const da1 = rolesEpic.epics.recordNodeAttemptStart(dedupEpic.id, 'dn1', { runId: 'dr1', sessionId: 'ds1', workspaceRoot: repoDir });
+    const gUnkDedup = await qualityGate.evaluatePrePrGate({
+      ticketId: `${dedupEpic.id.slice(0, 12)}-dn1`,
+      repoKey: repoDir,
+      epicId: dedupEpic.id,
+      nodeId: 'dn1',
+      workspaceRoot: repoDir,
+      commands: ['node -e "process.exit(0)"'],
+      runFormalDiff: false,
+      runDuplicateCheck: false,
+      k3Facts: { status: 'unknown', window: { turnTerminal: false } },
+    });
+    rolesEpic.epics.recordNodeAttemptFinish(dedupEpic.id, 'dn1', da1.run.runId, { outcome: 'retry', gateRunId: gUnkDedup.id });
+    const da2 = rolesEpic.epics.recordNodeAttemptStart(dedupEpic.id, 'dn1', { runId: 'dr2', sessionId: 'ds2', workspaceRoot: repoDir });
+    rolesEpic.epics.recordNodeAttemptFinish(dedupEpic.id, 'dn1', da2.run.runId, { outcome: 'passed' });
+
+    const dedupExport = await callPost<{
+      workspaceRoot: string;
+      metrics: { unknownCallCount: number; totalAttempts: number };
+    }>('traces/export', { epicId: dedupEpic.id, redactSecrets: false });
+    expect(dedupExport.value?.metrics.totalAttempts).toBe(2);
+    expect(dedupExport.value?.metrics.unknownCallCount).toBe(1);
+    expect(dedupExport.value?.workspaceRoot).toBe(path.basename(repoDir));
   });
 });

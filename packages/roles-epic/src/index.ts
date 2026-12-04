@@ -66,6 +66,8 @@ export const Config = s.object({
     .description('Default Epic DAG creation mode requiring explicit confirmation before worker execution.'),
   maxConcurrency: s.number().default(2)
     .description('Maximum concurrent active nodes dispatched per Epic when no module/path claim overlaps exist.'),
+  isolationMode: s.union(['overlap_gate', 'worktree']).default('overlap_gate')
+    .description('Concurrency isolation mode between sibling nodes: overlap_gate or git worktree.'),
   defaultWorkspaceRoot: s.string()
     .description('Fallback workspace root when Advisor session cwd is unavailable.'),
   dbPath: s.string()
@@ -75,6 +77,7 @@ export const Config = s.object({
 export interface RolesEpicConfig {
   defaultPlanOnly?: boolean;
   maxConcurrency?: number;
+  isolationMode?: EpicIsolationMode;
   defaultWorkspaceRoot?: string;
   dbPath?: string;
 }
@@ -237,6 +240,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   const dispatcher = new EpicDispatcher(epicService, {
     launcher: createDshWorkerLauncher(ctxLike),
     maxConcurrency: config.maxConcurrency ?? 2,
+    isolationMode: config.isolationMode ?? 'overlap_gate',
   });
   const defaultPlanOnly = config.defaultPlanOnly ?? true;
 
@@ -333,9 +337,10 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
 
   void ensurePresetsRegistered(ctxLike);
 
-  // M5-A: 注册渐进式披露 SkillProvider，支持从工作区 .workbench/skills/ 覆盖默认角色规程。
+  // M5-A: 全局层仅挂载内置角色规程，禁止经由全局 SkillRegistry 向 Reviewer 暴露工作区 `.workbench/skills/`。
   const disposeSkillProvider = registerWorkbenchSkillProvider(ctxLike, {
     ...(config.defaultWorkspaceRoot ? { defaultWorkspaceRoot: config.defaultWorkspaceRoot } : {}),
+    includeWorkspaceOverrides: false,
   });
   syncDisposers.push(disposeSkillProvider);
 
@@ -385,6 +390,19 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
           asyncDisposers.push(disposeSkill);
         });
       }
+      // 仅对非 Reviewer 的作用域 SkillRegistry 挂载工作区 `.workbench/skills/` 覆盖。
+      if (!preset.hideKnowledgeDir && typeof agent.ctx.skills?.registerProvider === 'function') {
+        const resolvedAgentRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
+        const disposeAgentProvider = registerWorkbenchSkillProvider(
+          { get: (k: string) => (k === 'skills' ? agent.ctx?.skills : undefined) },
+          {
+            includeWorkspaceOverrides: true,
+            roleKind: preset.roleKind,
+            ...(resolvedAgentRoot ? { defaultWorkspaceRoot: resolvedAgentRoot } : {}),
+          },
+        );
+        syncDisposers.push(disposeAgentProvider);
+      }
 
       // 仅对非 Reviewer（`defaultContextSlices.length > 0` 且 `!hideKnowledgeDir`）挂接尾部动态只读上下文投影。
       if (!preset.hideKnowledgeDir && preset.defaultContextSlices.length > 0) {
@@ -418,7 +436,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
       return;
     }
 
-    // Worker 会话：不改变工具限制或 section，仅挂载 Worker 中文行为规程 SKILL.md。
+    // Worker 会话：不改变工具限制或 section，仅挂载 Worker 中文行为规程 SKILL.md 与工作区覆盖。
     if (typeof agent.id === 'string' && agent.id.startsWith('worker-')) {
       attachedAgents.add(agent);
       const workerSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker');
@@ -429,6 +447,18 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
           }
           asyncDisposers.push(disposeSkill);
         });
+      }
+      if (typeof agent.ctx.skills?.registerProvider === 'function') {
+        const resolvedWorkerRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
+        const disposeWorkerProvider = registerWorkbenchSkillProvider(
+          { get: (k: string) => (k === 'skills' ? agent.ctx?.skills : undefined) },
+          {
+            includeWorkspaceOverrides: true,
+            roleKind: 'worker',
+            ...(resolvedWorkerRoot ? { defaultWorkspaceRoot: resolvedWorkerRoot } : {}),
+          },
+        );
+        syncDisposers.push(disposeWorkerProvider);
       }
     }
   };

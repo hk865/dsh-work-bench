@@ -25,6 +25,7 @@ import {
   BodyTooLargeError,
   DEFAULT_MAX_BODY_BYTES,
   isLoopbackHostAllowed,
+  isLoopbackRemoteAddress,
   isSameOriginAllowed,
   readAllowedWebAsset,
   readJsonBody,
@@ -106,6 +107,20 @@ export async function handleWorkbenchHttpRequest(
     return false;
   }
 
+  // 真实网络连接回环边界与宿主 PeerScope 校验：非回环直连若无合法 Peer 鉴权一律拒绝（避免 HTML 泄露 token）
+  const remoteAddress = req.socket?.remoteAddress;
+  if (remoteAddress !== undefined && !isLoopbackRemoteAddress(remoteAddress)) {
+    const peerOk = runtime.peerScopeVerifier ? await runtime.peerScopeVerifier(req) : false;
+    if (!peerOk) {
+      sendJsonResponse(res, 403, {
+        status: 'rejected',
+        code: 'forbidden',
+        reason: '已拒绝非本机回环来源访问工作台资源',
+      });
+      return true;
+    }
+  }
+
   // 回环 Host 与同源校验（仅独立监听或启用端口检查时校验端口）
   const boundPort = runtime.getBoundPort();
   if (!isLoopbackHostAllowed(req.headers.host, runtime.host, boundPort)) {
@@ -132,11 +147,22 @@ export async function handleWorkbenchHttpRequest(
       : `${WORKBENCH_PATH}${url.pathname.slice(prefixWithSlash.length)}`;
   const method = (req.method || 'GET').toUpperCase();
 
-  // 1. 静态入口 & SPA 路由回退
+  // 1. 静态入口 & SPA 路由回退（若宿主注入 peerScopeVerifier，入口 HTML 也必须校验 PeerScope）
   if (canonicalPath === WORKBENCH_PATH) {
     if (method !== 'GET' && method !== 'HEAD') {
       sendJsonResponse(res, 405, { status: 'rejected', code: 'invalid', reason: '请使用 GET 访问工作台页面' });
       return true;
+    }
+    if (runtime.peerScopeVerifier) {
+      const peerOk = await runtime.peerScopeVerifier(req);
+      if (!peerOk) {
+        sendJsonResponse(res, 403, {
+          status: 'rejected',
+          code: 'forbidden',
+          reason: '宿主 Peer 鉴权未通过，禁止下发工作台入口',
+        });
+        return true;
+      }
     }
     try {
       const html = await renderWorkbenchIndexHtml(runtime.publicDir, runtime.token);

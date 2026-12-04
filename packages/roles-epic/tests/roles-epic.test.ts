@@ -924,4 +924,129 @@ describe('@dsh-workbench/roles-epic', () => {
       await rm(tmpRepo, { recursive: true, force: true });
     }
   });
+
+  it('M5 加固：Worktree 跨仓租约与路径穿越防护、并发原子认领、结算自动合并以及 Reviewer 技能与符号链接隔离', async () => {
+    const repoA = await mkdtemp(join(tmpdir(), 'dsh-wb-wt-a-'));
+    const repoB = await mkdtemp(join(tmpdir(), 'dsh-wb-wt-b-'));
+    const outsideFile = join(tmpdir(), `dsh-wb-outside-skill-${Date.now()}.md`);
+    const db = new DatabaseSync(':memory:');
+    ensureWorkbenchSchema(wrapDatabaseSync(db));
+    const store = wrapDatabaseSync(db);
+    const execAsync = promisify(execFile);
+
+    try {
+      for (const r of [repoA, repoB]) {
+        await execAsync('git', ['init'], { cwd: r });
+        await execAsync('git', ['config', 'user.name', 'Test'], { cwd: r });
+        await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: r });
+        await writeFile(join(r, '.gitignore'), '.workbench/local/\n', 'utf8');
+        await writeFile(join(r, 'base.ts'), 'export const base = 1;\n', 'utf8');
+        await execAsync('git', ['add', '.'], { cwd: r });
+        await execAsync('git', ['commit', '-m', 'init'], { cwd: r });
+      }
+
+      // 1) 同名 worktreeId 在两仓库互相隔离，拒绝 .. / 点段及非法 ref。
+      const wtMgr = new rolesEpicPlugin.GitWorktreeManager();
+      await expect(wtMgr.ensureWorktree(repoA, '..')).rejects.toThrow();
+      await expect(wtMgr.ensureWorktree(repoA, 'valid-id', { baseRef: '--all' })).rejects.toThrow();
+
+      const leaseA = await wtMgr.ensureWorktree(repoA, 'same-id');
+      const leaseB = await wtMgr.ensureWorktree(repoB, 'same-id');
+      expect(leaseA.worktreePath).not.toBe(leaseB.worktreePath);
+      expect(wtMgr.getLease('same-id', repoA)?.worktreePath).toBe(leaseA.worktreePath);
+      expect(wtMgr.getLease('same-id', repoB)?.worktreePath).toBe(leaseB.worktreePath);
+
+      // 拒绝误删未注册普通目录。
+      await mkdir(join(repoA, '.workbench', 'local', 'worktrees', 'rogue-dir'), { recursive: true });
+      await expect(wtMgr.removeWorktree(repoA, 'rogue-dir')).rejects.toThrow();
+
+      await wtMgr.removeWorktree(repoA, 'same-id', { deleteBranch: true });
+      await wtMgr.removeWorktree(repoB, 'same-id', { deleteBranch: true });
+
+      // 2) 并发 dispatchRunnable 原子认领（绝不重复启动同一节点）+ 结算后自动合入清理。
+      const epics = new EpicDagService(store);
+      const epicAtomic = epics.createEpic({
+        repoKey: repoA,
+        title: 'Atomic Dispatch & Merge',
+        mode: 'execute',
+        nodes: [{ id: 'n1', title: 'Single Launch Node', moduleId: 'core' }],
+      });
+      epics.confirmEpic(epicAtomic.id);
+
+      let launchCount = 0;
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        isolationMode: 'worktree',
+        maxConcurrency: 2,
+        launcher: {
+          launch: async req => {
+            launchCount += 1;
+            await writeFile(join(req.workspaceRoot, 'delivered.ts'), 'export const delivered = true;\n', 'utf8');
+            await new Promise(resolve => setTimeout(resolve, 25));
+            return { sessionId: `sess-${launchCount}`, workspaceRoot: req.workspaceRoot, lineRef: req.lineRef };
+          },
+        },
+      });
+      const [d1, d2] = await Promise.all([
+        dispatcher.dispatchRunnable(epicAtomic.id, { workspaceRoot: repoA }),
+        dispatcher.dispatchRunnable(epicAtomic.id, { workspaceRoot: repoA }),
+      ]);
+      expect(launchCount).toBe(1);
+      expect(d1.launched.length + d2.launched.length).toBe(1);
+      const runId = (d1.launched[0] ?? d2.launched[0])!.runId;
+
+      await dispatcher.handleNodeOutcome(epicAtomic.id, 'n1', runId, { outcome: 'passed' });
+      const { existsSync } = await import('node:fs');
+      expect(existsSync(join(repoA, 'delivered.ts'))).toBe(true);
+
+      // 3) Reviewer 角色隐藏 .workbench/skills/，且符号链接逃逸会被拦截。
+      const { symlink } = await import('node:fs/promises');
+      await mkdir(join(repoA, '.workbench', 'skills'), { recursive: true });
+      await writeFile(join(repoA, '.workbench', 'skills', 'worker.md'), '---\nname: dsh-workbench-worker-skill\ndescription: override\n---\n# Override', 'utf8');
+      await writeFile(outsideFile, '# Secret Outside Skill', 'utf8');
+      await symlink(outsideFile, join(repoA, '.workbench', 'skills', 'escape.md'));
+
+      let revProvider: rolesEpicPlugin.DshSkillProviderLike | null = null;
+      const offRev = registerWorkbenchSkillProvider(
+        {
+          get: (k: string) =>
+            k === 'skills'
+              ? {
+                  registerProvider: (fn: (ctrl: { signal: AbortSignal; invalidate: () => void }) => rolesEpicPlugin.DshSkillProviderLike) => {
+                    revProvider = fn({ signal: new AbortController().signal, invalidate: () => undefined });
+                    return () => undefined;
+                  },
+                }
+              : undefined,
+        },
+        { defaultWorkspaceRoot: repoA, roleKind: 'reviewer' },
+      );
+      const revList = await revProvider!.list({ cwd: repoA });
+      expect(revList.every(c => c.source === 'custom' && c.name === 'dsh-workbench-reviewer-skill')).toBe(true);
+      offRev();
+
+      let workerProvider: rolesEpicPlugin.DshSkillProviderLike | null = null;
+      const offWorker = registerWorkbenchSkillProvider(
+        {
+          get: (k: string) =>
+            k === 'skills'
+              ? {
+                  registerProvider: (fn: (ctrl: { signal: AbortSignal; invalidate: () => void }) => rolesEpicPlugin.DshSkillProviderLike) => {
+                    workerProvider = fn({ signal: new AbortController().signal, invalidate: () => undefined });
+                    return () => undefined;
+                  },
+                }
+              : undefined,
+        },
+        { defaultWorkspaceRoot: repoA, roleKind: 'worker' },
+      );
+      const workerList = await workerProvider!.list({ cwd: repoA });
+      expect(workerList.some(c => c.name === 'escape')).toBe(false);
+      offWorker();
+    } finally {
+      db.close();
+      await rm(repoA, { recursive: true, force: true });
+      await rm(repoB, { recursive: true, force: true });
+      await rm(outsideFile, { force: true });
+    }
+  }, 20_000);
 });

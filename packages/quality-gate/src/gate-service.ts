@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
-import { join, posix } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import {
   WORKSPACE_DENIED_PREFIXES,
   type CodeAnalysisService,
@@ -175,6 +175,7 @@ export interface QualityGateServiceOptions {
   resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
   invokeReviewer?: ReviewerJudgePort;
   probeFn?: KnowledgeProbeFn;
+  defaultReworkCap?: number;
 }
 
 interface RawGateRunRow {
@@ -308,12 +309,16 @@ export class QualityGateService {
   private readonly invariantCheckers = new Map<string, InvariantChecker>();
   private readonly inFlightTickets = new Map<string, number>();
   private readonly unknownReviews = new UnknownCallReviewStore();
+  private defaultReworkCap?: number;
 
   constructor(options: QualityGateServiceOptions = {}) {
     this.resolveCodeAnalysis = options.resolveCodeAnalysis;
     this.resolveWorkbenchGraph = options.resolveWorkbenchGraph;
     this.invokeReviewer = options.invokeReviewer;
     this.probeFn = options.probeFn;
+    if (typeof options.defaultReworkCap === 'number' && Number.isFinite(options.defaultReworkCap)) {
+      this.defaultReworkCap = Math.max(0, Math.floor(options.defaultReworkCap));
+    }
     if (options.store) {
       this.store = options.store;
       this.ownsFallbackStore = Boolean(options.ownsFallbackStore);
@@ -329,6 +334,15 @@ export class QualityGateService {
 
   getSqlStore(): WorkbenchSqlStore {
     return this.store;
+  }
+
+  /** 动态配置默认连续自动返工上限（供设置页 autoReworkLimit 联动真实门禁）。 */
+  setDefaultReworkCap(cap: number | undefined): void {
+    this.defaultReworkCap = typeof cap === 'number' && Number.isFinite(cap) ? Math.max(0, Math.floor(cap)) : undefined;
+  }
+
+  getDefaultReworkCap(): number | undefined {
+    return this.defaultReworkCap;
   }
 
   /** 若当前仍处于未写入门禁记录的兜底独立库状态，则安全重绑至共享 SQLite 存储。 */
@@ -685,7 +699,8 @@ export class QualityGateService {
 
     const k3Effects: K3Effects = input.k3Facts ? effectsOf(input.k3Facts) : 'none';
     const maxRetries = Math.max(1, input.maxRetries ?? 3);
-    const reworkCap = Math.max(1, input.reworkCap ?? maxRetries);
+    const rawReworkCap = input.reworkCap ?? this.defaultReworkCap ?? maxRetries;
+    const reworkCap = Math.max(0, Math.floor(rawReworkCap));
 
     const deterministicPassed =
       failedCommand === undefined
@@ -766,6 +781,52 @@ export class QualityGateService {
 
     const id = `gate_${randomUUID()}`;
     const createdAt = new Date().toISOString();
+    const canonicalWorkspace = resolve(input.workspaceRoot);
+
+    // 预先构建初始未知副作用复核记录，使其与 gate run 在同一 SQLite 事务内原子落库，绝不依赖事后磁盘文件写入。
+    let initialUnknownReview: UnknownCallReviewRecord | null = null;
+    if (k3Effects === 'unknown') {
+      const obs: UnknownCallReviewObservation[] = [];
+      if (input.k3Facts?.window?.unresolvedCalls) {
+        obs.push({
+          kind: 'unresolved_calls',
+          summary: `${input.k3Facts.window.unresolvedCalls} unresolved tool call(s) reported during turn`,
+        });
+      }
+      if (input.k3Facts?.window?.turnTerminal === false) {
+        obs.push({
+          kind: 'non_terminal_turn',
+          summary: 'Turn ended without clean terminal confirmation',
+        });
+      }
+      for (const p of input.k3Facts?.changedFiles?.possible ?? []) {
+        obs.push({
+          kind: 'possible_file_effect',
+          target: p,
+          summary: `Unverified side-effect candidate on path "${p}"`,
+        });
+      }
+      if (obs.length === 0) {
+        obs.push({
+          kind: 'unknown_side_effect',
+          summary: 'K3 activity tracker reported unknown side-effect state requiring human review',
+        });
+      }
+      initialUnknownReview = {
+        runId: id,
+        ticketId,
+        ...(input.repoKey ? { repoKey: input.repoKey } : {}),
+        ...(input.epicId ? { epicId: input.epicId } : {}),
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        workspaceRoot: canonicalWorkspace,
+        status: 'open',
+        reason: `Pre-PR gate ${id} detected unknown side effects`,
+        observations: obs,
+        createdAt,
+        updatedAt: createdAt,
+        resolvedAt: null,
+      };
+    }
 
     const persisted = this.store.atomic(() => {
       const priorRows = this.store.db
@@ -797,9 +858,18 @@ export class QualityGateService {
       const predecessorRunId = chainRows.length > 0 ? chainRows[chainRows.length - 1]!.id : null;
       const ordinal = chainRows.length + 1;
 
-      const hitReworkCap = !passed && (ordinal >= reworkCap || attempt >= maxRetries);
+      // 连续返工次数：从最近一次 pass 之后连续失败次数起算（含本次失败），不把历史已通过轮次混入当前返工封顶。
+      let consecutiveFailures = passed ? 0 : 1;
+      if (!passed) {
+        for (let i = chainRows.length - 1; i >= 0; i -= 1) {
+          if (chainRows[i]!.verdict === 'pass') break;
+          consecutiveFailures += 1;
+        }
+      }
+
+      const hitReworkCap = !passed && (consecutiveFailures >= reworkCap || attempt >= maxRetries);
       const stopReason: 'auto_rework_cap_reached' | null =
-        !passed && ordinal >= reworkCap ? 'auto_rework_cap_reached' : null;
+        !passed && consecutiveFailures >= reworkCap ? 'auto_rework_cap_reached' : null;
       const verdict: GateVerdict = passed ? 'pass' : hitReworkCap ? 'escalated' : 'retry';
       // 达到重试阈值当次（attempt <= maxRetries）触发 Tier1 方向纠偏；超阈值后（attempt > maxRetries）升级 Tier2 交接/重置。
       const rescueTier: RescueTier | undefined =
@@ -839,7 +909,7 @@ export class QualityGateService {
         reasons.push(`K3 side-effect check reported "${k3Effects}" unresolved/unverified effects.`);
       }
       if (stopReason === 'auto_rework_cap_reached') {
-        reasons.push(`Auto-rework cap reached (${ordinal}/${reworkCap}); escalated for human decision.`);
+        reasons.push(`Auto-rework cap reached (${consecutiveFailures}/${reworkCap}); escalated for human decision.`);
       }
 
       const feedback = passed
@@ -860,12 +930,14 @@ export class QualityGateService {
         anchor,
         outcomes,
         ordinal,
+        consecutiveFailures,
         predecessorRunId,
         stopReason,
-        workspaceRoot: input.workspaceRoot,
+        workspaceRoot: canonicalWorkspace,
         ...(input.repoKey ? { repoKey: input.repoKey } : {}),
         ...(input.epicId ? { epicId: input.epicId } : {}),
         ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        ...(initialUnknownReview ? { unknownCallReview: initialUnknownReview } : {}),
         ...(rescueTier !== undefined ? { rescueTier } : {}),
         feedback,
       };
@@ -890,45 +962,10 @@ export class QualityGateService {
       return { attempt, ordinal, predecessorRunId, stopReason, verdict, feedback, rescueTier };
     });
 
-    let unknownCallReview: UnknownCallReviewRecord | null = null;
-    if (k3Effects === 'unknown') {
-      const obs: UnknownCallReviewObservation[] = [];
-      if (input.k3Facts?.window?.unresolvedCalls) {
-        obs.push({
-          kind: 'unresolved_calls',
-          summary: `${input.k3Facts.window.unresolvedCalls} unresolved tool call(s) reported during turn`,
-        });
-      }
-      if (input.k3Facts?.window?.turnTerminal === false) {
-        obs.push({
-          kind: 'non_terminal_turn',
-          summary: 'Turn ended without clean terminal confirmation',
-        });
-      }
-      for (const p of input.k3Facts?.changedFiles?.possible ?? []) {
-        obs.push({
-          kind: 'possible_file_effect',
-          target: p,
-          summary: `Unverified side-effect candidate on path "${p}"`,
-        });
-      }
-      if (obs.length === 0) {
-        obs.push({
-          kind: 'unknown_side_effect',
-          summary: 'K3 activity tracker reported unknown side-effect state requiring human review',
-        });
-      }
-      unknownCallReview = this.unknownReviews.openOrUpdate({
-        runId: id,
-        ticketId,
-        ...(input.repoKey ? { repoKey: input.repoKey } : {}),
-        ...(input.epicId ? { epicId: input.epicId } : {}),
-        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
-        workspaceRoot: input.workspaceRoot,
-        reason: `Pre-PR gate ${id} detected unknown side effects`,
-        observations: obs,
-      });
+    if (initialUnknownReview) {
+      this.unknownReviews.syncRecord(initialUnknownReview);
     }
+    const unknownCallReview = initialUnknownReview;
 
     return {
       id,
@@ -1049,7 +1086,7 @@ export class QualityGateService {
       const ws =
         filter.workspaceRoot
         ?? (typeof rec.evidence['workspaceRoot'] === 'string' ? rec.evidence['workspaceRoot'] : undefined);
-      const review = this.unknownReviews.get(rec.id, ws);
+      const review = this.getUnknownCallReview(rec.id, ws);
       return {
         runId: rec.id,
         ticketId: rec.ticketId,
@@ -1070,8 +1107,90 @@ export class QualityGateService {
     return { rounds };
   }
 
+  private extractAuthoritativeReviewFromRow(row: RawGateRunRow): UnknownCallReviewRecord | null {
+    try {
+      const evidence = JSON.parse(row.evidence_json) as Record<string, unknown>;
+      const raw = evidence['unknownCallReview'] as Partial<UnknownCallReviewRecord> | undefined;
+      if (raw && typeof raw.runId === 'string' && typeof raw.ticketId === 'string') {
+        return {
+          ...raw,
+          runId: row.id,
+          ticketId: row.ticket_id,
+          ...(typeof evidence['workspaceRoot'] === 'string' ? { workspaceRoot: resolve(evidence['workspaceRoot']) } : {}),
+          status: raw.status === 'held' || raw.status === 'resolved' ? raw.status : 'open',
+          observations: Array.isArray(raw.observations) ? raw.observations : [],
+          createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : row.created_at,
+          updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : row.created_at,
+        };
+      }
+      if (row.k3_effects === 'unknown') {
+        return {
+          runId: row.id,
+          ticketId: row.ticket_id,
+          ...(typeof evidence['repoKey'] === 'string' ? { repoKey: evidence['repoKey'] } : {}),
+          ...(typeof evidence['epicId'] === 'string' ? { epicId: evidence['epicId'] } : {}),
+          ...(typeof evidence['nodeId'] === 'string' ? { nodeId: evidence['nodeId'] } : {}),
+          ...(typeof evidence['workspaceRoot'] === 'string' ? { workspaceRoot: resolve(evidence['workspaceRoot']) } : {}),
+          status: 'open',
+          observations: [{ kind: 'unknown_side_effect', summary: 'K3 activity tracker reported unknown side-effect state' }],
+          createdAt: row.created_at,
+          updatedAt: row.created_at,
+          resolvedAt: null,
+        };
+      }
+    } catch {
+      // 忽略损坏行。
+    }
+    return null;
+  }
+
+  private mutateAuthoritativeReview(
+    runId: string,
+    workspaceRoot: string | undefined,
+    updater: (existing: UnknownCallReviewRecord) => UnknownCallReviewRecord,
+  ): UnknownCallReviewRecord | null {
+    const canonicalFilterRoot = workspaceRoot ? resolve(workspaceRoot) : undefined;
+    const updated = this.store.atomic(() => {
+      const row = this.store.db
+        .prepare('SELECT * FROM workbench_gate_runs WHERE id = ?')
+        .get(runId) as RawGateRunRow | undefined;
+      if (!row) return null;
+      const evidence = JSON.parse(row.evidence_json) as Record<string, unknown>;
+      const rowRoot = typeof evidence['workspaceRoot'] === 'string' ? resolve(evidence['workspaceRoot']) : undefined;
+      if (canonicalFilterRoot && rowRoot && canonicalFilterRoot !== rowRoot) {
+        return null;
+      }
+      const existing = this.extractAuthoritativeReviewFromRow(row) ?? this.unknownReviews.get(runId, rowRoot ?? canonicalFilterRoot);
+      if (!existing) return null;
+      const next = updater(existing);
+      evidence['unknownCallReview'] = next;
+      this.store.db
+        .prepare('UPDATE workbench_gate_runs SET evidence_json = ? WHERE id = ?')
+        .run(JSON.stringify(evidence), runId);
+      return next;
+    });
+    if (updated) {
+      this.unknownReviews.syncRecord(updated);
+      return updated;
+    }
+    return null;
+  }
+
   getUnknownCallReview(runId: string, workspaceRoot?: string): UnknownCallReviewRecord | null {
-    return this.unknownReviews.get(runId, workspaceRoot);
+    const canonicalRoot = workspaceRoot ? resolve(workspaceRoot) : undefined;
+    const row = this.store.db
+      .prepare('SELECT * FROM workbench_gate_runs WHERE id = ?')
+      .get(runId) as RawGateRunRow | undefined;
+    if (row) {
+      const fromRow = this.extractAuthoritativeReviewFromRow(row);
+      if (fromRow) {
+        if (canonicalRoot && fromRow.workspaceRoot && resolve(fromRow.workspaceRoot) !== canonicalRoot) {
+          return null;
+        }
+        return fromRow;
+      }
+    }
+    return this.unknownReviews.get(runId, canonicalRoot);
   }
 
   listUnknownCallReviews(filter: {
@@ -1081,13 +1200,61 @@ export class QualityGateService {
     nodeId?: string;
     workspaceRoot?: string;
   } = {}): UnknownCallReviewRecord[] {
-    return this.unknownReviews.list(filter);
+    const canonicalRoot = filter.workspaceRoot ? resolve(filter.workspaceRoot) : undefined;
+    const byRunId = new Map<string, UnknownCallReviewRecord>();
+
+    // 1. 优先从 SQLite `workbench_gate_runs.evidence_json` 加载权威状态。
+    const rows = (
+      filter.ticketId
+        ? this.store.db.prepare('SELECT * FROM workbench_gate_runs WHERE ticket_id = ? ORDER BY created_at ASC, attempt ASC').all(filter.ticketId)
+        : this.store.db.prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC').all()
+    ) as unknown as RawGateRunRow[];
+    for (const row of rows) {
+      const rec = this.extractAuthoritativeReviewFromRow(row);
+      if (!rec) continue;
+      if (canonicalRoot && (!rec.workspaceRoot || resolve(rec.workspaceRoot) !== canonicalRoot)) continue;
+      byRunId.set(rec.runId, rec);
+    }
+
+    // 2. 补充兼容仅写入磁盘派生视图（或无 DB 行单测）且属于目标工作区的记录。
+    for (const diskRec of this.unknownReviews.list({
+      ...(filter.ticketId ? { ticketId: filter.ticketId } : {}),
+      ...(canonicalRoot ? { workspaceRoot: canonicalRoot } : {}),
+    })) {
+      if (!byRunId.has(diskRec.runId)) {
+        byRunId.set(diskRec.runId, diskRec);
+      }
+    }
+
+    return [...byRunId.values()]
+      .filter(rec => {
+        if (canonicalRoot && (!rec.workspaceRoot || resolve(rec.workspaceRoot) !== canonicalRoot)) return false;
+        if (filter.status && rec.status !== filter.status) return false;
+        if (filter.ticketId && rec.ticketId !== filter.ticketId) return false;
+        if (filter.epicId && rec.epicId !== filter.epicId) return false;
+        if (filter.nodeId && rec.nodeId !== filter.nodeId) return false;
+        return true;
+      })
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
   }
 
   holdUnknownCallReview(
     runId: string,
     opts: { reason?: string; resolvedBy?: string; workspaceRoot?: string } = {},
   ): UnknownCallReviewRecord | null {
+    const dbUpdated = this.mutateAuthoritativeReview(runId, opts.workspaceRoot, existing => {
+      const now = new Date().toISOString();
+      return {
+        ...existing,
+        status: 'held',
+        decision: 'hold',
+        ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+        ...(opts.resolvedBy !== undefined ? { resolvedBy: opts.resolvedBy } : {}),
+        updatedAt: now,
+        resolvedAt: null,
+      };
+    });
+    if (dbUpdated) return dbUpdated;
     return this.unknownReviews.hold(runId, opts);
   }
 
@@ -1095,6 +1262,21 @@ export class QualityGateService {
     runId: string,
     opts: { reason?: string; workspaceRoot?: string } = {},
   ): UnknownCallReviewRecord | null {
+    const dbUpdated = this.mutateAuthoritativeReview(runId, opts.workspaceRoot, existing => {
+      const now = new Date().toISOString();
+      const next: UnknownCallReviewRecord = {
+        ...existing,
+        status: existing.status === 'held' ? 'open' : existing.status,
+        ...(existing.status === 'held' ? { decision: undefined } : {}),
+        ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+        updatedAt: now,
+      };
+      if (next.decision === undefined) {
+        delete next.decision;
+      }
+      return next;
+    });
+    if (dbUpdated) return dbUpdated;
     return this.unknownReviews.releaseHold(runId, opts);
   }
 
@@ -1102,6 +1284,19 @@ export class QualityGateService {
     runId: string,
     opts: { decision: 'approve' | 'rework'; reason?: string; resolvedBy?: string; workspaceRoot?: string },
   ): UnknownCallReviewRecord | null {
+    const dbUpdated = this.mutateAuthoritativeReview(runId, opts.workspaceRoot, existing => {
+      const now = new Date().toISOString();
+      return {
+        ...existing,
+        status: 'resolved',
+        decision: opts.decision,
+        ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+        ...(opts.resolvedBy !== undefined ? { resolvedBy: opts.resolvedBy } : {}),
+        updatedAt: now,
+        resolvedAt: now,
+      };
+    });
+    if (dbUpdated) return dbUpdated;
     return this.unknownReviews.resolve(runId, opts);
   }
 
@@ -1122,14 +1317,18 @@ export class QualityGateService {
     const ws =
       input.workspaceRoot
       ?? (typeof latestRecord?.evidence['workspaceRoot'] === 'string' ? latestRecord.evidence['workspaceRoot'] : undefined);
-    const ticketReviews = this.unknownReviews.list({
+    const ticketReviews = this.listUnknownCallReviews({
       ticketId: input.ticketId,
       ...(ws ? { workspaceRoot: ws } : {}),
     });
     const hasOpenUnknownCallReview = ticketReviews.some(r => r.status === 'open' || r.status === 'held');
     const latestReview = ticketReviews.length > 0 ? ticketReviews[ticketReviews.length - 1] : null;
 
-    const decision = canRelease(latestRunView, input.currentAnchor ?? latestRunView?.anchor, input.policy, input.humanApproval, {
+    // 显式传入 currentAnchor=null 时禁止回退旧门禁锚点，必须按 anchor_unknown 阻断放行。
+    const effectiveCurrentAnchor =
+      input.currentAnchor !== undefined ? input.currentAnchor : latestRunView?.anchor;
+
+    const decision = canRelease(latestRunView, effectiveCurrentAnchor, input.policy, input.humanApproval, {
       hasOpenUnknownCallReview,
       stopReason,
     });

@@ -1077,4 +1077,144 @@ describe('@dsh-workbench/quality-gate', () => {
       db.close();
     }
   });
+
+  it('M5 加固：历史 pass 不污染连续返工计数、null 锚点禁止回退、SQLite 恢复损坏 JSON、PR 拦截受未决复核与 Reviewer skill 守卫', async () => {
+    const db = new DatabaseSync(':memory:');
+    const store = wrapDatabaseSync(db);
+    const gate = new QualityGateService({ store });
+    const execAsync = promisify(execFile);
+
+    try {
+      await execAsync('git', ['init'], { cwd: workspace });
+      await execAsync('git', ['config', 'user.name', 'Test'], { cwd: workspace });
+      await execAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace });
+      await writeFile(join(workspace, '.gitignore'), '.workbench/local/\n', 'utf8');
+      await writeFile(join(workspace, 'mod.ts'), 'export const x = 1;\n', 'utf8');
+      await execAsync('git', ['add', '.'], { cwd: workspace });
+      await execAsync('git', ['commit', '-m', 'init'], { cwd: workspace });
+
+      // 1) 历史有 2 次 pass 后再首次失败，reworkCap=2 不得误触发 auto_rework_cap_reached；第 2 次连续失败才触发。
+      for (let i = 0; i < 2; i += 1) {
+        const p = await gate.evaluatePrePrGate({
+          ticketId: 'T-CONSEC-1',
+          workspaceRoot: workspace,
+          commands: ['node -e "process.exit(0)"'],
+          runFormalDiff: false,
+          runDuplicateCheck: false,
+          reworkCap: 2,
+          maxRetries: 5,
+        });
+        expect(p.verdict).toBe('pass');
+      }
+      const f1 = await gate.evaluatePrePrGate({
+        ticketId: 'T-CONSEC-1',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(1)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        reworkCap: 2,
+        maxRetries: 5,
+      });
+      expect(f1.stopReason).toBeNull();
+      expect(f1.verdict).toBe('retry');
+
+      const f2 = await gate.evaluatePrePrGate({
+        ticketId: 'T-CONSEC-1',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(1)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        reworkCap: 2,
+        maxRetries: 5,
+      });
+      expect(f2.stopReason).toBe('auto_rework_cap_reached');
+      expect(f2.verdict).toBe('escalated');
+
+      // 2) 损坏磁盘 unknown-call-reviews JSON 时，仍可由 SQLite workbench_gate_runs.evidence_json 恢复权威复核单；
+      // 且显式传入 currentAnchor: null 必须按 anchor_unknown 阻断放行。
+      const rUnk = await gate.evaluatePrePrGate({
+        ticketId: 'T-AUTH-1',
+        workspaceRoot: workspace,
+        commands: ['node -e "process.exit(0)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+        k3Facts: { status: 'unknown', window: { turnTerminal: false } },
+      });
+      await writeFile(join(workspace, '.workbench', 'local', 'unknown-call-reviews', `${rUnk.id}.json`), '{broken json', 'utf8');
+      const freshGate = new QualityGateService({ store });
+      expect(freshGate.getUnknownCallReview(rUnk.id, workspace)?.status).toBe('open');
+
+      const nullAnchorBlocked = freshGate.evaluateReleaseGate({
+        ticketId: 'T-CONSEC-1',
+        currentAnchor: null,
+        policy: { requiredDeterministicKeys: ['cmd:checks'], allowHumanApproval: false },
+        workspaceRoot: workspace,
+      });
+      expect(nullAnchorBlocked.allowed).toBe(false);
+      expect(nullAnchorBlocked.blockers).toContain('anchor_unknown');
+
+      // 3) 真实 Cordis 插件：codeAnalysis + qualityGate 共存时普通工具放行；PR 拦截若仍有历史 open 复核则拒绝；
+      // Reviewer guards 拦截非 dsh-workbench-reviewer-skill 的 skill 工具调用。
+      const ctx = new Context();
+      const guards: Array<(exec: unknown) => unknown> = [];
+      ctx.provide('tools', {
+        guard: (fn: (exec: unknown) => unknown) => {
+          guards.push(fn);
+          return () => undefined;
+        },
+      });
+      const codeAnalysisMod = await import('@dsh-workbench/code-analysis');
+      const fCode = await ctx.plugin(codeAnalysisMod, { defaultWorkspaceRoot: workspace, registerTools: false });
+      const fGate = await ctx.plugin(qualityGatePlugin, {
+        defaultWorkspaceRoot: workspace,
+        commands: ['node -e "process.exit(0)"'],
+        runFormalDiff: false,
+        runDuplicateCheck: false,
+      });
+      try {
+        const wf = (ctx as unknown as {
+          waterfall: (ev: string, exec: unknown, next: () => Promise<unknown>) => Promise<{ kind: string; reason?: string }>;
+          emit: (ev: string, exec: unknown, result?: unknown) => void;
+        }).waterfall.bind(ctx);
+        const emit = (ctx as unknown as {
+          emit: (ev: string, exec: unknown, result?: unknown) => void;
+        }).emit.bind(ctx);
+
+        const readRes = await wf(
+          'tools/pre-execute',
+          { id: 'r-1', name: 'read_file', arguments: { path: 'mod.ts' }, agent: { id: 'worker-T-PR-UNK' } },
+          async () => ({ kind: 'allow' }),
+        );
+        expect(readRes.kind).toBe('allow');
+
+        // 第 1 轮在存在未完成工具调用时触发 gh pr create -> 生成 open 复核并拦截。
+        await wf('tools/pre-execute', { id: 'c-pend', name: 'bash', arguments: { command: 'echo 1' }, agent: { id: 'worker-T-PR-UNK' } }, async () => ({ kind: 'allow' }));
+        const pr1 = await wf('tools/pre-execute', { name: 'bash', arguments: { command: 'gh pr create --title x' }, agent: { id: 'worker-T-PR-UNK' } }, async () => ({ kind: 'allow' }));
+        expect(pr1.kind).toBe('deny');
+
+        // 即使第 2 轮存在干净配对 read（新窗口 K3=none 且检查 pass），历史未裁决的 open 未知复核仍必须阻断 PR。
+        await wf('tools/pre-execute', { id: 'c-clean-2', name: 'read', arguments: { path: 'mod.ts' }, agent: { id: 'worker-T-PR-UNK' } }, async () => ({ kind: 'allow' }));
+        emit('tools/result', { id: 'c-clean-2', name: 'read', arguments: { path: 'mod.ts' }, agent: { id: 'worker-T-PR-UNK' } }, { isError: false });
+        const pr2 = await wf('tools/pre-execute', { name: 'bash', arguments: { command: 'gh pr create --title x' }, agent: { id: 'worker-T-PR-UNK' } }, async () => ({ kind: 'allow' }));
+        expect(pr2.kind).toBe('deny');
+        expect(pr2.reason).toContain('unknown_call_review_pending');
+
+        const revSkillBlock = guards
+          .map(g => g({ name: 'skill', arguments: { name: 'custom-workspace-skill' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
+          .find(Boolean) as { info?: { code?: string } } | undefined;
+        expect(revSkillBlock?.info?.code).toBe('REVIEWER_TOOL_DENIED');
+
+        const revBuiltinSkillAllow = guards
+          .map(g => g({ name: 'skill', arguments: { name: 'dsh-workbench-reviewer-skill' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
+          .find(Boolean);
+        expect(revBuiltinSkillAllow).toBeUndefined();
+      } finally {
+        await fGate.dispose();
+        await fCode.dispose();
+      }
+    } finally {
+      gate.close();
+      db.close();
+    }
+  });
 });

@@ -168,16 +168,30 @@ export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void
   }
 
   // M5-A: 记录 bash/pwsh 执行前的非破坏性 tree OID，以便 tools/result 时做精确增量 diff 标脏。
+  // 作为 Cordis tools/pre-execute waterfall 监听者，每条分支都必须显式调用并返回 next()。
   const preShellTrees = new WeakMap<object, Promise<string | null>>();
-  const offPreExec = ctxLike.on('tools/pre-execute', rawExec => {
+  const offPreExec = (
+    ctxLike as unknown as {
+      on(event: string, listener: (exec: unknown, next?: () => unknown) => unknown): () => void;
+    }
+  ).on('tools/pre-execute', async (rawExec, next) => {
+    const continueNext = (): unknown => (typeof next === 'function' ? next() : undefined);
     const exec = rawExec as { name?: unknown; agent?: DshAgentLike } | undefined;
-    if (!exec || typeof exec !== 'object') return;
+    if (!exec || typeof exec !== 'object') {
+      return continueNext();
+    }
     const toolName = typeof exec.name === 'string' ? exec.name : '';
-    if (toolName !== 'bash' && toolName !== 'pwsh') return;
+    if (toolName !== 'bash' && toolName !== 'pwsh') {
+      return continueNext();
+    }
     const root = resolveAgentWorkspaceRootStrict(ctx, exec.agent, config.defaultWorkspaceRoot);
-    if (!root) return;
+    if (!root) {
+      return continueNext();
+    }
     const snapTask = service.trackBackgroundProbe(service.snapshotWorkspaceTree(root));
     preShellTrees.set(exec, snapTask);
+    await snapTask.catch(() => null);
+    return continueNext();
   });
   if (typeof offPreExec === 'function') disposers.push(offPreExec);
 
@@ -245,7 +259,9 @@ export function apply(ctx: Context, config: CodeAnalysisPluginConfig = {}): void
 export { PathBoundary, type PathBoundaryOptions, type BoundaryReadFile, type BoundaryBatchResult } from './path-boundary.js';
 export {
   captureWorktreeTreeOid,
+  cleanupWorkspaceProbeEnv,
   CodeAnalysisService,
+  getWorkspaceProbeGitEnv,
   gitBlobId,
   messageOf,
   type BashProbeDirtyResult,

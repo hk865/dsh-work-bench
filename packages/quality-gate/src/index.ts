@@ -15,6 +15,8 @@ export const name = 'dsh-workbench-quality-gate';
 export const Config = s.object({
   maxRetries: s.number().min(1).max(10).step(1).default(3)
     .description('Maximum deterministic pre-PR gate failures before escalating to person/reviewer.'),
+  reworkCap: s.number().min(0).max(20).step(1)
+    .description('Maximum consecutive rework rounds before escalating with auto_rework_cap_reached.'),
   commands: s.array(s.string()).default([])
     .description('Shell commands to execute as deterministic pre-PR checks.'),
   runFormalDiff: s.boolean().default(false)
@@ -29,6 +31,7 @@ export const Config = s.object({
 
 export interface QualityGateConfig {
   maxRetries?: number;
+  reworkCap?: number;
   commands?: string[];
   runFormalDiff?: boolean;
   runDuplicateCheck?: boolean;
@@ -196,6 +199,7 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     ownsFallbackStore,
     resolveCodeAnalysis: () => ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
     resolveWorkbenchGraph: () => ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined,
+    ...(typeof config.reworkCap === 'number' ? { defaultReworkCap: config.reworkCap } : {}),
   });
 
   // 处理插件加载顺序倒挂：quality-gate 先于 workbench-graph 挂载时，待其就绪后将空兜底库重绑为共享库。
@@ -258,7 +262,7 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
       // 记录非 Pre-PR 工具的调用开始，并在被拒绝或取消时回滚 pending 状态。
       const callKey = k3Tracker.recordPreExecute(agentId, exec.name, extractToolCallId(exec));
       const decision = await next();
-      if (decision.kind !== 'allow') {
+      if (!decision || decision.kind !== 'allow') {
         k3Tracker.cancelPreExecute(agentId, callKey, exec.name);
       }
       return decision;
@@ -278,17 +282,19 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
       args && typeof args === 'object' && typeof (args as { pr_number?: unknown }).pr_number === 'number'
         ? (args as { pr_number: number }).pr_number
         : null;
+    const workspaceRoot = resolveWorkspaceRoot(ctxLike, exec, config.defaultWorkspaceRoot);
     const k3Facts = agentId ? k3Tracker.snapshot(agentId) : undefined;
 
     const evalPromise = service.evaluatePrePrGate(
       {
         ticketId,
-        workspaceRoot: resolveWorkspaceRoot(ctxLike, exec, config.defaultWorkspaceRoot),
+        workspaceRoot,
         prNumber,
         commands: config.commands ?? [],
         runFormalDiff: config.runFormalDiff ?? false,
         runDuplicateCheck: config.runDuplicateCheck ?? false,
         maxRetries: config.maxRetries ?? 3,
+        ...(service.getDefaultReworkCap() !== undefined ? { reworkCap: service.getDefaultReworkCap() } : {}),
         ...(k3Facts !== undefined ? { k3Facts } : {}),
       },
       exec.signal,
@@ -318,7 +324,22 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     }
 
     if (result.verdict === 'pass') {
-      return next();
+      const pendingReviews = service
+        .listUnknownCallReviews({ ticketId, workspaceRoot })
+        .filter(r => r.status === 'open' || r.status === 'held');
+      if (pendingReviews.length === 0) {
+        return next();
+      }
+      const pendingReason = `Pre-PR gate blocked (unknown_call_review_pending: ${pendingReviews.map(r => r.runId).join(', ')})`;
+      return {
+        kind: 'deny',
+        reason: pendingReason,
+        info: {
+          name: 'QualityGateRetry',
+          code: 'QUALITY_GATE_RETRY',
+          reason: pendingReason,
+        },
+      };
     }
 
     return {
@@ -364,6 +385,23 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
             return {
               reason: 'Reviewer access denied for restricted knowledge directory command',
               info: { name: 'ReviewerPathDenied', code: 'REVIEWER_PATH_DENIED' },
+            };
+          }
+        }
+        if (exec.name === 'skill') {
+          const rec = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+          const requestedSkill =
+            typeof rec['name'] === 'string'
+              ? rec['name'].trim()
+              : typeof rec['skill'] === 'string'
+                ? rec['skill'].trim()
+                : typeof rec['skillName'] === 'string'
+                  ? rec['skillName'].trim()
+                  : '';
+          if (requestedSkill !== 'dsh-workbench-reviewer-skill') {
+            return {
+              reason: `Reviewer access denied for workspace/non-reviewer skill: ${requestedSkill || '(unspecified)'}`,
+              info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
             };
           }
         }

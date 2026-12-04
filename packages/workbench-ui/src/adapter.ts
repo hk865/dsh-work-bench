@@ -494,6 +494,11 @@ export class WorkbenchHostAdapter {
     return this.runStepStore.recordRunStep(input);
   }
 
+  /** 将运行期会话 ID 与正式 runId 绑定，迁移此前落入 `session:<id>` 临时桶的步骤。 */
+  bindSessionRun(sessionId: string, runId: string, workspaceRoot?: string): void {
+    this.runStepStore.bindSessionRun(sessionId, runId, workspaceRoot);
+  }
+
   private findAttemptByRunId(
     ws: WorkspaceRegistration,
     runId: string,

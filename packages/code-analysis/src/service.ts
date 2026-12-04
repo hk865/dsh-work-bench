@@ -47,7 +47,12 @@ import {
   type WorkspaceEntry,
 } from './service-types.js';
 import { executeSymbolQuery } from './symbol-query.js';
-import { captureWorktreeTreeOid, probeDirtyPathsCore } from './tree-probe.js';
+import {
+  captureWorktreeTreeOid,
+  cleanupWorkspaceProbeEnv,
+  getWorkspaceProbeGitEnv,
+  probeDirtyPathsCore,
+} from './tree-probe.js';
 import { createWorkspaceAccessFactory } from './workspace/access.js';
 import { DEFAULT_MAX_RECORD_BYTES, type CodeFileIndexRecord, type CodeIndexStore } from './workspace/code-index-store.js';
 import { readContinuationCurrentFile } from './workspace/continuation-diff-reads.js';
@@ -69,8 +74,46 @@ import { WorkingSetCodeIndex } from './workspace/working-set-index.js';
 import { gitBlobId, pickObjectFormat, readHead, readRef } from './workspace/workspace-change-capture.js';
 import { createWorkspaceTools, DEFAULT_WORKSPACE_LIMITS, type WorkspaceToolsHandle } from './workspace/workspace-tools.js';
 
-export * from './service-types.js';
-export { captureWorktreeTreeOid } from './tree-probe.js';
+export {
+  BASH_PROBE_MAX_INCREMENTAL_PATHS,
+  DEFAULT_DIFF_MAX_BYTES,
+  detectLanguage,
+  formatDiffSummary,
+  getPythonScriptDigest,
+  mapCppRowToCompactHit,
+  matchesSubstring,
+  MAX_PATH_INVALIDATION_KEYS,
+  nativeSymbolsToHits,
+  normalizeQueryPathArg,
+  normalizeWorkspaceRelPath,
+  scopeIdFor,
+  toCompactHit,
+  TREE_CAPTURE_TIMEOUT_MS,
+  truncateUtf8,
+  workspaceIdFor,
+  type BashProbeDirtyResult,
+  type CodeAnalysisServiceOptions,
+  type CodeLanguage,
+  type CompactSymbolHit,
+  type ExternalSymbolReferenceSite,
+  type ExternalSymbolsHost,
+  type ExternalSymbolSummary,
+  type FileAccessEvent,
+  type FileExternalSymbolsResult,
+  type FileGraphOptions,
+  type FileGraphResult,
+  type FreshnessMode,
+  type GitBlobInfo,
+  type SymbolOperation,
+  type SymbolQueryHost,
+  type SymbolQueryOptions,
+  type SymbolQueryResult,
+  type WorkspaceDiffChange,
+  type WorkspaceDiffOptions,
+  type WorkspaceDiffResult,
+  type WorkspaceEntry,
+} from './service-types.js';
+export { captureWorktreeTreeOid, cleanupWorkspaceProbeEnv, getWorkspaceProbeGitEnv } from './tree-probe.js';
 
 export class CodeAnalysisService {
   private readonly entries = new Map<string, WorkspaceEntry>();
@@ -167,7 +210,7 @@ export class CodeAnalysisService {
     this.pendingProbes.add(task);
     void task.finally(() => {
       this.pendingProbes.delete(task);
-    });
+    }).catch(() => {});
     return task;
   }
 
@@ -707,6 +750,7 @@ export class CodeAnalysisService {
    */
   async close(): Promise<void> {
     await this.waitForPendingProbes();
+    const roots = [...new Set([...this.entries.keys(), ...this.lastShellTreeByWorkspace.keys()])];
     this.workingSet.clear();
     this.lastShellTreeByWorkspace.clear();
     const closing = [...this.entries.values()].map(async entry => {
@@ -714,6 +758,7 @@ export class CodeAnalysisService {
     });
     this.entries.clear();
     await Promise.allSettled(closing);
+    await Promise.allSettled(roots.map(r => cleanupWorkspaceProbeEnv(r)));
   }
 }
 

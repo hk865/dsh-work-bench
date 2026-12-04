@@ -75,6 +75,13 @@ export function isLoopbackHostname(hostname: string): boolean {
   return name === '127.0.0.1' || name === '::1' || name === 'localhost';
 }
 
+/** 判断 TCP Socket 对端 IP 是否为真实本机回环地址（防止 Host 头伪造绕过）。 */
+export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  const addr = remoteAddress.trim().toLowerCase();
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 /** 解析 Host 或 Origin 中的主机名与端口。 */
 function parseHostPort(hostHeader: string): { hostname: string; port: string } | null {
   try {
