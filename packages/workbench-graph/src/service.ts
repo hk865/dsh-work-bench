@@ -31,6 +31,15 @@ import { runGetStaleSummary, runLintKnowledge } from './lint-ops.js';
 import { hasDecodeError, parseMetaJson, repoKeyFor } from './note-helpers.js';
 import { runArchiveNote, runRecordNote, runVerifyNote } from './note-ops.js';
 import { runFind, runLook } from './query-ops.js';
+import {
+  runClearWorktreeOverlay,
+  runDetectOverlayCollisions,
+  runListSharedContractNotes,
+  runListSharedContractsForProjection,
+  runListWorktreeOverlays,
+  runProjectWorktreeOverlay,
+  runPublishSharedContractNote,
+} from './overlay-ops.js';
 import { ReconcileScheduler, type KnowledgeProbeFn } from './reconcile-scheduler.js';
 import { runReconcile } from './reconcile-ops.js';
 import { runCheckSemanticLinks, runListSemanticFlows, runListSemanticLinks } from './semantic-links-ops.js';
@@ -40,9 +49,11 @@ import type { WorkbenchSqlStore } from './schema.js';
 import type {
   ArchiveNoteResult, BootstrapArchitectureOptions, BootstrapArchitectureResult, CompareArchitectureResult,
   DeepenArchitectureOptions, DeepenArchitectureResult, GraphFindResult, GraphLookResult, GraphServiceHost,
-  LoadedArchitectureCatalog, ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult,
-  SemanticFlowRecord, SemanticLinkCheckResult, SemanticLinkRecord, VerifyNoteResult, VerifyState,
-  WorkbenchGraphServiceOptions,
+  LoadedArchitectureCatalog, OverlayCollisionItem, OverlayCollisionKind, OverlayCollisionReport,
+  ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult, SemanticFlowRecord,
+  SemanticLinkCheckResult, SemanticLinkRecord, SharedContractNoteInput, SharedContractNoteRecord,
+  VerifyNoteResult, VerifyState, WorkbenchGraphServiceOptions, WorktreeOverlayInput, WorktreeOverlayRecord,
+  WorktreeOverlaySymbolTouch,
 } from './service-types.js';
 
 export {
@@ -68,6 +79,9 @@ export {
   type KnowledgeScanResult,
   type LoadedArchitectureCatalog,
   type NoteRoutingCard,
+  type OverlayCollisionItem,
+  type OverlayCollisionKind,
+  type OverlayCollisionReport,
   type PendingVerifyReason,
   type ReconcileReport,
   type ReconcileTrigger,
@@ -80,10 +94,15 @@ export {
   type SemanticLinkEndpointInfo,
   type SemanticLinkRecord,
   type SemanticVerificationState,
+  type SharedContractNoteInput,
+  type SharedContractNoteRecord,
   type VerifyNoteResult,
   type VerifyReason,
   type VerifyState,
   type WorkbenchGraphServiceOptions,
+  type WorktreeOverlayInput,
+  type WorktreeOverlayRecord,
+  type WorktreeOverlaySymbolTouch,
 } from './service-types.js';
 
 export class WorkbenchGraphService {
@@ -232,6 +251,8 @@ export class WorkbenchGraphService {
         }
         return out;
       },
+      listSharedContractsForProjection: (repoKey, lineRef, query): readonly SharedContractNoteRecord[] =>
+        runListSharedContractsForProjection(this.asHost(), repoKey, lineRef, query),
       listKnowledgeSources: () => this.listKnowledgeSources(),
     };
     return createWorkbenchContextProvider(backend, binding);
@@ -372,7 +393,106 @@ export class WorkbenchGraphService {
   }
 
   async reconcile(workspaceRoot: string, opts: { lineRef?: string; trigger?: ReconcileTrigger } = {}, signal?: AbortSignal): Promise<ReconcileReport> {
-    return runReconcile(this.asHost(), workspaceRoot, opts, signal);
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+    const trigger: ReconcileTrigger = opts.trigger ?? 'manual';
+
+    // 合入工作树分支线（line_merged）时先清理对应 Worktree 叠加层行，避免误计入磁盘删除统计。
+    if (trigger === 'line_merged' && opts.lineRef) {
+      runClearWorktreeOverlay(this.asHost(), realRoot, opts.lineRef);
+    }
+
+    // 仅存于 SQLite 的共享契约行与未合入的叠加层行不应被磁盘对账扫描误删。
+    const protectedKinds = trigger === 'line_merged' ? ['shared_contract'] : ['overlay', 'shared_contract'];
+    const preservedRows = this.store.db
+      .prepare(
+        `SELECT path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at, entity_id, codec_rev, write_rev
+         FROM workbench_knowledge_files
+         WHERE repo_key = ? AND line_ref = ? AND kind IN (${protectedKinds.map(() => '?').join(', ')})`,
+      )
+      .all(repoKey, lineRef, ...protectedKinds) as Array<{
+        path: string;
+        kind: string;
+        blob_sha: string;
+        verify_state: string | null;
+        verify_reason: string | null;
+        meta_json: string;
+        updated_at: string;
+        entity_id: string | null;
+        codec_rev: number;
+        write_rev: number;
+      }>;
+
+    const report = await runReconcile(this.asHost(), workspaceRoot, opts, signal);
+
+    if (preservedRows.length > 0) {
+      let restored = 0;
+      this.store.atomic(() => {
+        const existsStmt = this.store.db.prepare(
+          'SELECT 1 FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ? AND path = ?',
+        );
+        const restoreStmt = this.store.db.prepare(
+          `INSERT INTO workbench_knowledge_files
+            (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at, entity_id, codec_rev, write_rev)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of preservedRows) {
+          if (!existsStmt.get(repoKey, lineRef, row.path)) {
+            restoreStmt.run(
+              repoKey,
+              lineRef,
+              row.path,
+              row.kind,
+              row.blob_sha,
+              row.verify_state,
+              row.verify_reason,
+              row.meta_json,
+              row.updated_at,
+              row.entity_id,
+              row.codec_rev,
+              row.write_rev,
+            );
+            restored += 1;
+          }
+        }
+      });
+      if (restored > 0) {
+        return { ...report, removed: Math.max(0, report.removed - restored) };
+      }
+    }
+
+    return report;
+  }
+
+  /** 将指定 Worktree 的增量代码图与导出符号变更为 `kind = 'overlay'` 投影至 SQLite（零 LLM Token）。 */
+  async projectWorktreeOverlay(input: WorktreeOverlayInput, signal?: AbortSignal): Promise<WorktreeOverlayRecord> {
+    return runProjectWorktreeOverlay(this.asHost(), input, signal);
+  }
+
+  /** 列出工作区下活跃的 Worktree 叠加层记录。 */
+  listWorktreeOverlays(workspaceRoot: string, filter?: { epicId?: string }): readonly WorktreeOverlayRecord[] {
+    return runListWorktreeOverlays(this.asHost(), workspaceRoot, filter);
+  }
+
+  /** 清理指定 `lineRef` 对应的 Worktree 叠加层记录。 */
+  clearWorktreeOverlay(workspaceRoot: string, lineRef: string): { cleared: number } {
+    return runClearWorktreeOverlay(this.asHost(), workspaceRoot, lineRef);
+  }
+
+  /** 确定性检测活跃 Worktree 叠加层之间的导出符号、边界文件与未声明跨模块边冲突。 */
+  detectOverlayCollisions(workspaceRoot: string, filter?: { epicId?: string }): OverlayCollisionReport {
+    return runDetectOverlayCollisions(this.asHost(), workspaceRoot, filter);
+  }
+
+  /** 发布或更新跨 Worktree 共享契约笔记（仅对非 Reviewer 角色可见）。 */
+  publishSharedContractNote(input: SharedContractNoteInput): SharedContractNoteRecord {
+    return runPublishSharedContractNote(this.asHost(), input);
+  }
+
+  /** 列出工作区下持久化的共享契约笔记。 */
+  listSharedContractNotes(workspaceRoot: string, filter?: { epicId?: string; lineRef?: string }): readonly SharedContractNoteRecord[] {
+    return runListSharedContractNotes(this.asHost(), workspaceRoot, filter);
   }
   async loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog> {
     return runLoadArchitecture(this.asHost(), workspaceRoot, signal);

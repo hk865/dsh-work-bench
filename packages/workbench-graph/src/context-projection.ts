@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { LoadedArchitectureCatalog, VerifyState } from './service.js';
+import type { LoadedArchitectureCatalog, SharedContractNoteRecord, VerifyState } from './service-types.js';
 
 export type RoleKind = 'secretary' | 'advisor' | 'scribe' | 'reviewer' | 'worker';
 
@@ -7,6 +7,7 @@ export type ContextSliceKind =
   | 'architecture_summary'
   | 'stale_knowledge'
   | 'notes_digest'
+  | 'shared_contracts'
   | 'domain_knowledge'
   | 'project_memory';
 
@@ -107,6 +108,8 @@ export interface ContextProjectionBackend {
   loadArchitectureForProjection(workspaceRoot: string, lineRef: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog>;
   listStaleKnowledgeForProjection(repoKey: string, lineRef: string): readonly StaleKnowledgeProjectionRow[];
   listNotesForProjection(repoKey: string, lineRef: string, query?: string): readonly NoteDigestProjectionRow[];
+  /** 可选读取当前作用域下对非 Reviewer 可见的共享契约笔记切片。 */
+  listSharedContractsForProjection?(repoKey: string, lineRef: string, query?: string): readonly SharedContractNoteRecord[];
   listKnowledgeSources(): readonly KnowledgeMemorySource[];
 }
 
@@ -116,6 +119,7 @@ const REVIEWER_FORBIDDEN_SLICES = new Set<ContextSliceKind>([
   'architecture_summary',
   'stale_knowledge',
   'notes_digest',
+  'shared_contracts',
 ]);
 
 interface CursorPayloadV1 {
@@ -450,6 +454,48 @@ async function loadBuiltinSlice(
     };
   }
 
+  if (req.slice === 'shared_contracts') {
+    if (typeof backend.listSharedContractsForProjection !== 'function') {
+      return {
+        status: 'unavailable',
+        sourceId: 'builtin:shared_contracts',
+        sourceVersion: 'unavailable',
+        items: [],
+        extraAnomalies: [],
+        reason: 'shared_contracts backend unavailable',
+      };
+    }
+    const contracts = [...backend.listSharedContractsForProjection(binding.repoKey, lineRef, req.query)]
+      .sort((a, b) => a.contractId.localeCompare(b.contractId) || a.lineRef.localeCompare(b.lineRef));
+    if (contracts.length === 0) {
+      return {
+        status: 'empty',
+        sourceId: 'builtin:shared_contracts',
+        sourceVersion: 'empty',
+        items: [],
+        extraAnomalies: [],
+      };
+    }
+    const versionParts = contracts.map(c => `${c.contractId}:${c.lineRef}:${c.version}:${c.updatedAt}`);
+    const items: KnowledgeMemoryItem[] = contracts.map(c => {
+      const epicTag = c.epicId ? `epic=${c.epicId} | ` : '';
+      const pathsTag = c.paths.length > 0 ? ` | paths=${c.paths.join(',')}` : '';
+      return {
+        id: c.contractId,
+        title: `${c.moduleId} v${c.version}`,
+        summary: `${epicTag}${c.summary}${pathsTag}`,
+        ...(c.paths[0] ? { path: c.paths[0] } : {}),
+      };
+    });
+    return {
+      status: 'ready',
+      sourceId: 'builtin:shared_contracts',
+      sourceVersion: hashVersion(versionParts),
+      items,
+      extraAnomalies: [],
+    };
+  }
+
   // notes_digest
   const rows = [...backend.listNotesForProjection(binding.repoKey, lineRef, req.query)]
     .sort((a, b) => a.path.localeCompare(b.path));
@@ -561,6 +607,7 @@ export function createWorkbenchContextProvider(
         req.slice === 'architecture_summary'
         || req.slice === 'stale_knowledge'
         || req.slice === 'notes_digest'
+        || req.slice === 'shared_contracts'
       ) {
         const builtin = await loadBuiltinSlice(backend, frozenBinding, resolvedLineRef, req, signal);
         if (parsedCursor) {

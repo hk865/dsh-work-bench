@@ -10,6 +10,7 @@ import {
   type EpicPhase,
   type EpicRecord,
 } from './epic-service.js';
+import { interveneSafepoint, type StructuralContextLike } from './interaction.js';
 
 export interface AdvisorToolContentBlock {
   type: 'text';
@@ -218,29 +219,97 @@ function summarizeEpicMarkdown(epic: EpicRecord, overlaps: ReturnType<typeof det
   return clampUtf8Text(lines.join('\n'), MAX_TOOL_OUTPUT_BYTES - 512);
 }
 
+/** 参谋向运行中节点下发下行安全点纠偏指令的入参契约。 */
+export interface AdvisorSteerNodeInput {
+  readonly epicId: string;
+  readonly nodeId: string;
+  readonly mode: 'steer' | 'queue';
+  readonly message: string;
+}
+
+/** `createAdvisorEpicTools` 可选配置项：支持注入上下文与自定义下行安全点干预处理器。 */
+export interface CreateAdvisorEpicToolsOptions {
+  readonly ctx?: StructuralContextLike;
+  readonly intervene?: (
+    ctx: StructuralContextLike,
+    epics: EpicDagService,
+    input: AdvisorSteerNodeInput,
+  ) => Promise<unknown>;
+}
+
+async function defaultInterveneNodeSafepoint(
+  ctx: StructuralContextLike,
+  epics: EpicDagService,
+  input: AdvisorSteerNodeInput,
+): Promise<unknown> {
+  const epic = epics.getEpic(input.epicId);
+  if (!epic) {
+    return { status: 'unavailable', reason: `未找到 Epic: ${input.epicId}` };
+  }
+  const node = epic.nodes.find(n => n.id === input.nodeId);
+  if (!node) {
+    return { status: 'unavailable', reason: `在 Epic ${input.epicId} 中未找到节点: ${input.nodeId}` };
+  }
+  const latestAttemptSession = [...(node.attempts ?? [])]
+    .reverse()
+    .find(a => typeof a.sessionId === 'string' && a.sessionId.trim().length > 0)?.sessionId;
+  const targetAgentId = (node.sessionId?.trim() || latestAttemptSession?.trim() || '');
+  if (!targetAgentId) {
+    return {
+      status: 'unavailable',
+      epicId: input.epicId,
+      nodeId: input.nodeId,
+      reason: `节点 ${input.nodeId} 暂无关联的运行中 Worker 会话`,
+    };
+  }
+  return interveneSafepoint(ctx, {
+    agentId: targetAgentId,
+    instruction: input.message,
+    cancelActive: input.mode !== 'queue',
+  });
+}
+
 /**
  * 仅为 Workbench Advisor（参谋）暴露 1 个聚合扁平工具 `epic_plan`：
- * 保持工具总数 <= 9 且严格强制新建计划默认为 `plan_only`（需人审批后方可执行）。
+ * 保持工具总数 <= 10，支持规划/修订/查看与 `steer_node` 下行安全点纠偏，并强制新建计划默认为 `plan_only`。
  */
 export function createAdvisorEpicTools(
   epics: EpicDagService,
   resolveWorkspaceRoot: (exec: AdvisorToolRunContext) => string,
+  options?: CreateAdvisorEpicToolsOptions,
 ): AdvisorToolDefinition[] {
+  const effectiveCtx: StructuralContextLike = options?.ctx ?? {};
+  const interveneFn = options?.intervene ?? defaultInterveneNodeSafepoint;
+
   const epicPlan: AdvisorToolDefinition = {
     name: 'epic_plan',
     description:
-      'Propose, revise, or inspect a phased Epic DAG plan with module contracts and claim paths (new proposals always enter plan_only awaiting_confirm).',
+      'Propose, revise, inspect an Epic DAG plan, or steer_node to send a downward safepoint intervention to a running Worker node (new proposals always enter plan_only awaiting_confirm).',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['propose', 'revise', 'inspect'],
-          description: 'propose new plan_only Epic, revise an existing Epic DAG, or inspect active Epics.',
+          enum: ['propose', 'revise', 'inspect', 'steer_node'],
+          description:
+            'propose new plan_only Epic, revise an existing Epic DAG, inspect active Epics, or steer_node to intervene a running Worker node at safepoint.',
         },
         epic_id: {
           type: 'string',
-          description: 'Target Epic ID (required for revise; optional filter for inspect).',
+          description: 'Target Epic ID (required for revise and steer_node; optional filter for inspect).',
+        },
+        node_id: {
+          type: 'string',
+          description: 'Target Epic node ID (required for steer_node).',
+        },
+        message: {
+          type: 'string',
+          description: 'Downward intervention or contract alignment instruction (required for steer_node).',
+        },
+        intervention_mode: {
+          type: 'string',
+          enum: ['steer', 'queue'],
+          description: 'Safepoint intervention mode for steer_node: steer (cancel turn and steer) or queue (deliver without cancelling active turn).',
         },
         reason: {
           type: 'string',
@@ -413,6 +482,65 @@ export function createAdvisorEpicTools(
               doneCount: e.nodes.filter(n => n.status === 'done').length,
             })),
             summary: clampUtf8Text(lines.length > 0 ? lines.join('\n') : '当前仓库暂无 Epic 任务图。'),
+          };
+        }
+
+        if (action === 'steer_node') {
+          const epicId = typeof args['epic_id'] === 'string' ? args['epic_id'].trim() : '';
+          const nodeId = typeof args['node_id'] === 'string' ? args['node_id'].trim() : '';
+          const message = typeof args['message'] === 'string' ? args['message'].trim() : '';
+          const rawMode = args['intervention_mode'];
+          if (rawMode !== undefined && rawMode !== 'steer' && rawMode !== 'queue') {
+            return { status: 'rejected', reason: `无效 intervention_mode: ${String(rawMode)}` };
+          }
+          const mode: 'steer' | 'queue' = rawMode === 'queue' ? 'queue' : 'steer';
+          if (!epicId || !nodeId || !message) {
+            return { status: 'rejected', reason: 'steer_node 必须提供非空 epic_id、node_id 与 message' };
+          }
+
+          const epic = epics.getEpic(epicId);
+          if (!epic) {
+            return { status: 'not_found', epicId, nodeId, summary: `未找到 Epic: ${epicId}` };
+          }
+          const node = epic.nodes.find(n => n.id === nodeId);
+          if (!node) {
+            return { status: 'not_found', epicId, nodeId, summary: `在 Epic ${epicId} 中未找到节点: ${nodeId}` };
+          }
+
+          const intervention = await interveneFn(effectiveCtx, epics, {
+            epicId,
+            nodeId,
+            mode,
+            message,
+          });
+          const interventionRec =
+            intervention && typeof intervention === 'object' ? (intervention as Record<string, unknown>) : null;
+          const interventionStatus = interventionRec?.['status'];
+          if (interventionStatus === 'unavailable') {
+            const reason =
+              typeof interventionRec?.['reason'] === 'string'
+                ? interventionRec['reason']
+                : '无法路由到运行中的 Worker 会话';
+            return {
+              status: 'unavailable',
+              action: 'steer_node',
+              epicId,
+              nodeId,
+              mode,
+              intervention,
+              reason,
+              summary: `未能向节点 \`${nodeId}\` 下发安全点纠偏：${reason}`,
+            };
+          }
+
+          return {
+            status: 'ready',
+            action: 'steer_node',
+            epicId,
+            nodeId,
+            mode,
+            intervention,
+            summary: `已向 Epic \`${epicId}\` 节点 \`${nodeId}\` 下发 ${mode} 安全点纠偏指令。`,
           };
         }
 

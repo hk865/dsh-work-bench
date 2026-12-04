@@ -13,7 +13,17 @@ import type { QueryJobRef } from '../contracts/query-job.js';
 import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
 import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
 import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
-import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
+import {
+  projectCatalogToAdopted,
+  projectFileGraphToObserved,
+  buildArchitectureFindResult,
+  buildArchitectureWorkScope,
+  buildOverlayConflictCards,
+  collectAggregatedOverlayCollisions,
+  projectSemanticLinkVerification,
+  projectSemanticLinkToDto,
+  projectSemanticFlowToDto,
+} from './project-architecture.js';
 import { projectActivityForEpic } from './project-activity.js';
 import { projectDecisionQueue } from './project-decisions.js';
 import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
@@ -145,12 +155,24 @@ export async function handleGoalsTasksRoute(
 
       case 'goals/conflicts': {
         const epics = ctx.listEpicsForWorkspace(ws);
+        // 聚合来自图谱雷达与 Epic 派发器的活跃碰撞，仅在存在真实碰撞时生成冲突卡。
+        const aggregated = await collectAggregatedOverlayCollisions(
+          ctx.workbenchGraph,
+          ctx.rolesEpic,
+          ws.root,
+        );
+        const cards = buildOverlayConflictCards(scope, epics, aggregated.overlayCollisions, {
+          detectedAt: aggregated.detectedAt,
+          epicIdsByCollisionKey: aggregated.epicIdsByCollisionKey,
+        });
         return okReady({
-          cards: [],
+          cards,
           footprintCompleteness: epics.map((e) => ({
             goalRef: makeGoalRef(scope.projectId, e.id),
             complete: true,
           })),
+          overlayCollisions: aggregated.overlayCollisions,
+          overlayAvailability: aggregated.overlayAvailability,
         });
       }
 
@@ -196,7 +218,18 @@ export async function handleGoalsTasksRoute(
             });
           }
         }
-        return okReady({ gates });
+        // 附带聚合后的 Worktree Overlay 碰撞列表与可用性，保持原有 gates 字段完全向后兼容。
+        const aggregated = await collectAggregatedOverlayCollisions(
+          ctx.workbenchGraph,
+          ctx.rolesEpic,
+          ws.root,
+          goalFilter ? { epicId: goalFilter } : undefined,
+        );
+        return okReady({
+          gates,
+          overlayCollisions: aggregated.overlayCollisions,
+          overlayAvailability: aggregated.overlayAvailability,
+        });
       }
 
       case 'goals/overlap-release': {

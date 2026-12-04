@@ -357,12 +357,482 @@ export function buildArchitectureFindResult(
   };
 }
 
-/** 投影 `architecture/work-scope` 当前活跃运行与声明文件范围。 */
+/** Worktree Overlay 触达符号摘要（跨包鸭子类型端口）。 */
+export interface WorktreeOverlaySymbolTouch {
+  filePath: string;
+  symbolName: string;
+  kind?: string;
+  isExported: boolean;
+  callersCount?: number;
+}
+
+/** 单个活跃 Worktree Overlay 摘要（跨包鸭子类型端口）。 */
+export interface WorktreeOverlaySummary {
+  repoKey: string;
+  lineRef: string;
+  worktreePath: string;
+  epicId?: string;
+  nodeId?: string;
+  moduleId?: string;
+  claimPaths: readonly string[];
+  changedPaths: readonly string[];
+  touchedSymbols: readonly WorktreeOverlaySymbolTouch[];
+  updatedAt: string;
+}
+
+/** 跨 Worktree Overlay 碰撞检测条目（跨包鸭子类型端口）。 */
+export interface OverlayCollisionItem {
+  kind: 'exported_symbol_conflict' | 'boundary_file_conflict' | 'undeclared_cross_module_edge';
+  lineRefs: readonly string[];
+  nodeIds: readonly string[];
+  target: string;
+  symbolName?: string;
+  reason: string;
+}
+
+/** Overlay 碰撞检测聚合报告（跨包鸭子类型端口）。 */
+export interface OverlayCollisionReport {
+  epicId?: string;
+  overlays: readonly WorktreeOverlaySummary[];
+  collisions: readonly OverlayCollisionItem[];
+  detectedAt: string;
+}
+
+/** `roles-epic` 派发器发出的碰撞事件结构（跨包鸭子类型端口）。 */
+export interface OverlayCollisionEventLike {
+  type?: 'overlay_collision';
+  epicId?: string;
+  trigger?: 'boundary_changed' | 'contract_changed' | 'worktree_merge_conflict';
+  affectedNodeIds?: readonly string[];
+  collisions: readonly OverlayCollisionItem[];
+  detectedAt?: string;
+}
+
+/** `WorkbenchGraphService` 可选 Overlay 读取与碰撞检测鸭子类型端口。 */
+export interface WorkbenchGraphOverlayPort {
+  listWorktreeOverlays?(
+    workspaceRoot: string,
+    filter?: { epicId?: string },
+  ): Promise<readonly WorktreeOverlaySummary[]> | readonly WorktreeOverlaySummary[];
+  detectOverlayCollisions?(
+    workspaceRoot: string,
+    filter?: { epicId?: string },
+  ): Promise<OverlayCollisionReport> | OverlayCollisionReport;
+}
+
+/** `RolesEpicService` 可选 Overlay 碰撞查询鸭子类型端口。 */
+export interface RolesEpicOverlayPort {
+  listOverlayCollisions?(
+    epicId?: string,
+  ): Promise<readonly (OverlayCollisionEventLike | OverlayCollisionItem)[]> | readonly (OverlayCollisionEventLike | OverlayCollisionItem)[];
+  getEpic?(epicId: string): EpicRecord | null | undefined;
+}
+
+/** `buildArchitectureWorkScope` 的可选 Overlay 投影参数。 */
+export interface ArchitectureWorkScopeOverlayOptions {
+  overlays?: readonly WorktreeOverlaySummary[];
+  collisions?: readonly OverlayCollisionItem[];
+  overlayAvailability?: 'ready' | 'unavailable';
+}
+
+/** `architecture/work-scope` 扩展工作范围响应结构（向后兼容 `ArchitectureWorkScopeV1`）。 */
+export type ArchitectureWorkScopeWithOverlayV1 = Omit<ArchitectureWorkScopeV1, 'files' | 'modules'> & {
+  files: Array<ArchitectureWorkScopeV1['files'][number] & {
+    activeOverlays: WorktreeOverlaySummary[];
+    hasCollision: boolean;
+  }>;
+  modules: Array<ArchitectureWorkScopeV1['modules'][number] & {
+    activeOverlays: WorktreeOverlaySummary[];
+    hasCollision: boolean;
+  }>;
+  worktreeOverlays: WorktreeOverlaySummary[];
+  overlayCollisions: OverlayCollisionItem[];
+  overlayAvailability: 'ready' | 'unavailable';
+};
+
+/** 归一化路径，移除尾部斜杠以便前缀归属匹配。 */
+function normalizeOverlayPath(p: string): string {
+  return p.replace(/\/+$/, '');
+}
+
+/** 判断指定文件路径是否被某条 Worktree Overlay 触达或声明。 */
+function overlayMatchesFile(ov: WorktreeOverlaySummary, filePath: string): boolean {
+  if (ov.changedPaths.includes(filePath)) return true;
+  if (ov.touchedSymbols.some((sym) => sym.filePath === filePath)) return true;
+  return ov.claimPaths.some((cp) => {
+    const clean = normalizeOverlayPath(cp);
+    return clean.length > 0 && (filePath === clean || filePath.startsWith(`${clean}/`));
+  });
+}
+
+/** 判断指定模块 ID 是否被某条 Worktree Overlay 归属或触达。 */
+function overlayMatchesModule(
+  projectId: string,
+  loadedCatalog: LoadedArchitectureCatalog | null,
+  ov: WorktreeOverlaySummary,
+  moduleId: string,
+): boolean {
+  if (ov.moduleId === moduleId) return true;
+  const candidatePaths = [
+    ...ov.changedPaths,
+    ...ov.claimPaths,
+    ...ov.touchedSymbols.map((sym) => sym.filePath),
+  ];
+  return candidatePaths.some(
+    (cp) => buildModuleGroupForPath(projectId, loadedCatalog, normalizeOverlayPath(cp))?.ref.moduleId === moduleId,
+  );
+}
+
+/** 判断碰撞项是否直接命中指定文件。 */
+function collisionMatchesFile(
+  collision: OverlayCollisionItem,
+  filePath: string,
+  fileOverlays: readonly WorktreeOverlaySummary[],
+): boolean {
+  const cleanTarget = normalizeOverlayPath(collision.target);
+  if (
+    collision.target === filePath ||
+    collision.target.startsWith(`${filePath}#`) ||
+    collision.target.startsWith(`${filePath}:`) ||
+    (cleanTarget.length > 0 && filePath.startsWith(`${cleanTarget}/`))
+  ) {
+    return true;
+  }
+  const edgeSegments = collision.target.split(/\s*->\s*/).map((seg) => seg.trim());
+  if (edgeSegments.some((seg) => seg === filePath || seg.startsWith(`${filePath}#`) || seg.startsWith(`${filePath}:`))) {
+    return true;
+  }
+  if (collision.symbolName) {
+    return fileOverlays.some(
+      (ov) =>
+        collision.lineRefs.includes(ov.lineRef) &&
+        ov.touchedSymbols.some((sym) => sym.filePath === filePath && sym.symbolName === collision.symbolName),
+    );
+  }
+  return false;
+}
+
+/** 判断碰撞项是否命中指定模块或其活跃 Overlay。 */
+function collisionMatchesModule(
+  projectId: string,
+  loadedCatalog: LoadedArchitectureCatalog | null,
+  collision: OverlayCollisionItem,
+  moduleId: string,
+  moduleFiles: readonly string[],
+  moduleOverlays: readonly WorktreeOverlaySummary[],
+): boolean {
+  if (collision.target === moduleId) return true;
+  const edgeSegments = collision.target.split(/\s*->\s*/).map((seg) => seg.trim());
+  if (edgeSegments.includes(moduleId)) return true;
+  const targetFile = collision.target.split('#')[0]?.split(':')[0] ?? '';
+  if (
+    targetFile &&
+    buildModuleGroupForPath(projectId, loadedCatalog, normalizeOverlayPath(targetFile))?.ref.moduleId === moduleId
+  ) {
+    return true;
+  }
+  if (moduleOverlays.some((ov) => collision.lineRefs.includes(ov.lineRef) || (ov.nodeId && collision.nodeIds.includes(ov.nodeId)))) {
+    return true;
+  }
+  return moduleFiles.some((fp) => collisionMatchesFile(collision, fp, moduleOverlays));
+}
+
+/** 构造碰撞条目稳定去重键。 */
+export function buildOverlayCollisionDedupeKey(item: OverlayCollisionItem): string {
+  const lineRefs = [...item.lineRefs].sort().join(',');
+  const nodeIds = [...item.nodeIds].sort().join(',');
+  return `${item.kind}::${item.target}::${item.symbolName ?? ''}::${lineRefs}::${nodeIds}`;
+}
+
+/**
+ * 通过结构化鸭子类型从 `WorkbenchGraphService` 安全读取 Worktree Overlay 与碰撞报告；
+ * 当底层能力缺失时诚实返回 `availability: 'unavailable'` 且不伪造任何数据。
+ */
+export async function readWorktreeOverlaySnapshot(
+  workbenchGraph: unknown,
+  workspaceRoot: string,
+  filter?: { epicId?: string },
+): Promise<{
+  availability: 'ready' | 'unavailable';
+  overlays: WorktreeOverlaySummary[];
+  collisions: OverlayCollisionItem[];
+  detectedAt: string | null;
+}> {
+  const port = workbenchGraph as WorkbenchGraphOverlayPort | undefined;
+  const hasList = typeof port?.listWorktreeOverlays === 'function';
+  const hasDetect = typeof port?.detectOverlayCollisions === 'function';
+  if (!hasList && !hasDetect) {
+    return {
+      availability: 'unavailable',
+      overlays: [],
+      collisions: [],
+      detectedAt: null,
+    };
+  }
+  try {
+    let listedOverlays: WorktreeOverlaySummary[] | null = null;
+    if (hasList) {
+      const raw = await Promise.resolve(port!.listWorktreeOverlays!(workspaceRoot, filter));
+      if (Array.isArray(raw)) {
+        listedOverlays = [...raw];
+      }
+    }
+    let report: OverlayCollisionReport | null = null;
+    if (hasDetect) {
+      const rawReport = await Promise.resolve(port!.detectOverlayCollisions!(workspaceRoot, filter));
+      if (rawReport && typeof rawReport === 'object') {
+        report = rawReport;
+      }
+    }
+    if (listedOverlays === null && report === null) {
+      return {
+        availability: 'unavailable',
+        overlays: [],
+        collisions: [],
+        detectedAt: null,
+      };
+    }
+    const overlays = listedOverlays ?? (Array.isArray(report?.overlays) ? [...report!.overlays] : []);
+    const collisions = Array.isArray(report?.collisions) ? [...report!.collisions] : [];
+    const detectedAt = report ? (report.detectedAt || new Date().toISOString()) : null;
+    return {
+      availability: 'ready',
+      overlays,
+      collisions,
+      detectedAt,
+    };
+  } catch {
+    return {
+      availability: 'unavailable',
+      overlays: [],
+      collisions: [],
+      detectedAt: null,
+    };
+  }
+}
+
+/** 聚合 `workbenchGraph.detectOverlayCollisions` 与 `rolesEpic.listOverlayCollisions` 的去重碰撞列表。 */
+export async function collectAggregatedOverlayCollisions(
+  workbenchGraph: unknown,
+  rolesEpic: unknown,
+  workspaceRoot: string,
+  opts?: { epicId?: string },
+): Promise<{
+  overlayAvailability: 'ready' | 'unavailable';
+  overlayCollisions: OverlayCollisionItem[];
+  detectedAt: string | null;
+  epicIdsByCollisionKey: Map<string, string[]>;
+}> {
+  const epicId = opts?.epicId || undefined;
+  const graphPort = workbenchGraph as WorkbenchGraphOverlayPort | undefined;
+  const rolesPort = rolesEpic as RolesEpicOverlayPort | undefined;
+  const hasGraphDetect = typeof graphPort?.detectOverlayCollisions === 'function';
+  const hasEpicList = typeof rolesPort?.listOverlayCollisions === 'function';
+
+  if (!hasGraphDetect && !hasEpicList) {
+    return {
+      overlayAvailability: 'unavailable',
+      overlayCollisions: [],
+      detectedAt: null,
+      epicIdsByCollisionKey: new Map(),
+    };
+  }
+
+  const deduped = new Map<string, OverlayCollisionItem>();
+  const epicIdsByCollisionKey = new Map<string, string[]>();
+  const recordCollision = (item: OverlayCollisionItem, matchedEpicId?: string) => {
+    const key = buildOverlayCollisionDedupeKey(item);
+    if (!deduped.has(key)) {
+      deduped.set(key, item);
+    }
+    if (matchedEpicId) {
+      const list = epicIdsByCollisionKey.get(key) ?? [];
+      if (!list.includes(matchedEpicId)) list.push(matchedEpicId);
+      epicIdsByCollisionKey.set(key, list);
+    }
+  };
+
+  let detectedAt: string | null = null;
+  let anySucceeded = false;
+
+  if (hasGraphDetect) {
+    try {
+      const report = await Promise.resolve(
+        graphPort!.detectOverlayCollisions!(workspaceRoot, epicId ? { epicId } : undefined),
+      );
+      if (report && typeof report === 'object') {
+        anySucceeded = true;
+        if (report.detectedAt) detectedAt = report.detectedAt;
+        const overlayEpicByLineRef = new Map<string, string>();
+        for (const ov of report.overlays ?? []) {
+          if (ov.epicId) overlayEpicByLineRef.set(ov.lineRef, ov.epicId);
+        }
+        for (const col of report.collisions ?? []) {
+          const derivedEpic =
+            report.epicId ||
+            col.lineRefs.map((lr) => overlayEpicByLineRef.get(lr)).find((id): id is string => Boolean(id));
+          recordCollision(col, derivedEpic);
+        }
+      }
+    } catch {
+      // 忽略单侧读取异常，保留另一侧聚合结果或降级为 unavailable。
+    }
+  }
+
+  if (hasEpicList) {
+    try {
+      const rawEvents = await Promise.resolve(rolesPort!.listOverlayCollisions!(epicId));
+      if (Array.isArray(rawEvents)) {
+        anySucceeded = true;
+        const resolvedRoot = path.resolve(workspaceRoot);
+        for (const entry of rawEvents) {
+          if (entry && typeof entry === 'object' && 'collisions' in entry && Array.isArray(entry.collisions)) {
+            if (epicId && entry.epicId && entry.epicId !== epicId) continue;
+            if (!epicId && entry.epicId && typeof rolesPort?.getEpic === 'function') {
+              const ep = rolesPort.getEpic(entry.epicId);
+              if (ep && path.resolve(ep.repoKey) !== resolvedRoot) continue;
+            }
+            if (entry.detectedAt && (!detectedAt || entry.detectedAt > detectedAt)) {
+              detectedAt = entry.detectedAt;
+            }
+            for (const col of entry.collisions) {
+              recordCollision(col, entry.epicId);
+            }
+          } else if (entry && typeof entry === 'object' && 'kind' in entry && 'target' in entry) {
+            recordCollision(entry as OverlayCollisionItem, epicId);
+          }
+        }
+      }
+    } catch {
+      // 忽略单侧读取异常，保持诚实可用状态。
+    }
+  }
+
+  if (!anySucceeded) {
+    return {
+      overlayAvailability: 'unavailable',
+      overlayCollisions: [],
+      detectedAt: null,
+      epicIdsByCollisionKey: new Map(),
+    };
+  }
+
+  return {
+    overlayAvailability: 'ready',
+    overlayCollisions: [...deduped.values()],
+    detectedAt,
+    epicIdsByCollisionKey,
+  };
+}
+
+/** 从碰撞 targets 中提取文件路径列表供决策卡 `objects` 展示。 */
+function extractTargetFilePaths(target: string): string[] {
+  const segments = target
+    .split(/\s*->\s*/)
+    .map((seg) => seg.trim().split('#')[0]?.split(':')[0]?.trim() ?? '')
+    .filter(Boolean);
+  return segments.length > 0 ? [...new Set(segments)] : [target];
+}
+
+/** 将活跃的 `OverlayCollisionItem` 列表投影为 `goals/conflicts` 可消费的冲突决策卡列表。 */
+export function buildOverlayConflictCards(
+  scope: CoreScope,
+  epics: readonly EpicRecord[],
+  collisions: readonly OverlayCollisionItem[],
+  opts?: { detectedAt?: string | null; epicIdsByCollisionKey?: ReadonlyMap<string, readonly string[]> },
+): Array<Record<string, unknown>> {
+  if (collisions.length === 0) return [];
+  const openedAt = opts?.detectedAt ?? new Date().toISOString();
+  const epicById = new Map(epics.map((e) => [e.id, e]));
+
+  return collisions.map((collision) => {
+    const key = buildOverlayCollisionDedupeKey(collision);
+    const matchedEpics: EpicRecord[] = [];
+    const seenEpicIds = new Set<string>();
+    const addEpic = (epic: EpicRecord | undefined) => {
+      if (!epic || seenEpicIds.has(epic.id)) return;
+      seenEpicIds.add(epic.id);
+      matchedEpics.push(epic);
+    };
+
+    for (const eid of opts?.epicIdsByCollisionKey?.get(key) ?? []) {
+      addEpic(epicById.get(eid));
+    }
+    for (const epic of epics) {
+      const hitNode = epic.nodes.some(
+        (n) =>
+          collision.nodeIds.includes(n.id) ||
+          (n.lineRef !== undefined && collision.lineRefs.includes(n.lineRef)),
+      );
+      if (hitNode) addEpic(epic);
+    }
+
+    const pins: VersionPin[] = matchedEpics.map((epic) => ({
+      ref: makeGoalRef(scope.projectId, epic.id),
+      revision: Math.max(1, epic.revision ?? 1),
+    }));
+    const subject: DecisionSubjectV1 =
+      matchedEpics.length > 0
+        ? { kind: 'goal', goalRef: makeGoalRef(scope.projectId, matchedEpics[0]!.id) }
+        : { kind: 'project', projectRef: { projectId: scope.projectId } };
+
+    const cardKey = `overlay-collision:${key}`;
+    const objectPaths = extractTargetFilePaths(collision.target);
+    const label = collision.symbolName
+      ? `${collision.reason}（符号 ${collision.symbolName}）`
+      : collision.reason;
+
+    return {
+      cardKey,
+      kind: collision.kind,
+      source: {
+        kind: 'goal_conflict',
+        key: cardKey,
+        subject,
+        pins,
+      },
+      state: 'waiting_answer',
+      subject,
+      openedAt,
+      target: collision.target,
+      symbolName: collision.symbolName ?? null,
+      lineRefs: [...collision.lineRefs],
+      nodeIds: [...collision.nodeIds],
+      reason: collision.reason,
+      objects: objectPaths.map((fp) => ({
+        kind: 'file',
+        workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
+        path: fp,
+        digest: null,
+        label,
+      })),
+      options: [
+        { id: 'steer_node', label: '唤醒 Advisor 定向纠偏受影响节点', effect: 'apply' },
+        { id: 'serialize_batches', label: '串行化重叠工作流', effect: 'defer' },
+      ],
+      answer: null,
+    };
+  });
+}
+
+/** 投影 `architecture/work-scope` 当前活跃运行与声明文件范围（可选叠加 Worktree Overlays 与碰撞信息）。 */
 export function buildArchitectureWorkScope(
   scope: CoreScope,
   epics: readonly EpicRecord[],
   loadedCatalog: LoadedArchitectureCatalog | null,
-): ArchitectureWorkScopeV1 {
+  overlayOpts?: ArchitectureWorkScopeOverlayOptions,
+): ArchitectureWorkScopeWithOverlayV1 {
+  const overlayAvailability: 'ready' | 'unavailable' =
+    overlayOpts?.overlayAvailability === 'unavailable'
+      ? 'unavailable'
+      : overlayOpts && (overlayOpts.overlayAvailability === 'ready' || overlayOpts.overlays !== undefined || overlayOpts.collisions !== undefined)
+        ? 'ready'
+        : 'unavailable';
+  const worktreeOverlays: WorktreeOverlaySummary[] =
+    overlayAvailability === 'ready' ? [...(overlayOpts?.overlays ?? [])] : [];
+  const overlayCollisions: OverlayCollisionItem[] =
+    overlayAvailability === 'ready' ? [...(overlayOpts?.collisions ?? [])] : [];
+
   const runs: ArchitectureWorkScopeV1['runs'] = [];
   const fileMap = new Map<string, Set<string>>();
   const moduleClaims = new Map<string, { tasks: Array<{ goalId: string; taskId: string }>; files: string[] }>();
@@ -402,33 +872,78 @@ export function buildArchitectureWorkScope(
     }
   }
 
-  const files: ArchitectureWorkScopeV1['files'] = [...fileMap.entries()].map(([p, keys]) => ({
-    kind: 'file',
-    nodeRef: { kind: 'file', path: p },
-    label: path.posix.basename(p),
-    path: p,
-    module: buildModuleGroupForPath(scope.projectId, loadedCatalog, p),
-    tasks: [...keys].map((k) => {
-      const [goalId, taskId] = k.split('/');
-      return { goalId: goalId!, taskId: taskId! };
-    }),
-  }));
+  // 将活跃 Worktree Overlay 实际触达文件及所属模块合入工作范围，以便局部文件/模块都能携带叠加状态。
+  for (const ov of worktreeOverlays) {
+    const touchedFiles = [
+      ...ov.changedPaths,
+      ...ov.touchedSymbols.map((sym) => sym.filePath),
+    ].filter(Boolean);
+    for (const fp of touchedFiles) {
+      const set = fileMap.get(fp) ?? new Set<string>();
+      if (ov.epicId && ov.nodeId) {
+        set.add(`${ov.epicId}/${ov.nodeId}`);
+      }
+      fileMap.set(fp, set);
+    }
+    if (ov.moduleId) {
+      const prev = moduleClaims.get(ov.moduleId) ?? { tasks: [], files: [] };
+      if (
+        ov.epicId &&
+        ov.nodeId &&
+        !prev.tasks.some((t) => t.goalId === ov.epicId && t.taskId === ov.nodeId)
+      ) {
+        prev.tasks.push({ goalId: ov.epicId, taskId: ov.nodeId });
+      }
+      for (const fp of touchedFiles) {
+        if (!prev.files.includes(fp)) prev.files.push(fp);
+      }
+      moduleClaims.set(ov.moduleId, prev);
+    }
+  }
 
-  const modules: ArchitectureWorkScopeV1['modules'] = [...moduleClaims.entries()].map(([modId, info]) => ({
-    kind: 'module',
-    nodeRef: { kind: 'module', ref: { projectId: scope.projectId, moduleId: modId } },
-    label: modId,
-    module: {
-      ref: { projectId: scope.projectId, moduleId: modId },
-      name: loadedCatalog?.modules.find((m) => m.id === modId)?.name || modId,
-      path: null,
-      paths: loadedCatalog?.modules.find((m) => m.id === modId)?.paths ?? [],
-      ancestor: [],
-    },
-    files: info.files,
-    tasks: info.tasks,
-    claimedWithoutFiles: info.files.length === 0,
-  }));
+  const files: ArchitectureWorkScopeWithOverlayV1['files'] = [...fileMap.entries()].map(([p, keys]) => {
+    const activeOverlays = worktreeOverlays.filter((ov) => overlayMatchesFile(ov, p));
+    const hasCollision = overlayCollisions.some((col) => collisionMatchesFile(col, p, activeOverlays));
+    return {
+      kind: 'file',
+      nodeRef: { kind: 'file', path: p },
+      label: path.posix.basename(p),
+      path: p,
+      module: buildModuleGroupForPath(scope.projectId, loadedCatalog, p),
+      tasks: [...keys].map((k) => {
+        const [goalId, taskId] = k.split('/');
+        return { goalId: goalId!, taskId: taskId! };
+      }),
+      activeOverlays,
+      hasCollision,
+    };
+  });
+
+  const modules: ArchitectureWorkScopeWithOverlayV1['modules'] = [...moduleClaims.entries()].map(([modId, info]) => {
+    const activeOverlays = worktreeOverlays.filter((ov) =>
+      overlayMatchesModule(scope.projectId, loadedCatalog, ov, modId),
+    );
+    const hasCollision = overlayCollisions.some((col) =>
+      collisionMatchesModule(scope.projectId, loadedCatalog, col, modId, info.files, activeOverlays),
+    );
+    return {
+      kind: 'module',
+      nodeRef: { kind: 'module', ref: { projectId: scope.projectId, moduleId: modId } },
+      label: modId,
+      module: {
+        ref: { projectId: scope.projectId, moduleId: modId },
+        name: loadedCatalog?.modules.find((m) => m.id === modId)?.name || modId,
+        path: null,
+        paths: loadedCatalog?.modules.find((m) => m.id === modId)?.paths ?? [],
+        ancestor: [],
+      },
+      files: info.files,
+      tasks: info.tasks,
+      claimedWithoutFiles: info.files.length === 0,
+      activeOverlays,
+      hasCollision,
+    };
+  });
 
   return {
     workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
@@ -437,6 +952,9 @@ export function buildArchitectureWorkScope(
     modules,
     counts: { runs: runs.length, files: files.length, modules: modules.length },
     sources: { catalog: loadedCatalog?.status === 'ready' ? 'available' : 'not_adopted' },
+    worktreeOverlays,
+    overlayCollisions,
+    overlayAvailability,
   };
 }
 
