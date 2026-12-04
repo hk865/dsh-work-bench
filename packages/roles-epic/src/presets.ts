@@ -95,7 +95,7 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
     description: 'Independent read-only code reviewer isolated from .workbench/ assumptions.',
     order: 95,
     roleKind: 'reviewer',
-    allowTools: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff', 'skill'],
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'skill'],
     hideKnowledgeDir: true,
     communicationPolicy: { canRequestHumanDecision: false, notifyChannel: 'folded_notify' },
     defaultContextSlices: [],

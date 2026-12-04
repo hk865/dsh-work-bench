@@ -102,6 +102,8 @@ export interface KnowledgeDriftReport {
   };
   readonly p1Drift: {
     readonly changedBasisNotes: readonly ChangedBasisIssue[];
+    /** 源码 blobSha 变更但公开导出声明指纹完全一致的轻量备注列表（不触发 P1 漂移与 LLM 唤醒）。 */
+    readonly implOnlyBasisNotes?: readonly ChangedBasisIssue[];
     readonly unbaselinedBasisNotes: readonly UnbaselinedBasisIssue[];
     readonly basisAccessErrors: readonly BasisAccessErrorIssue[];
     readonly highPriorityStaleCount: number;
@@ -128,6 +130,7 @@ export interface EvaluateKnowledgeDriftInput {
   readonly brokenAnchors: readonly BrokenAnchorIssue[];
   readonly missingBasisFiles: readonly MissingBasisIssue[];
   readonly changedBasisNotes: readonly ChangedBasisIssue[];
+  readonly implOnlyBasisNotes?: readonly ChangedBasisIssue[];
   readonly unbaselinedBasisNotes: readonly UnbaselinedBasisIssue[];
   readonly basisAccessErrors: readonly BasisAccessErrorIssue[];
   readonly unownedSourceFiles: readonly string[];
@@ -277,6 +280,7 @@ export function evaluateKnowledgeDrift(
     },
     p1Drift: {
       changedBasisNotes: input.changedBasisNotes,
+      ...(input.implOnlyBasisNotes && input.implOnlyBasisNotes.length > 0 ? { implOnlyBasisNotes: input.implOnlyBasisNotes } : {}),
       unbaselinedBasisNotes: input.unbaselinedBasisNotes,
       basisAccessErrors: input.basisAccessErrors,
       highPriorityStaleCount,

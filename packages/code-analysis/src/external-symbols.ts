@@ -3,11 +3,13 @@
  * 内建基于内容 SHA-256 的只读 LRU 事实缓存（`ExternalFileFactCache`），
  * 使主仓与并发 Worktree 对内容未变文件直接复用解析结果，避免重复运行 TS AST 与 Python 扫描。
  */
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import * as ts from 'typescript';
 import type { ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
 import { readContinuationCurrentFile } from './workspace/continuation-diff-reads.js';
+import { queryScriptPath } from './workspace/script-path.js';
 import {
   CPP_EXTS,
   PYTHON_EXTS,
@@ -19,6 +21,9 @@ import {
   type ExternalSymbolsHost,
   type ExternalSymbolSummary,
   type FileExternalSymbolsResult,
+  type FileSymbolSignatureMapResult,
+  type SymbolSignatureDiff,
+  type SymbolSignatureEntry,
 } from './service-types.js';
 
 type ExportMeta = {
@@ -27,6 +32,8 @@ type ExportMeta = {
   readonly startLine: number;
   readonly endLine: number;
   readonly signature: string;
+  readonly declDigest: string;
+  readonly reexportSource?: string;
 };
 
 type TsImportBinding = {
@@ -65,6 +72,8 @@ export interface ExtractedImportSpecifier {
 
 interface ParsedFileFacts {
   readonly exports: readonly ExportMeta[];
+  readonly starReexports?: readonly SymbolSignatureEntry[];
+  readonly signatureIncomplete?: boolean;
   readonly importSpecifiers: readonly ExtractedImportSpecifier[];
   readonly tsImports?: readonly TsImportBinding[];
   readonly tsNsUsages?: readonly TsNsUsage[];
@@ -82,6 +91,25 @@ const DEFAULT_FACT_CACHE_MAX_ENTRIES = 4_000;
 const MAX_SINGLE_FACT_RECORD_BYTES = 256 * 1024;
 const ENTRY_OVERHEAD_BYTES = 192;
 
+function hashDeclDigest(canonical: string): string {
+  return `sig1:${createHash('sha256').update(canonical).digest('hex').slice(0, 16)}`;
+}
+
+/** 利用 TS 词法扫描器剥离注释并归一化空白；可选保留换行边界以防未标注返回类型时丢失 ASI 语义分界。 */
+function stripTsCommentsAndNormalize(text: string, preserveLineBreaks = false): string {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  const tokens: string[] = [];
+  let tok = scanner.scan();
+  while (tok !== ts.SyntaxKind.EndOfFileToken) {
+    if (preserveLineBreaks && tokens.length > 0 && scanner.hasPrecedingLineBreak()) {
+      tokens.push('\n');
+    }
+    tokens.push(scanner.getTokenText());
+    tok = scanner.scan();
+  }
+  return tokens.join(' ');
+}
+
 function truncateSig(raw: string): string {
   const single = raw.split(/\r?\n/)[0]?.replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ').trim() ?? '';
   return single.length > 100 ? `${single.slice(0, 99)}…` : single;
@@ -90,7 +118,12 @@ function truncateSig(raw: string): string {
 function estimateParsedFactsBytes(cacheKey: string, facts: ParsedFileFacts): number {
   let bytes = ENTRY_OVERHEAD_BYTES + cacheKey.length * 2;
   for (const exp of facts.exports) {
-    bytes += 48 + exp.name.length * 2 + exp.signature.length * 2;
+    bytes += 64 + exp.name.length * 2 + exp.signature.length * 2 + exp.declDigest.length * 2 + (exp.reexportSource?.length ?? 0) * 2;
+  }
+  if (facts.starReexports) {
+    for (const s of facts.starReexports) {
+      bytes += 56 + s.name.length * 2 + s.signature.length * 2 + s.declDigest.length * 2 + (s.reexportSource?.length ?? 0) * 2;
+    }
   }
   for (const imp of facts.importSpecifiers) {
     bytes += 24 + imp.specifier.length * 2;
@@ -212,6 +245,272 @@ export class ExternalFileFactCache implements ExternalFileFactCacheLike {
 const stringLike = (node: ts.Node | undefined): node is ts.StringLiteralLike =>
   !!node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node));
 
+function stripTsModifiersPrefix(stmt: ts.Node, sf: ts.SourceFile): string {
+  const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) ?? [] : [];
+  return mods.map(m => m.getText(sf)).join(' ');
+}
+
+function canonicalTsFunctionHeader(
+  stmt: ts.FunctionLikeDeclarationBase,
+  sf: ts.SourceFile,
+  preserveBody = false,
+): string {
+  const full = stmt.getText(sf);
+  const canStripBody =
+    !preserveBody
+    && (
+      ts.isConstructorDeclaration(stmt)
+      || ts.isSetAccessorDeclaration(stmt)
+      || stmt.type !== undefined
+    );
+  if (canStripBody && 'body' in stmt && stmt.body) {
+    const bodyOffset = stmt.body.getStart(sf) - stmt.getStart(sf);
+    if (bodyOffset > 0) {
+      return stripTsCommentsAndNormalize(full.slice(0, bodyOffset));
+    }
+  }
+  // 无显式返回类型标注或需保留构造流类型推断时保留换行（防止 `return 1` vs `return\n1` ASI 语义丢失），仅剥离注释与多余水平空白。
+  return stripTsCommentsAndNormalize(full, true);
+}
+
+function unwrapParens(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (ts.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function classHasUnannotatedPrivateProperty(stmt: ts.ClassDeclaration): boolean {
+  for (const member of stmt.members) {
+    if (!ts.isPropertyDeclaration(member) || member.type) continue;
+    const isPrivateMod = ts.canHaveModifiers(member)
+      && (ts.getModifiers(member)?.some(m => m.kind === ts.SyntaxKind.PrivateKeyword) ?? false);
+    const isPrivateName = Boolean(member.name && ts.isPrivateIdentifier(member.name));
+    if ((isPrivateMod || isPrivateName) && !member.initializer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classHasUnannotatedPublicMember(stmt: ts.ClassDeclaration): boolean {
+  for (const member of stmt.members) {
+    if (ts.isClassStaticBlockDeclaration(member) || ts.isConstructorDeclaration(member)) continue;
+    const isPrivateMod = ts.canHaveModifiers(member)
+      && (ts.getModifiers(member)?.some(m => m.kind === ts.SyntaxKind.PrivateKeyword) ?? false);
+    const isPrivateName = Boolean(member.name && ts.isPrivateIdentifier(member.name));
+    if (isPrivateMod || isPrivateName) continue;
+    if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member)) && !member.type) {
+      return true;
+    }
+    if (ts.isPropertyDeclaration(member) && !member.type) {
+      const unwrappedInit = member.initializer ? unwrapParens(member.initializer) : undefined;
+      if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+        if (!unwrappedInit.type) return true;
+      } else {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function canonicalTsClassDecl(stmt: ts.ClassDeclaration, sf: ts.SourceFile): string {
+  const nameText = stmt.name?.text ?? 'default';
+  const modsText = stripTsModifiersPrefix(stmt, sf);
+  const typeParams = stmt.typeParameters ? `<${stmt.typeParameters.map(tp => tp.getText(sf)).join(', ')}>` : '';
+  const heritage = stmt.heritageClauses ? stmt.heritageClauses.map(hc => hc.getText(sf)).join(' ') : '';
+  const header = stripTsCommentsAndNormalize([modsText, 'class', nameText + typeParams, heritage].filter(Boolean).join(' '));
+  // 当公开方法/getter/属性缺少显式类型标注时，TS 可能从私有成员推断公开返回类型；
+  // 若同时存在未标注且无初始值的私有字段，还需保留 constructor/setter 等体以捕获控制流赋值类型变化。
+  const trackPrivateForInference = classHasUnannotatedPublicMember(stmt);
+  const preserveBodyForInference = trackPrivateForInference && classHasUnannotatedPrivateProperty(stmt);
+  const members: string[] = [];
+  for (const member of stmt.members) {
+    if (ts.isClassStaticBlockDeclaration(member)) continue;
+    // 构造器访问修饰符（如 `private constructor()`）直接决定外部能否 `new`，必须在私有成员过滤前保留到公开契约中。
+    if (ts.isConstructorDeclaration(member)) {
+      members.push(canonicalTsFunctionHeader(member, sf, preserveBodyForInference));
+      continue;
+    }
+    const isPrivateMod = ts.canHaveModifiers(member)
+      && (ts.getModifiers(member)?.some(m => m.kind === ts.SyntaxKind.PrivateKeyword) ?? false);
+    const isPrivateName = Boolean(member.name && ts.isPrivateIdentifier(member.name));
+    const isPrivateMember = isPrivateMod || isPrivateName;
+    if (isPrivateMember && !trackPrivateForInference) continue;
+    const prefix = isPrivateMember ? 'private_dep:' : '';
+    if (
+      ts.isMethodDeclaration(member)
+      || ts.isGetAccessorDeclaration(member)
+      || ts.isSetAccessorDeclaration(member)
+    ) {
+      members.push(`${prefix}${canonicalTsFunctionHeader(member, sf, preserveBodyForInference)}`);
+    } else if (ts.isPropertyDeclaration(member)) {
+      const mMods = stripTsModifiersPrefix(member, sf);
+      const qOrB = member.questionToken ? '?' : member.exclamationToken ? '!' : '';
+      const unwrappedInit = member.initializer ? unwrapParens(member.initializer) : undefined;
+      if (member.type) {
+        members.push(`${prefix}${stripTsCommentsAndNormalize(`${mMods} ${member.name.getText(sf)}${qOrB}: ${member.type.getText(sf)}`)}`);
+      } else if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+        members.push(`${prefix}${stripTsCommentsAndNormalize(`${mMods} ${member.name.getText(sf)}${qOrB}`)} = ${canonicalTsFunctionHeader(unwrappedInit, sf)}`);
+      } else {
+        members.push(`${prefix}${stripTsCommentsAndNormalize(member.getText(sf))}`);
+      }
+    } else if (ts.isIndexSignatureDeclaration(member)) {
+      members.push(stripTsCommentsAndNormalize(member.getText(sf)));
+    }
+  }
+  return `${header} { ${members.join('; ')} }`;
+}
+
+function canonicalTsVariableDecl(stmt: ts.VariableStatement, decl: ts.VariableDeclaration, sf: ts.SourceFile): string {
+  const mods = stripTsModifiersPrefix(stmt, sf);
+  const declKind = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+    ? 'const'
+    : (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
+      ? 'let'
+      : 'var';
+  const name = decl.name.getText(sf);
+  const unwrappedInit = decl.initializer ? unwrapParens(decl.initializer) : undefined;
+  if (decl.type) {
+    // 显式标注类型的导出变量/常量仅对类型声明敏感，实现值调整不触发语义漂移。
+    const base = `${mods} ${declKind} ${name}: ${decl.type.getText(sf)}`;
+    if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+      return `${stripTsCommentsAndNormalize(base)} = ${canonicalTsFunctionHeader(unwrappedInit, sf)}`;
+    }
+    return stripTsCommentsAndNormalize(base);
+  }
+  if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+    return `${stripTsCommentsAndNormalize(`${mods} ${declKind} ${name}`)} = ${canonicalTsFunctionHeader(unwrappedInit, sf)}`;
+  }
+  return stripTsCommentsAndNormalize(`${mods} ${declKind} ${decl.getText(sf)}`);
+}
+
+function canonicalTsExportDefaultExpr(stmt: ts.ExportAssignment, sf: ts.SourceFile): string {
+  const unwrappedExpr = unwrapParens(stmt.expression);
+  if (ts.isArrowFunction(unwrappedExpr) || ts.isFunctionExpression(unwrappedExpr)) {
+    return `export default ${canonicalTsFunctionHeader(unwrappedExpr, sf)}`;
+  }
+  return stripTsCommentsAndNormalize(stmt.getText(sf));
+}
+
+function collectTsBindingNames(name: ts.BindingName, out: string[]): void {
+  if (ts.isIdentifier(name)) {
+    out.push(name.text);
+    return;
+  }
+  for (const el of name.elements) {
+    if (ts.isOmittedExpression(el)) continue;
+    collectTsBindingNames(el.name, out);
+  }
+}
+
+function collectTsIdentRefsFromNode(node: ts.Node | undefined, out: Set<string>): void {
+  if (!node) return;
+  const stack: ts.Node[] = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (ts.isIdentifier(cur)) {
+      out.add(cur.text);
+      continue;
+    }
+    ts.forEachChild(cur, child => {
+      stack.push(child);
+    });
+  }
+}
+
+function collectTsFunctionSignatureRefs(fn: ts.FunctionLikeDeclarationBase, out: Set<string>): void {
+  if (fn.typeParameters) {
+    for (const tp of fn.typeParameters) collectTsIdentRefsFromNode(tp, out);
+  }
+  for (const param of fn.parameters) {
+    collectTsIdentRefsFromNode(param, out);
+  }
+  if (fn.type) {
+    collectTsIdentRefsFromNode(fn.type, out);
+  } else if (!ts.isConstructorDeclaration(fn) && !ts.isSetAccessorDeclaration(fn) && 'body' in fn && fn.body) {
+    collectTsIdentRefsFromNode(fn.body, out);
+  }
+}
+
+function collectTsClassSignatureRefs(cls: ts.ClassDeclaration, out: Set<string>): void {
+  if (cls.typeParameters) {
+    for (const tp of cls.typeParameters) collectTsIdentRefsFromNode(tp, out);
+  }
+  if (cls.heritageClauses) {
+    for (const hc of cls.heritageClauses) collectTsIdentRefsFromNode(hc, out);
+  }
+  const trackPrivateForInference = classHasUnannotatedPublicMember(cls);
+  for (const member of cls.members) {
+    if (ts.isClassStaticBlockDeclaration(member)) continue;
+    if (ts.isConstructorDeclaration(member)) {
+      collectTsFunctionSignatureRefs(member, out);
+      continue;
+    }
+    const isPrivateMod = ts.canHaveModifiers(member)
+      && (ts.getModifiers(member)?.some(m => m.kind === ts.SyntaxKind.PrivateKeyword) ?? false);
+    const isPrivateName = Boolean(member.name && ts.isPrivateIdentifier(member.name));
+    if ((isPrivateMod || isPrivateName) && !trackPrivateForInference) continue;
+    if (
+      ts.isMethodDeclaration(member)
+      || ts.isGetAccessorDeclaration(member)
+      || ts.isSetAccessorDeclaration(member)
+    ) {
+      collectTsFunctionSignatureRefs(member, out);
+    } else if (ts.isPropertyDeclaration(member)) {
+      const unwrappedInit = member.initializer ? unwrapParens(member.initializer) : undefined;
+      if (member.type) {
+        collectTsIdentRefsFromNode(member.type, out);
+        if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+          collectTsFunctionSignatureRefs(unwrappedInit, out);
+        }
+      } else if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+        collectTsFunctionSignatureRefs(unwrappedInit, out);
+      } else {
+        collectTsIdentRefsFromNode(member, out);
+      }
+    } else if (ts.isIndexSignatureDeclaration(member)) {
+      collectTsIdentRefsFromNode(member, out);
+    }
+  }
+}
+
+function collectTsVariableSignatureRefs(decl: ts.VariableDeclaration, out: Set<string>): void {
+  const unwrappedInit = decl.initializer ? unwrapParens(decl.initializer) : undefined;
+  if (decl.type) {
+    collectTsIdentRefsFromNode(decl.type, out);
+    if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+      collectTsFunctionSignatureRefs(unwrappedInit, out);
+    }
+    return;
+  }
+  if (unwrappedInit && (ts.isArrowFunction(unwrappedInit) || ts.isFunctionExpression(unwrappedInit))) {
+    collectTsFunctionSignatureRefs(unwrappedInit, out);
+    return;
+  }
+  collectTsIdentRefsFromNode(decl, out);
+}
+
+function canonicalTsVariablePatternDecl(
+  stmt: ts.VariableStatement,
+  decl: ts.VariableDeclaration,
+  boundName: string,
+  sf: ts.SourceFile,
+): string {
+  const mods = stripTsModifiersPrefix(stmt, sf);
+  const declKind = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+    ? 'const'
+    : (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
+      ? 'let'
+      : 'var';
+  if (decl.type) {
+    return stripTsCommentsAndNormalize(`${mods} ${declKind} ${boundName} of (${decl.name.getText(sf)}: ${decl.type.getText(sf)})`);
+  }
+  return stripTsCommentsAndNormalize(`${mods} ${declKind} ${boundName} of (${decl.getText(sf)})`);
+}
+
 function parseTypeScriptFacts(relPath: string, text: string): ParsedFileFacts {
   const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true);
   const lineOfPos = (pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1;
@@ -222,13 +521,118 @@ function parseTypeScriptFacts(relPath: string, text: string): ParsedFileFacts {
   const hasKeyword = (node: ts.Node, kind: ts.SyntaxKind): boolean =>
     ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some(m => m.kind === kind) ?? false);
 
-  // 1) 记录顶层声明，解析 `export { local as exported }` 的精确范围与签名。
-  const localDecls = new Map<string, Omit<ExportMeta, 'name'>>();
-  const exportMap = new Map<string, ExportMeta>();
+  // 1) 记录顶层声明与局部依赖指纹（累计同名重载、合并声明，并对解构绑定、局部变量/类型引用展开传递依赖）。
+  interface AccumulatedDecl {
+    kind: string;
+    startLine: number;
+    endLine: number;
+    signatures: string[];
+    canons: string[];
+    refs: Set<string>;
+    reexportSource?: string;
+  }
+  interface LocalDepEntry {
+    canons: string[];
+    refs: Set<string>;
+  }
+  const addLocalDep = (name: string, canon: string, refs: ReadonlySet<string>): void => {
+    const existing = localDepCanon.get(name);
+    if (existing) {
+      existing.canons.push(canon);
+      for (const r of refs) existing.refs.add(r);
+      return;
+    }
+    localDepCanon.set(name, { canons: [canon], refs: new Set(refs) });
+  };
+  const addDeclPart = (
+    target: Map<string, AccumulatedDecl>,
+    key: string,
+    kind: string,
+    range: { startLine: number; endLine: number },
+    signature: string,
+    canon: string,
+    refs: ReadonlySet<string>,
+    reexportSource?: string,
+  ): void => {
+    const existing = target.get(key);
+    if (existing) {
+      existing.endLine = Math.max(existing.endLine, range.endLine);
+      existing.signatures.push(signature);
+      existing.canons.push(canon);
+      for (const r of refs) existing.refs.add(r);
+      if (reexportSource && !existing.reexportSource) {
+        existing.reexportSource = reexportSource;
+      }
+      return;
+    }
+    target.set(key, {
+      kind,
+      startLine: range.startLine,
+      endLine: range.endLine,
+      signatures: [signature],
+      canons: [canon],
+      refs: new Set(refs),
+      ...(reexportSource ? { reexportSource } : {}),
+    });
+  };
+  const finalizeDeclMap = (
+    acc: AccumulatedDecl,
+    selfName?: string,
+    includeLocalDeps = false,
+  ): Omit<ExportMeta, 'name'> => {
+    const fullCanons = [...acc.canons];
+    if (includeLocalDeps && acc.refs.size > 0) {
+      const visited = new Set<string>();
+      if (selfName) visited.add(selfName);
+      const discovered: string[] = [];
+      const queue = [...acc.refs];
+      while (queue.length > 0) {
+        const depName = queue.shift()!;
+        if (visited.has(depName)) continue;
+        visited.add(depName);
+        const dep = localDepCanon.get(depName);
+        if (!dep) continue;
+        discovered.push(depName);
+        for (const nxt of dep.refs) {
+          if (!visited.has(nxt)) queue.push(nxt);
+        }
+      }
+      discovered.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      for (const depName of discovered) {
+        const dep = localDepCanon.get(depName)!;
+        fullCanons.push(`@dep:${depName}=${hashDeclDigest(dep.canons.join('\n'))}`);
+      }
+      // 同名 import + 本地声明合并（如 `import type { Foo } from './v1'; export const Foo: Foo = ...`）时单独追踪导入绑定，避免被 selfName 自排除漏检。
+      if (selfName && acc.refs.has(selfName) && localImportCanon.has(selfName)) {
+        fullCanons.push(`@imp:${selfName}=${hashDeclDigest(localImportCanon.get(selfName)!.join('\n'))}`);
+      }
+    }
+    return {
+      kind: acc.kind,
+      startLine: acc.startLine,
+      endLine: acc.endLine,
+      signature: truncateSig(acc.signatures.join(' | ')),
+      declDigest: hashDeclDigest(fullCanons.join('\n')),
+      ...(acc.reexportSource ? { reexportSource: acc.reexportSource } : {}),
+    };
+  };
+
+  const localAccum = new Map<string, AccumulatedDecl>();
+  const localDepCanon = new Map<string, LocalDepEntry>();
+  const localImportCanon = new Map<string, string[]>();
+  const recordLocalImport = (name: string, canon: string): void => {
+    const prev = localImportCanon.get(name);
+    if (prev) prev.push(canon);
+    else localImportCanon.set(name, [canon]);
+    addLocalDep(name, canon, new Set());
+  };
+  const exportAccum = new Map<string, AccumulatedDecl>();
+  const starReexports: SymbolSignatureEntry[] = [];
   const tsImports: TsImportBinding[] = [];
   const importSpecifiers: ExtractedImportSpecifier[] = [];
   const nsAliases = new Set<string>();
   const seenSpecLines = new Set<string>();
+  let signatureIncomplete = false;
 
   const pushSpec = (specifier: string, line: number, typeOnly: boolean): void => {
     const key = `${line}\0${specifier}\0${typeOnly ? 1 : 0}`;
@@ -240,72 +644,232 @@ function parseTypeScriptFacts(relPath: string, text: string): ParsedFileFacts {
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       const r = rangeOfNode(stmt);
-      localDecls.set(stmt.name.text, { kind: 'function', ...r, signature: truncateSig(stmt.getText(sf)) });
+      const canon = `fn:${canonicalTsFunctionHeader(stmt, sf)}`;
+      const refs = new Set<string>();
+      collectTsFunctionSignatureRefs(stmt, refs);
+      addDeclPart(localAccum, stmt.name.text, 'function', r, stmt.getText(sf), canon, refs);
+      addLocalDep(stmt.name.text, canon, refs);
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       const r = rangeOfNode(stmt);
-      localDecls.set(stmt.name.text, { kind: 'class', ...r, signature: truncateSig(stmt.getText(sf)) });
+      const canon = `class:${canonicalTsClassDecl(stmt, sf)}`;
+      const refs = new Set<string>();
+      collectTsClassSignatureRefs(stmt, refs);
+      addDeclPart(localAccum, stmt.name.text, 'class', r, stmt.getText(sf), canon, refs);
+      addLocalDep(stmt.name.text, canon, refs);
     } else if (ts.isInterfaceDeclaration(stmt)) {
       const r = rangeOfNode(stmt);
-      localDecls.set(stmt.name.text, { kind: 'interface', ...r, signature: truncateSig(stmt.getText(sf)) });
+      const canon = `iface:${stripTsCommentsAndNormalize(stmt.getText(sf))}`;
+      const refs = new Set<string>();
+      collectTsIdentRefsFromNode(stmt, refs);
+      addDeclPart(localAccum, stmt.name.text, 'interface', r, stmt.getText(sf), canon, refs);
+      addLocalDep(stmt.name.text, canon, refs);
     } else if (ts.isTypeAliasDeclaration(stmt)) {
       const r = rangeOfNode(stmt);
-      localDecls.set(stmt.name.text, { kind: 'type', ...r, signature: truncateSig(stmt.getText(sf)) });
+      const canon = `type:${stripTsCommentsAndNormalize(stmt.getText(sf))}`;
+      const refs = new Set<string>();
+      collectTsIdentRefsFromNode(stmt, refs);
+      addDeclPart(localAccum, stmt.name.text, 'type', r, stmt.getText(sf), canon, refs);
+      addLocalDep(stmt.name.text, canon, refs);
     } else if (ts.isEnumDeclaration(stmt)) {
       const r = rangeOfNode(stmt);
-      localDecls.set(stmt.name.text, { kind: 'enum', ...r, signature: truncateSig(stmt.getText(sf)) });
+      const canon = `enum:${stripTsCommentsAndNormalize(stmt.getText(sf))}`;
+      const refs = new Set<string>();
+      collectTsIdentRefsFromNode(stmt, refs);
+      addDeclPart(localAccum, stmt.name.text, 'enum', r, stmt.getText(sf), canon, refs);
+      addLocalDep(stmt.name.text, canon, refs);
+    } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+      const r = rangeOfNode(stmt);
+      const canon = `ns:${stripTsCommentsAndNormalize(stmt.getText(sf))}`;
+      const refs = new Set<string>();
+      collectTsIdentRefsFromNode(stmt, refs);
+      addDeclPart(localAccum, stmt.name.text, 'namespace', r, stmt.getText(sf), canon, refs);
+      addLocalDep(stmt.name.text, canon, refs);
     } else if (ts.isVariableStatement(stmt)) {
       const r = rangeOfNode(stmt);
-      const sig = truncateSig(stmt.getText(sf));
+      const sig = stmt.getText(sf);
       for (const decl of stmt.declarationList.declarations) {
+        const refs = new Set<string>();
+        collectTsVariableSignatureRefs(decl, refs);
         if (ts.isIdentifier(decl.name)) {
-          localDecls.set(decl.name.text, { kind: 'const', ...r, signature: sig });
+          const canon = `var:${canonicalTsVariableDecl(stmt, decl, sf)}`;
+          addDeclPart(localAccum, decl.name.text, 'const', r, sig, canon, refs);
+          addLocalDep(decl.name.text, canon, refs);
+        } else {
+          const boundNames: string[] = [];
+          collectTsBindingNames(decl.name, boundNames);
+          if (boundNames.length === 0 && decl.name.elements.length > 0) {
+            signatureIncomplete = true;
+          }
+          for (const boundName of boundNames) {
+            const canon = `destructure:${canonicalTsVariablePatternDecl(stmt, decl, boundName, sf)}`;
+            addDeclPart(localAccum, boundName, 'const', r, sig, canon, refs);
+            addLocalDep(boundName, canon, refs);
+          }
+        }
+      }
+    } else if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause) {
+      const spec = stmt.moduleSpecifier.text;
+      const clause = stmt.importClause;
+      const typePrefix = clause.isTypeOnly ? 'type:' : '';
+      if (clause.name) {
+        recordLocalImport(clause.name.text, `imp:${typePrefix}default:${spec}`);
+      }
+      if (clause.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+          recordLocalImport(clause.namedBindings.name.text, `imp:${typePrefix}*:${spec}`);
+        } else if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            const orig = (el.propertyName ?? el.name).text;
+            const local = el.name.text;
+            const elPrefix = clause.isTypeOnly || el.isTypeOnly ? 'type:' : '';
+            recordLocalImport(local, `imp:${elPrefix}${spec}:${orig}`);
+          }
         }
       }
     }
   }
 
-  // 2) 在同一次遍历中提取导出符号表与顶层 import / re-export 绑定。
+  const localDecls = new Map<string, { meta: Omit<ExportMeta, 'name'>; refs: ReadonlySet<string> }>();
+  for (const [k, acc] of localAccum) {
+    localDecls.set(k, { meta: finalizeDeclMap(acc, k, false), refs: acc.refs });
+  }
+
+  // 2) 在同一次遍历中提取导出符号表、声明级指纹（含局部类型/绑定传递依赖）与顶层 import / re-export 绑定。
   for (const stmt of sf.statements) {
     if (hasKeyword(stmt, ts.SyntaxKind.ExportKeyword)) {
       const isDef = hasKeyword(stmt, ts.SyntaxKind.DefaultKeyword);
       const r = rangeOfNode(stmt);
-      const sig = truncateSig(stmt.getText(sf));
+      const sig = stmt.getText(sf);
       if (isDef) {
         const kind = ts.isFunctionDeclaration(stmt) ? 'function' : ts.isClassDeclaration(stmt) ? 'class' : 'default';
-        exportMap.set('default', { name: 'default', kind, ...r, signature: sig });
+        const canon = ts.isFunctionDeclaration(stmt)
+          ? `fn:${canonicalTsFunctionHeader(stmt, sf)}`
+          : ts.isClassDeclaration(stmt)
+            ? `class:${canonicalTsClassDecl(stmt, sf)}`
+            : `default:${stripTsCommentsAndNormalize(sig)}`;
+        const refs = new Set<string>();
+        if (ts.isFunctionDeclaration(stmt)) collectTsFunctionSignatureRefs(stmt, refs);
+        else if (ts.isClassDeclaration(stmt)) collectTsClassSignatureRefs(stmt, refs);
+        else collectTsIdentRefsFromNode(stmt, refs);
+        addDeclPart(exportAccum, 'default', kind, r, sig, canon, refs);
       } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-        exportMap.set(stmt.name.text, { name: stmt.name.text, kind: 'function', ...r, signature: sig });
+        const refs = new Set<string>();
+        collectTsFunctionSignatureRefs(stmt, refs);
+        addDeclPart(exportAccum, stmt.name.text, 'function', r, sig, `fn:${canonicalTsFunctionHeader(stmt, sf)}`, refs);
       } else if (ts.isClassDeclaration(stmt) && stmt.name) {
-        exportMap.set(stmt.name.text, { name: stmt.name.text, kind: 'class', ...r, signature: sig });
+        const refs = new Set<string>();
+        collectTsClassSignatureRefs(stmt, refs);
+        addDeclPart(exportAccum, stmt.name.text, 'class', r, sig, `class:${canonicalTsClassDecl(stmt, sf)}`, refs);
       } else if (ts.isInterfaceDeclaration(stmt)) {
-        exportMap.set(stmt.name.text, { name: stmt.name.text, kind: 'interface', ...r, signature: sig });
+        const refs = new Set<string>();
+        collectTsIdentRefsFromNode(stmt, refs);
+        addDeclPart(exportAccum, stmt.name.text, 'interface', r, sig, `iface:${stripTsCommentsAndNormalize(sig)}`, refs);
       } else if (ts.isTypeAliasDeclaration(stmt)) {
-        exportMap.set(stmt.name.text, { name: stmt.name.text, kind: 'type', ...r, signature: sig });
+        const refs = new Set<string>();
+        collectTsIdentRefsFromNode(stmt, refs);
+        addDeclPart(exportAccum, stmt.name.text, 'type', r, sig, `type:${stripTsCommentsAndNormalize(sig)}`, refs);
       } else if (ts.isEnumDeclaration(stmt)) {
-        exportMap.set(stmt.name.text, { name: stmt.name.text, kind: 'enum', ...r, signature: sig });
+        const refs = new Set<string>();
+        collectTsIdentRefsFromNode(stmt, refs);
+        addDeclPart(exportAccum, stmt.name.text, 'enum', r, sig, `enum:${stripTsCommentsAndNormalize(sig)}`, refs);
+      } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+        const refs = new Set<string>();
+        collectTsIdentRefsFromNode(stmt, refs);
+        addDeclPart(exportAccum, stmt.name.text, 'namespace', r, sig, `ns:${stripTsCommentsAndNormalize(sig)}`, refs);
       } else if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
+          const refs = new Set<string>();
+          collectTsVariableSignatureRefs(decl, refs);
           if (ts.isIdentifier(decl.name)) {
-            exportMap.set(decl.name.text, { name: decl.name.text, kind: 'const', ...r, signature: sig });
+            addDeclPart(exportAccum, decl.name.text, 'const', r, sig, `var:${canonicalTsVariableDecl(stmt, decl, sf)}`, refs);
+          } else {
+            const boundNames: string[] = [];
+            collectTsBindingNames(decl.name, boundNames);
+            if (boundNames.length === 0 && decl.name.elements.length > 0) {
+              signatureIncomplete = true;
+            }
+            for (const boundName of boundNames) {
+              addDeclPart(
+                exportAccum,
+                boundName,
+                'const',
+                r,
+                sig,
+                `destructure:${canonicalTsVariablePatternDecl(stmt, decl, boundName, sf)}`,
+                refs,
+              );
+            }
           }
         }
+      } else {
+        signatureIncomplete = true;
       }
-    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-      const r = rangeOfNode(stmt);
-      exportMap.set('default', { name: 'default', kind: 'default', ...r, signature: truncateSig(stmt.getText(sf)) });
+    } else if (ts.isExportAssignment(stmt)) {
+      if (stmt.isExportEquals) {
+        // CommonJS `export = expr` 无法安全映射单文件导出名集合，标记为不完整并回退整文件 blob 校验。
+        signatureIncomplete = true;
+      } else {
+        const r = rangeOfNode(stmt);
+        const canon = `default:${canonicalTsExportDefaultExpr(stmt, sf)}`;
+        const refs = new Set<string>();
+        const unwrappedExpr = unwrapParens(stmt.expression);
+        if (ts.isArrowFunction(unwrappedExpr) || ts.isFunctionExpression(unwrappedExpr)) {
+          collectTsFunctionSignatureRefs(unwrappedExpr, refs);
+        } else {
+          collectTsIdentRefsFromNode(stmt.expression, refs);
+        }
+        addDeclPart(exportAccum, 'default', 'default', r, stmt.getText(sf), canon, refs);
+      }
     } else if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
       const stmtRange = rangeOfNode(stmt);
-      const stmtSig = truncateSig(stmt.getText(sf));
+      const stmtSig = stmt.getText(sf);
+      const reexportSpec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+        ? stmt.moduleSpecifier.text
+        : undefined;
       for (const el of stmt.exportClause.elements) {
         const expName = el.name.text;
         const localName = (el.propertyName ?? el.name).text;
-        const hit = !stmt.moduleSpecifier ? localDecls.get(localName) : undefined;
-        exportMap.set(expName, {
-          name: expName,
-          kind: hit?.kind ?? (stmt.moduleSpecifier ? 'reexport' : 'export'),
-          startLine: hit?.startLine ?? stmtRange.startLine,
-          endLine: hit?.endLine ?? stmtRange.endLine,
-          signature: hit?.signature ?? stmtSig,
+        const isTypeOnly = Boolean(stmt.isTypeOnly || el.isTypeOnly);
+        const typePrefix = isTypeOnly ? 'type:' : '';
+        const hit = !reexportSpec ? localDecls.get(localName) : undefined;
+        const depCanon = !reexportSpec ? localDepCanon.get(localName) : undefined;
+        const canon = reexportSpec
+          ? `reexport:${typePrefix}${reexportSpec}:${localName}->${expName}`
+          : hit
+            ? `export:${typePrefix}${expName}:${hit.meta.declDigest}`
+            : depCanon
+              ? `export:${typePrefix}${expName}:${localName}:${hashDeclDigest(depCanon.canons.join('\n'))}`
+              : `export:${typePrefix}${stripTsCommentsAndNormalize(el.getText(sf))}`;
+        const refs = depCanon ? new Set(depCanon.refs) : hit ? new Set(hit.refs) : new Set<string>();
+        addDeclPart(
+          exportAccum,
+          expName,
+          hit?.meta.kind ?? (reexportSpec ? 'reexport' : 'export'),
+          hit ? { startLine: hit.meta.startLine, endLine: hit.meta.endLine } : stmtRange,
+          hit?.meta.signature ?? stmtSig,
+          canon,
+          refs,
+          reexportSpec,
+        );
+      }
+    } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const reexportSpec = stmt.moduleSpecifier.text;
+      if (!stmt.exportClause) {
+        starReexports.push({
+          name: `*:${reexportSpec}`,
+          kind: 'reexport',
+          signature: truncateSig(stmt.getText(sf)),
+          declDigest: hashDeclDigest(`star:${stmt.isTypeOnly ? 'type:' : ''}${reexportSpec}`),
+          reexportSource: reexportSpec,
+        });
+      } else if (ts.isNamespaceExport(stmt.exportClause)) {
+        const nsName = stmt.exportClause.name.text;
+        starReexports.push({
+          name: nsName,
+          kind: 'reexport',
+          signature: truncateSig(stmt.getText(sf)),
+          declDigest: hashDeclDigest(`ns:${nsName}:${stmt.isTypeOnly ? 'type:' : ''}${reexportSpec}`),
+          reexportSource: reexportSpec,
         });
       }
     }
@@ -427,52 +991,109 @@ function parseTypeScriptFacts(relPath: string, text: string): ParsedFileFacts {
     }
   }
 
+  const finalizedExports: ExportMeta[] = [];
+  for (const [expName, acc] of exportAccum) {
+    finalizedExports.push({ name: expName, ...finalizeDeclMap(acc, expName, true) });
+  }
+
   return {
-    exports: [...exportMap.values()],
+    exports: finalizedExports,
+    ...(starReexports.length > 0 ? { starReexports } : {}),
+    ...(signatureIncomplete ? { signatureIncomplete: true } : {}),
     importSpecifiers,
     tsImports,
     tsNsUsages,
   };
 }
 
+function runPythonAstSignatureScript(
+  text: string,
+): { status: 'ok' | 'error'; incomplete: boolean; exports: Array<{ name: string; kind: string; startLine: number; endLine: number; signature: string; canonical: string }> } | null {
+  const script = queryScriptPath('python-symbol-signatures.py');
+  const execOpts = {
+    input: text,
+    encoding: 'utf8' as const,
+    timeout: 3000,
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
+  };
+  let stdout: string;
+  try {
+    stdout = execFileSync('python3', ['-I', '-S', script], execOpts);
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'ENOENT') {
+      try {
+        stdout = execFileSync('/usr/bin/python3', ['-I', '-S', script], execOpts);
+      } catch {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+  try {
+    const parsed = JSON.parse(stdout) as {
+      status?: unknown;
+      incomplete?: unknown;
+      exports?: unknown;
+    };
+    if (parsed.status !== 'ok' || !Array.isArray(parsed.exports)) {
+      return null;
+    }
+    const exports = parsed.exports.filter(
+      (item): item is { name: string; kind: string; startLine: number; endLine: number; signature: string; canonical: string } =>
+        Boolean(item)
+        && typeof (item as Record<string, unknown>)['name'] === 'string'
+        && typeof (item as Record<string, unknown>)['kind'] === 'string'
+        && typeof (item as Record<string, unknown>)['startLine'] === 'number'
+        && typeof (item as Record<string, unknown>)['endLine'] === 'number'
+        && typeof (item as Record<string, unknown>)['signature'] === 'string'
+        && typeof (item as Record<string, unknown>)['canonical'] === 'string',
+    );
+    return {
+      status: 'ok',
+      incomplete: Boolean(parsed.incomplete),
+      exports,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function parsePythonFacts(text: string): ParsedFileFacts {
   const lines = text.split(/\r?\n/);
-  const pyDeclRe = /^(async\s+def|def|class)\s+([A-Za-z][A-Za-z0-9_]*)\b/;
   const fromRe = /^\s*from\s+([^\s]+)\s+import\s+(.+)$/;
   const impRe = /^\s*import\s+([A-Za-z0-9_.,\s]+)/;
   const wordRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
 
   const exports: ExportMeta[] = [];
-  const seenExports = new Set<string>();
+  let signatureIncomplete = false;
+  const astRes = runPythonAstSignatureScript(text);
+  if (!astRes) {
+    signatureIncomplete = true;
+  } else {
+    if (astRes.incomplete) {
+      signatureIncomplete = true;
+    }
+    for (const item of astRes.exports) {
+      exports.push({
+        name: item.name,
+        kind: item.kind,
+        startLine: item.startLine,
+        endLine: item.endLine,
+        signature: truncateSig(item.signature),
+        declDigest: hashDeclDigest(`py:${item.canonical}`),
+      });
+    }
+  }
+
   const pyFromImports: PyFromImport[] = [];
   const pyIdentLines: PyIdentLine[] = [];
   const importSpecifiers: ExtractedImportSpecifier[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    const m = pyDeclRe.exec(line);
-    if (m) {
-      const rawKind = m[1]!;
-      const symName = m[2]!;
-      if (!symName.startsWith('_') && !seenExports.has(symName)) {
-        seenExports.add(symName);
-        let endIdx = i;
-        for (let j = i + 1; j < lines.length; j += 1) {
-          const nxt = lines[j]!;
-          if (nxt.trim() === '') continue;
-          if (/^\s/.test(nxt)) endIdx = j;
-          else break;
-        }
-        exports.push({
-          name: symName,
-          kind: rawKind.startsWith('class') ? 'class' : 'function',
-          startLine: i + 1,
-          endLine: endIdx + 1,
-          signature: truncateSig(line),
-        });
-      }
-    }
-
     const fm = fromRe.exec(line);
     if (fm) {
       const modExpr = fm[1]!;
@@ -510,7 +1131,13 @@ function parsePythonFacts(text: string): ParsedFileFacts {
     }
   }
 
-  return { exports, importSpecifiers, pyFromImports, pyIdentLines };
+  return {
+    exports,
+    ...(signatureIncomplete ? { signatureIncomplete: true } : {}),
+    importSpecifiers,
+    pyFromImports,
+    pyIdentLines,
+  };
 }
 
 function bytesToUtf8(bytes: Uint8Array): string {
@@ -536,8 +1163,8 @@ function getOrParseFacts(
   const ext = posix.extname(relPath).toLowerCase() || '.none';
   const rawSha = createHash('sha256').update(bytes).digest('hex');
   const key = language === 'typescript'
-    ? `ts-facts-v1:${ts.version}:${ext}:${rawSha}`
-    : `py-facts-v1:${ext}:${rawSha}`;
+    ? `ts-facts-v6:${ts.version}:${ext}:${rawSha}`
+    : `py-facts-v6:${ext}:${rawSha}`;
   return cache.getOrCompute(key, compute);
 }
 
@@ -657,6 +1284,7 @@ export async function listFileExternalSymbolsForWorkspace(
           startLine: item.startLine ?? 1,
           endLine: item.endLine ?? item.startLine ?? 1,
           signature: truncateSig(rawLine),
+          declDigest: hashDeclDigest(`cpp:${item.kind || 'symbol'}:${item.name}:${truncateSig(rawLine)}`),
         });
       }
     }
@@ -800,4 +1428,211 @@ export async function listFileExternalSymbolsForWorkspace(
     unreferencedExportCount: Math.max(0, totalExports - referencedSymbols.length),
     symbols: referencedSymbols,
   };
+}
+
+/**
+ * 为符号签名映射计算稳定的整文件导出面聚合指纹（按名称 ASCII 排序后计算 `surf1:<16hex>`）。
+ * 主要用于 barrel / 多导出入口文件与特殊保留键（如 `"*"`、空字符串 `""`）压缩存储，保持语义笔记 frontmatter 体积紧凑。
+ */
+export function computeSymbolSurfaceDigest(byName: Readonly<Record<string, string>>): string {
+  const keys = Object.keys(byName).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const payload = keys.map(k => `${JSON.stringify(k)}=${byName[k]}\n`).join('');
+  return `surf1:${createHash('sha256').update(payload).digest('hex').slice(0, 16)}`;
+}
+
+function isSurfaceDigestMap(map: Readonly<Record<string, string>>): boolean {
+  const keys = Object.keys(map);
+  return keys.length === 1 && keys[0] === '*' && typeof map['*'] === 'string' && /^surf1:[0-9a-f]{16}$/.test(map['*']);
+}
+
+/**
+ * 比较两份符号声明指纹映射，返回严格增删改集合（用于区分实现内部改动与契约/签名漂移）。
+ * 仅当任一侧为严格单键 `{"*": "surf1:..."}` 导出面聚合映射时，才进入导出面级别比较，避免与合法 `"*"` 符号名冲突。
+ */
+export function diffSymbolSignatureMaps(
+  before: Readonly<Record<string, string>>,
+  after: Readonly<Record<string, string>>,
+): SymbolSignatureDiff {
+  if (isSurfaceDigestMap(before) || isSurfaceDigestMap(after)) {
+    const beforeDigest = isSurfaceDigestMap(before) ? before['*']! : computeSymbolSurfaceDigest(before);
+    const afterDigest = isSurfaceDigestMap(after) ? after['*']! : computeSymbolSurfaceDigest(after);
+    if (beforeDigest === afterDigest) {
+      return { changed: false, added: [], removed: [], modified: [] };
+    }
+    return { changed: true, added: [], removed: [], modified: ['*'] };
+  }
+  const added: string[] = [];
+  const removed: string[] = [];
+  const modified: string[] = [];
+  for (const name of Object.keys(after)) {
+    if (!Object.hasOwn(before, name)) {
+      added.push(name);
+    } else if (before[name] !== after[name]) {
+      modified.push(name);
+    }
+  }
+  for (const name of Object.keys(before)) {
+    if (!Object.hasOwn(after, name)) {
+      removed.push(name);
+    }
+  }
+  added.sort();
+  removed.sort();
+  modified.sort();
+  return {
+    changed: added.length > 0 || removed.length > 0 || modified.length > 0,
+    added,
+    removed,
+    modified,
+  };
+}
+
+function detectSymbolSignatureLanguage(relPath: string): CodeLanguage | 'unknown' {
+  const ext = posix.extname(relPath).toLowerCase();
+  return TS_EXTS.has(ext)
+    ? 'typescript'
+    : PYTHON_EXTS.has(ext)
+      ? 'python'
+      : CPP_EXTS.has(ext)
+        ? 'cpp'
+        : 'unknown';
+}
+
+function buildSymbolSignatureResult(
+  language: 'typescript' | 'python',
+  normalizedRelPath: string,
+  facts: ParsedFileFacts,
+): FileSymbolSignatureMapResult {
+  if (facts.signatureIncomplete) {
+    return {
+      status: 'unsupported',
+      path: normalizedRelPath,
+      language,
+      exportSurfaceDigest: null,
+      symbols: [],
+      byName: {},
+      reason: 'incomplete export declaration extraction; falling back to file blob digest',
+    };
+  }
+  const entriesByName = new Map<string, SymbolSignatureEntry>();
+  for (const exp of facts.exports) {
+    entriesByName.set(exp.name, {
+      name: exp.name,
+      kind: exp.kind,
+      signature: exp.signature,
+      declDigest: exp.declDigest,
+      ...(exp.reexportSource !== undefined ? { reexportSource: exp.reexportSource } : {}),
+    });
+  }
+  for (const star of facts.starReexports ?? []) {
+    if (!entriesByName.has(star.name)) {
+      entriesByName.set(star.name, star);
+    }
+  }
+
+  const symbols = [...entriesByName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const byName: Record<string, string> = {};
+  for (const sym of symbols) {
+    Object.defineProperty(byName, sym.name, {
+      value: sym.declDigest,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  // 统一复用 `computeSymbolSurfaceDigest(byName)`，确保外部结果与笔记持久化压缩共用唯一 `surf1:` 算法。
+  const exportSurfaceDigest = symbols.length > 0 ? computeSymbolSurfaceDigest(byName) : null;
+
+  return {
+    status: 'ready',
+    path: normalizedRelPath,
+    language,
+    exportSurfaceDigest,
+    symbols,
+    byName,
+  };
+}
+
+/**
+ * 纯内存从文件原始字节计算公开导出声明指纹映射（供 git HEAD 基线对照与零盘外解析复用）。
+ */
+export function computeSymbolSignatureMapFromBytes(
+  relPath: string,
+  bytes: Uint8Array,
+): FileSymbolSignatureMapResult {
+  const normalizedRelPath = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const language = detectSymbolSignatureLanguage(normalizedRelPath);
+  if (language !== 'typescript' && language !== 'python') {
+    return {
+      status: 'unsupported',
+      path: normalizedRelPath,
+      language,
+      exportSurfaceDigest: null,
+      symbols: [],
+      byName: {},
+      reason: `declaration signature digest not supported for language=${language}`,
+    };
+  }
+  const facts = getOrParseFacts(undefined, language, normalizedRelPath, bytes);
+  return buildSymbolSignatureResult(language, normalizedRelPath, facts);
+}
+
+/**
+ * 计算工作区单个源码文件的公开导出声明指纹映射（支持 TS/JS 与 Python，共享内容哈希事实缓存）。
+ * 注释/函数体/私有成员改动不会改变导出声明指纹；参数、返回类型、导出增删及星号重导出变更会立即检出。
+ */
+export async function computeSymbolSignatureMapForWorkspace(
+  host: Pick<ExternalSymbolsHost, 'deniedPrefixes' | 'ensureWorkspace' | 'externalFactCache'>,
+  workspaceRoot: string,
+  relPath: string,
+  signal?: AbortSignal,
+): Promise<FileSymbolSignatureMapResult> {
+  const normalizedRelPath = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const language = detectSymbolSignatureLanguage(normalizedRelPath);
+
+  const entry = await host.ensureWorkspace(workspaceRoot);
+  const effSignal = signal ?? new AbortController().signal;
+  if (!normalizedRelPath || !entry.boundary.isAllowedPath(normalizedRelPath)) {
+    return {
+      status: 'rejected',
+      path: normalizedRelPath,
+      language,
+      exportSurfaceDigest: null,
+      symbols: [],
+      byName: {},
+      reason: `path outside allowed workspace boundary: ${relPath}`,
+    };
+  }
+
+  if (language !== 'typescript' && language !== 'python') {
+    return {
+      status: 'unsupported',
+      path: normalizedRelPath,
+      language,
+      exportSurfaceDigest: null,
+      symbols: [],
+      byName: {},
+      reason: `declaration signature digest not supported for language=${language}`,
+    };
+  }
+
+  const readTarget = await readContinuationCurrentFile(entry.root, normalizedRelPath, host.deniedPrefixes, {
+    allowsRead: p => entry.boundary.isAllowedPath(p),
+    signal: effSignal,
+  });
+  if (readTarget.status !== 'ready') {
+    return {
+      status: 'missing',
+      path: normalizedRelPath,
+      language,
+      exportSurfaceDigest: null,
+      symbols: [],
+      byName: {},
+      reason: readTarget.reason,
+    };
+  }
+
+  const factCache = host.externalFactCache instanceof ExternalFileFactCache ? host.externalFactCache : undefined;
+  const facts = getOrParseFacts(factCache, language, normalizedRelPath, readTarget.bytes);
+  return buildSymbolSignatureResult(language, normalizedRelPath, facts);
 }

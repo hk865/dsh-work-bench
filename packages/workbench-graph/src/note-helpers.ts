@@ -10,7 +10,7 @@ import { join, posix, resolve, sep } from 'node:path';
 
 import { promisify } from 'node:util';
 
-import { PathBoundary, gitBlobId } from '@dsh-workbench/code-analysis';
+import { PathBoundary, computeSymbolSurfaceDigest, gitBlobId, type CodeAnalysisService } from '@dsh-workbench/code-analysis';
 
 import {
   ARCHITECTURE_FILE_PATH,
@@ -482,10 +482,67 @@ export async function computeBasisHashes(
   return { hashes, missing, errors };
 }
 
+const MAX_PER_SYMBOL_DIGESTS_PER_FILE = 12;
+
+/** 为笔记 `basisFiles` 收集源码文件（TS/Python）的公开导出声明指纹；超过 12 个导出符号的 barrel/入口文件压缩为 `*` 导出面聚合指纹，非源码或无公开导出文件自动跳过。 */
+export async function computeBasisSymbolDigests(
+  codeAnalysis: Pick<CodeAnalysisService, 'computeSymbolSignatureMap'>,
+  realRoot: string,
+  basisFiles: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, Record<string, string>>> {
+  const result: Record<string, Record<string, string>> = {};
+  if (typeof codeAnalysis.computeSymbolSignatureMap !== 'function') {
+    return result;
+  }
+  const uniquePaths = [...new Set(basisFiles)].filter(p => isSafeCatalogPath(p));
+  for (const relPath of uniquePaths) {
+    signal?.throwIfAborted();
+    try {
+      const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
+      if (res.status === 'ready') {
+        const count = Object.keys(res.byName).length;
+        // 超过 12 个导出或存在 `"*"` / 空字符串 `""` 合法字面量导出名时统一压缩为 `surf1` 导出面聚合指纹，避免保留键冲突或被解码器拒收。
+        if (count > MAX_PER_SYMBOL_DIGESTS_PER_FILE || Object.hasOwn(res.byName, '*') || Object.hasOwn(res.byName, '')) {
+          Object.defineProperty(result, relPath, {
+            value: { '*': computeSymbolSurfaceDigest(res.byName) },
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        } else if (count > 0) {
+          const copied: Record<string, string> = {};
+          for (const key of Object.keys(res.byName)) {
+            const val = res.byName[key];
+            if (typeof val === 'string') {
+              Object.defineProperty(copied, key, {
+                value: val,
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          Object.defineProperty(result, relPath, {
+            value: copied,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+      }
+    } catch {
+      // 单文件提取异常时保守省略，回退整文件 blobSha 校验。
+    }
+  }
+  return result;
+}
+
 export function buildNoteMeta(
   decodedNote: NoteFileV1,
   basisHashes: Record<string, string>,
   verifyReasons: readonly PendingVerifyReason[] = [],
+  implOnlyChangedPaths?: readonly string[],
 ): Record<string, unknown> {
   return {
     noteId: decodedNote.id,
@@ -496,6 +553,12 @@ export function buildNoteMeta(
     conclusion: decodedNote.conclusion,
     basisFiles: [...decodedNote.basisFiles],
     basisHashes,
+    ...(decodedNote.basisSymbolDigests && Object.keys(decodedNote.basisSymbolDigests).length > 0
+      ? { basisSymbolDigests: decodedNote.basisSymbolDigests }
+      : {}),
+    ...(implOnlyChangedPaths && implOnlyChangedPaths.length > 0
+      ? { implOnlyChangedPaths: [...implOnlyChangedPaths] }
+      : {}),
     bodyBytes: Buffer.byteLength(decodedNote.body, 'utf8'),
     ...(verifyReasons.length > 0 ? { verifyReasons: [...verifyReasons] } : {}),
     ...(decodedNote.trustState !== undefined ? { trustState: decodedNote.trustState } : {}),

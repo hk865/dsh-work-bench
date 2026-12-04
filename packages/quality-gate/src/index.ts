@@ -323,6 +323,46 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
       activeEvaluations.delete(evalPromise);
     }
 
+    // 真实 Pre-PR 门禁触发时顺手请求宿主 rolesEpic 为所属 Epic 组装 <=16KiB Scribe 批整理上下文：
+    // 以主仓 repoRoot 校验 Epic 归属，并把未合入前的 Worker worktreePath 传给 scanWorkspaceRoot。
+    const rolesEpicPort = (ctxLike as unknown as { get?: (k: string) => unknown }).get?.('rolesEpic') as
+      | {
+          findNodeBySession?: (sessionId: string) => {
+            epicId?: string;
+            epic?: { id: string };
+            node?: { attempts?: readonly { sessionId?: string; repoRoot?: string; worktreePath?: string }[] };
+          } | null;
+          getEpic?: (epicId: string) => { id: string } | null;
+          requestPrePrScribeBatch?: (
+            epicId: string,
+            workspaceRoot: string,
+            signalOrOpts?: AbortSignal | { scanWorkspaceRoot?: string; signal?: AbortSignal },
+          ) => Promise<unknown>;
+        }
+      | undefined;
+    if (rolesEpicPort && typeof rolesEpicPort.requestPrePrScribeBatch === 'function') {
+      const matchedNode = agentId ? rolesEpicPort.findNodeBySession?.(agentId) : null;
+      const targetEpicId = matchedNode?.epicId ?? matchedNode?.epic?.id ?? rolesEpicPort.getEpic?.(ticketId)?.id;
+      const matchedAttempt = [...(matchedNode?.node?.attempts ?? [])]
+        .reverse()
+        .find(
+          a =>
+            (!agentId || a.sessionId === agentId)
+            && ((typeof a.repoRoot === 'string' && a.repoRoot.trim().length > 0)
+              || (typeof a.worktreePath === 'string' && a.worktreePath.trim().length > 0)),
+        );
+      const effectiveRepoRoot = matchedAttempt?.repoRoot?.trim() || workspaceRoot;
+      const effectiveScanRoot = matchedAttempt?.worktreePath?.trim() || workspaceRoot;
+      if (targetEpicId) {
+        await rolesEpicPort
+          .requestPrePrScribeBatch(targetEpicId, effectiveRepoRoot, {
+            scanWorkspaceRoot: effectiveScanRoot,
+            signal: exec.signal,
+          })
+          .catch(() => null);
+      }
+    }
+
     if (result.verdict === 'pass') {
       const pendingReviews = service
         .listUnknownCallReviews({ ticketId, workspaceRoot })
@@ -380,13 +420,17 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
           }
         }
         if (REVIEWER_SHELL_TOOLS.has(exec.name)) {
-          const cmdText = extractShellCommandText(args);
+          const cmdText = extractShellCommandText(args) ?? '';
           if (cmdText && WORKBENCH_SHELL_REF_RE.test(cmdText)) {
             return {
               reason: 'Reviewer access denied for restricted knowledge directory command',
               info: { name: 'ReviewerPathDenied', code: 'REVIEWER_PATH_DENIED' },
             };
           }
+          return {
+            reason: 'Reviewer is read-only and shell execution is disabled to guarantee .workbench/ blind isolation',
+            info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
+          };
         }
         if (exec.name === 'skill') {
           const rec = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};

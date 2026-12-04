@@ -107,6 +107,8 @@ export interface NoteHeaderV1 {
   supersedes?: string;
   /** 核验或写入时随 Git 提交的 basisFiles 指纹基准，保障跨 worktree/重建索引时不丢失漂移检测。 */
   basisHashes?: Readonly<Record<string, string>>;
+  /** 核验或写入时捕获的依据文件公开导出声明指纹基准（`path -> { symbolName: sig1:... }`），用于免疫纯注释/实现体内部改动误报。 */
+  basisSymbolDigests?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }
 
 export interface NoteFileV1 extends NoteHeaderV1 {
@@ -208,6 +210,15 @@ export function noteRefFromFilePath(relPath: string): { bucket: string; noteId: 
   return { bucket: match[1], noteId: match[2] };
 }
 
+function setOwnDictProp<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 export function canonicalSortValue(value: JsonValue): JsonValue {
   if (Array.isArray(value)) {
     return value.map(item => canonicalSortValue(item));
@@ -217,7 +228,7 @@ export function canonicalSortValue(value: JsonValue): JsonValue {
     for (const key of Object.keys(value).sort(compareAscii)) {
       const child = value[key];
       if (child !== undefined) {
-        out[key] = canonicalSortValue(child);
+        setOwnDictProp(out, key, canonicalSortValue(child));
       }
     }
     return out;
@@ -488,9 +499,32 @@ export function encodeNoteFile(note: NoteHeaderV1 & { body: string }): Uint8Arra
       const sortedHashes: { [key: string]: JsonValue } = {};
       for (const k of keys) {
         const val = note.basisHashes[k];
-        if (val !== undefined) sortedHashes[k] = val;
+        if (val !== undefined) setOwnDictProp(sortedHashes, k, val);
       }
       payload['basisHashes'] = sortedHashes;
+    }
+  }
+  if (note.basisSymbolDigests !== undefined) {
+    const filePaths = Object.keys(note.basisSymbolDigests).sort(compareAscii);
+    const sortedFiles: { [pathKey: string]: JsonValue } = {};
+    for (const fp of filePaths) {
+      const symMap = note.basisSymbolDigests[fp];
+      if (!symMap) continue;
+      const symNames = Object.keys(symMap).sort(compareAscii);
+      if (symNames.length === 0) continue;
+      const sortedSyms: { [symKey: string]: JsonValue } = {};
+      for (const sn of symNames) {
+        const digest = symMap[sn];
+        if (digest !== undefined) {
+          setOwnDictProp(sortedSyms, sn, digest);
+        }
+      }
+      if (Object.keys(sortedSyms).length > 0) {
+        setOwnDictProp(sortedFiles, fp, sortedSyms);
+      }
+    }
+    if (Object.keys(sortedFiles).length > 0) {
+      payload['basisSymbolDigests'] = sortedFiles;
     }
   }
 
@@ -542,7 +576,7 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     || !keysAre(
       parsed,
       ['anchor', 'extraAnchors', 'kind', 'topic', 'conclusion', 'basisFiles'],
-      ['trustState', 'updatedBy', 'updatedAt', 'supersedes', 'basisHashes'],
+      ['trustState', 'updatedBy', 'updatedAt', 'supersedes', 'basisHashes', 'basisSymbolDigests'],
     )
   ) {
     return `${relPath}: note header missing required keys or contains unknown keys`;
@@ -612,9 +646,41 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
       if (!isSafeCatalogPath(k) || typeof v !== 'string' || !SHA_HEX_PATTERN.test(v)) {
         return `${relPath}: invalid basisHashes entry "${k}"`;
       }
-      validated[k] = v;
+      setOwnDictProp(validated, k, v);
     }
     basisHashes = validated;
+  }
+
+  let basisSymbolDigests: Record<string, Record<string, string>> | undefined;
+  if (Object.hasOwn(parsed, 'basisSymbolDigests')) {
+    const rawSymFiles = parsed['basisSymbolDigests'];
+    if (!isRecord(rawSymFiles)) {
+      return `${relPath}: basisSymbolDigests must be a JSON object`;
+    }
+    const validatedFiles: Record<string, Record<string, string>> = {};
+    for (const [fp, rawSymMap] of Object.entries(rawSymFiles)) {
+      if (!isSafeCatalogPath(fp) || !isRecord(rawSymMap)) {
+        return `${relPath}: invalid basisSymbolDigests entry "${fp}"`;
+      }
+      const validatedSyms: Record<string, string> = {};
+      if (Object.hasOwn(rawSymMap, '*')) {
+        const keys = Object.keys(rawSymMap);
+        const digest = rawSymMap['*'];
+        if (keys.length !== 1 || typeof digest !== 'string' || !/^surf1:[0-9a-f]{16}$/.test(digest)) {
+          return `${relPath}: invalid symbol digest "${fp}#*"`;
+        }
+        setOwnDictProp(validatedSyms, '*', digest);
+      } else {
+        for (const [symName, digest] of Object.entries(rawSymMap)) {
+          if (!symName || typeof digest !== 'string' || !/^sig1:[0-9a-f]{16}$/.test(digest)) {
+            return `${relPath}: invalid symbol digest "${fp}#${symName}"`;
+          }
+          setOwnDictProp(validatedSyms, symName, digest);
+        }
+      }
+      setOwnDictProp(validatedFiles, fp, validatedSyms);
+    }
+    basisSymbolDigests = validatedFiles;
   }
 
   return {
@@ -631,6 +697,7 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     ...(updatedAt !== undefined ? { updatedAt } : {}),
     ...(supersedes !== undefined ? { supersedes } : {}),
     ...(basisHashes !== undefined ? { basisHashes } : {}),
+    ...(basisSymbolDigests !== undefined ? { basisSymbolDigests } : {}),
     body,
   };
 }

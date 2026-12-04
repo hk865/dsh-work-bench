@@ -46,6 +46,8 @@ describe('@dsh-workbench/roles-epic', () => {
 
     const reviewer = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-reviewer')!;
     expect(reviewer.hideKnowledgeDir).toBe(true);
+    expect(reviewer.allowTools).toHaveLength(6);
+    expect(reviewer.allowTools).not.toContain('bash');
     expect(reviewer.allowTools).not.toContain('graph_look');
     expect(reviewer.allowTools).not.toContain('graph_find');
     expect(reviewer.defaultContextSlices).toEqual([]);
@@ -413,7 +415,7 @@ describe('@dsh-workbench/roles-epic', () => {
 
       // Reviewer 排除 graph_look/graph_find 且绝不挂载 .workbench/ 动态上下文。
       expect(reviewerRestrict).toHaveBeenCalledWith({
-        allow: ['read', 'glob', 'grep', 'bash', 'code_symbols', 'workspace_diff', 'skill'],
+        allow: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'skill'],
       });
       expect(reviewerContexts).toHaveLength(0);
 
@@ -2029,6 +2031,334 @@ describe('@dsh-workbench/roles-epic', () => {
       const startedNa = epics.recordNodeAttemptStart(epicA.id, 'na', { sessionId: 'sess-na', ticketId: 'tk-na' });
       await floodDispatcher.handleNodeOutcome(epicA.id, 'na', startedNa.run.runId, { outcome: 'passed' });
       expect(floodDispatcher.listOverlayCollisions(epicA.id)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Scribe 批整理仅在阶段收口 / epic_completed / Pre-PR 触发，不在普通节点高频唤醒，且角色规程与隔离保持完整', async () => {
+    const advisorPreset = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-advisor')!;
+    expect(advisorPreset.allowTools.length).toBeLessThanOrEqual(10);
+
+    const workerSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')!;
+    const scribeSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')!;
+    const secretarySkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'secretary')!;
+    expect(workerSkill.content).toContain('observed');
+    expect(scribeSkill.content).toContain('ScribeInvalidationBatch');
+    expect(secretarySkill.content).toContain('细粒度语义笔记');
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: '/tmp/scribe-repo',
+        title: '多阶段 Scribe 收口触发测试',
+        mode: 'execute',
+        phases: [
+          { id: 'phase-1', title: '阶段一', objective: '基础设施' },
+          { id: 'phase-2', title: '阶段二', objective: '收尾验证' },
+        ],
+        nodes: [
+          { id: 'p1_a', title: '任务 1A', phaseId: 'phase-1', moduleId: 'core' },
+          { id: 'p1_b', title: '任务 1B', phaseId: 'phase-1', moduleId: 'core' },
+          { id: 'p2_a', title: '任务 2A', phaseId: 'phase-2', moduleId: 'api', dependsOn: ['p1_a', 'p1_b'] },
+        ],
+      });
+
+      let wakeFlag = true;
+      const buildSpy = vi.fn(async (_root: string, opts?: { trigger?: string; phaseId?: string; epicId?: string }) => ({
+        trigger: (opts?.trigger ?? 'phase_completed') as 'phase_completed',
+        shouldWakeScribe: wakeFlag,
+        reason: wakeFlag ? '存在签名变更与 observed 草稿' : '纯实现改动降级跳过',
+        lineRef: 'main',
+        ...(opts?.phaseId ? { phaseId: opts.phaseId } : {}),
+        ...(opts?.epicId ? { epicId: opts.epicId } : {}),
+        totalBytes: 512,
+        maxBytes: 16 * 1024,
+        truncated: false,
+        symbolSignatureDeltas: [],
+        suspectNotes: wakeFlag ? [{ noteId: 'n1' }] : [],
+        observedDrafts: [],
+        promptText: '## Scribe Batch',
+        createdAt: '2026-12-05T03:00:00.000Z',
+      }));
+
+      const emitted: rolesEpicPlugin.EpicLifecycleEvent[] = [];
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        scribeInvalidationService: { buildScribeInvalidationBatch: buildSpy },
+      });
+      dispatcher.onEvent(ev => emitted.push(ev));
+
+      // 1) 普通中间节点 p1_a 完成：phase-1 尚未结束，绝不调用 buildScribeInvalidationBatch。
+      const r1 = epics.recordNodeAttemptStart(epic.id, 'p1_a', { sessionId: 's1', ticketId: 't1' });
+      await dispatcher.handleNodeOutcome(epic.id, 'p1_a', r1.run.runId, {
+        outcome: 'passed',
+        workspaceRoot: '/tmp/scribe-repo',
+      });
+      expect(buildSpy).not.toHaveBeenCalled();
+
+      // 2) p1_b 完成使 phase-1 全绿：触发恰好一次 phase_completed Scribe 批次。
+      const r2 = epics.recordNodeAttemptStart(epic.id, 'p1_b', { sessionId: 's2', ticketId: 't2' });
+      await dispatcher.handleNodeOutcome(epic.id, 'p1_b', r2.run.runId, {
+        outcome: 'passed',
+        workspaceRoot: '/tmp/scribe-repo',
+      });
+      expect(buildSpy).toHaveBeenCalledTimes(1);
+      expect(buildSpy).toHaveBeenLastCalledWith(
+        '/tmp/scribe-repo',
+        expect.objectContaining({ trigger: 'phase_completed', phaseId: 'phase-1', epicId: epic.id }),
+        undefined,
+      );
+
+      // 3) 若 shouldWakeScribe === false（纯实现改动），Pre-PR 请求不广播事件。
+      wakeFlag = false;
+      const skipped = await dispatcher.requestPrePrScribeBatch(epic.id, '/tmp/scribe-repo');
+      expect(skipped).toBeNull();
+      expect(dispatcher.listScribeBatches(epic.id)).toHaveLength(1);
+
+      // 3b) 跨工作区错配请求（epicA 配 rootB）必须被严格拒绝，严禁注入其他仓库统计或广播事件。
+      wakeFlag = true;
+      const crossRepoRejected = await dispatcher.requestPrePrScribeBatch(epic.id, '/tmp/unrelated-other-repo');
+      expect(crossRepoRejected).toBeNull();
+      expect(dispatcher.listScribeBatches(epic.id)).toHaveLength(1);
+
+      // 4) p2_a 完成使整个 Epic done：仅发射一次 epic_completed（不与 phase-2 重复触发两次）。
+      wakeFlag = true;
+      const r3 = epics.recordNodeAttemptStart(epic.id, 'p2_a', { sessionId: 's3', ticketId: 't3' });
+      await dispatcher.handleNodeOutcome(epic.id, 'p2_a', r3.run.runId, {
+        outcome: 'passed',
+        workspaceRoot: '/tmp/scribe-repo',
+      });
+      expect(buildSpy).toHaveBeenCalledTimes(3); // phase-1 + pre_pr(false) + epic_completed
+      const readyEvents = emitted.filter((e): e is rolesEpicPlugin.ScribeBatchReadyEvent => e.type === 'scribe_batch_ready');
+      expect(readyEvents.map(e => e.trigger)).toEqual(['phase_completed', 'epic_completed']);
+      expect(dispatcher.listScribeBatches(epic.id)).toHaveLength(2);
+
+      // 5) 16 位十六进制摘要 repoKey 不得与同名相对路径混比，且 baseCommitOid 会透传为 baseRef。
+      const digestEpic = epics.createEpic({
+        repoKey: '0123456789abcdef',
+        title: '16hex 摘要键隔离测试',
+        mode: 'execute',
+        baseCommitOid: 'deadbeef12345678',
+        nodes: [{ id: 'n1', title: '唯一节点', moduleId: 'core' }],
+      });
+      const digestSpy = vi.fn(async (root: string, opts?: { trigger?: string; phaseId?: string; epicId?: string; baseRef?: string }) => buildSpy(root, opts));
+      const digestDispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        scribeInvalidationService: { buildScribeInvalidationBatch: digestSpy },
+      });
+      // 与 '0123456789abcdef' 同名的虚假目录路径（其真实 sha256 不是 '0123456789abcdef'），绝不可通过校验。
+      const spoofedDirRejected = await digestDispatcher.requestPrePrScribeBatch(digestEpic.id, resolve('0123456789abcdef'));
+      expect(spoofedDirRejected).toBeNull();
+      expect(digestSpy).not.toHaveBeenCalled();
+
+      // 给与实际测试目录真实 sha256 匹配的摘要 Epic，验证透传 baseCommitOid 为 baseRef。
+      const realWsPath = await mkdtemp(join(tmpdir(), 'dsh-wb-digest-repo-'));
+      try {
+        const { createHash } = await import('node:crypto');
+        const { realpathSync } = await import('node:fs');
+        const realCanonical = realpathSync(resolve(realWsPath));
+        const realDigest16 = createHash('sha256').update(realCanonical, 'utf8').digest('hex').slice(0, 16);
+        const realDigestEpic = epics.createEpic({
+          repoKey: realDigest16,
+          title: '真实摘要键透传 baseRef 测试',
+          mode: 'execute',
+          baseCommitOid: 'abc123456789def0',
+          nodes: [{ id: 'n1', title: '唯一节点', moduleId: 'core' }],
+        });
+        await digestDispatcher.requestPrePrScribeBatch(realDigestEpic.id, realWsPath);
+        expect(digestSpy).toHaveBeenLastCalledWith(
+          realCanonical,
+          expect.objectContaining({ baseRef: 'abc123456789def0', trigger: 'pre_pr' }),
+          undefined,
+        );
+      } finally {
+        await rm(realWsPath, { recursive: true, force: true });
+      }
+
+      // 6) 未显式指定 baseCommitOid 的 Epic 首次派发时将初始 HEAD 持久化到 SQLite，重启重建 Dispatcher 后仍能带出原 baseRef。
+      const gitWs = await mkdtemp(join(tmpdir(), 'dsh-wb-persist-base-'));
+      try {
+        await execFileAsync('git', ['init'], { cwd: gitWs });
+        await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: gitWs });
+        await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitWs });
+        await writeFile(join(gitWs, 'app.ts'), 'export const v = 1;\n', 'utf8');
+        await execFileAsync('git', ['add', '.'], { cwd: gitWs });
+        await execFileAsync('git', ['commit', '-m', 'init'], { cwd: gitWs });
+        const { stdout: oidOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: gitWs });
+        const initialOid = oidOut.trim();
+        const { realpathSync } = await import('node:fs');
+        const gitCanonical = realpathSync(resolve(gitWs));
+
+        const persistEpic = epics.createEpic({
+          repoKey: gitCanonical,
+          title: '重启保留初始 baseCommitOid 测试',
+          mode: 'execute',
+          nodes: [{ id: 'only', title: '执行并提交', moduleId: 'core' }],
+        });
+        expect(persistEpic.baseCommitOid).toBeUndefined();
+
+        const launcher1: rolesEpicPlugin.WorkerLauncherPort = {
+          launch: async req => ({ sessionId: `sess-${req.node.id}`, workspaceRoot: req.workspaceRoot }),
+        };
+        const dispBeforeRestart = new rolesEpicPlugin.EpicDispatcher(epics, { launcher: launcher1 });
+        const dispatched = await dispBeforeRestart.dispatchRunnable(persistEpic.id, { workspaceRoot: gitWs });
+        expect(dispatched.launched).toHaveLength(1);
+        expect(epics.getEpic(persistEpic.id)?.baseCommitOid).toBe(initialOid);
+
+        // 模拟阶段内再提交一次新 commit，然后模拟重启：换用全新 EpicDispatcher 实例结算完成。
+        await writeFile(join(gitWs, 'app.ts'), 'export const v = 2;\n', 'utf8');
+        await execFileAsync('git', ['add', '.'], { cwd: gitWs });
+        await execFileAsync('git', ['commit', '-m', 'second commit'], { cwd: gitWs });
+
+        const restartSpy = vi.fn(async (root: string, opts?: { trigger?: string; phaseId?: string; epicId?: string; baseRef?: string }) => buildSpy(root, opts));
+        const dispAfterRestart = new rolesEpicPlugin.EpicDispatcher(epics, {
+          scribeInvalidationService: { buildScribeInvalidationBatch: restartSpy },
+        });
+        const runId = dispatched.launched[0]!.runId;
+        await dispAfterRestart.handleNodeOutcome(persistEpic.id, 'only', runId, {
+          outcome: 'passed',
+          workspaceRoot: gitWs,
+        });
+        expect(restartSpy).toHaveBeenCalledWith(
+          gitCanonical,
+          expect.objectContaining({ trigger: 'epic_completed', baseRef: initialOid }),
+          undefined,
+        );
+      } finally {
+        await rm(gitWs, { recursive: true, force: true });
+      }
+
+      // 7) Worktree Pre-PR 未合入主仓前扫描隔离工作树，且非本 Epic 的任意 scanWorkspaceRoot 必须 Fail-Closed；阶段批构建短暂失败不永久吞掉 phaseKey。
+      const wtRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-prepr-wt-'));
+      try {
+        await execFileAsync('git', ['init'], { cwd: wtRepo });
+        await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: wtRepo });
+        await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: wtRepo });
+        await writeFile(join(wtRepo, 'api.ts'), 'export function fetchItem(id: string): string { return id; }\n', 'utf8');
+        await execFileAsync('git', ['add', '.'], { cwd: wtRepo });
+        await execFileAsync('git', ['commit', '-m', 'init api'], { cwd: wtRepo });
+
+        const { realpathSync } = await import('node:fs');
+        const wtMainCanonical = realpathSync(resolve(wtRepo));
+        const { WorkbenchGraphService, ensureWorkbenchSchema } = await import('@dsh-workbench/workbench-graph');
+        const wtDb = new DatabaseSync(':memory:');
+        const wtStore = wrapDatabaseSync(wtDb);
+        ensureWorkbenchSchema(wtStore);
+        ensureWorkbenchSchema(store);
+        const wtGraph = new WorkbenchGraphService({ store: wtStore });
+        try {
+          await wtGraph.recordNote(wtRepo, {
+            noteId: 'note-wt-api',
+            kind: 'decision',
+            anchor: 'file:api.ts',
+            topic: 'worktree Pre-PR 契约检测',
+            conclusion: 'fetchItem 返回项描述。',
+            basisPaths: ['api.ts'],
+            trustState: 'verified',
+            updatedBy: 'scribe',
+            body: '检验合入主仓前在工作树目录检测签名变更。',
+          });
+
+          const wtEpic = epics.createEpic({
+            repoKey: wtMainCanonical,
+            title: 'Worktree Pre-PR 未合入扫描回归',
+            mode: 'execute',
+            nodes: [
+              { id: 'w1', title: '子工作树改动', moduleId: 'core', phaseId: 'p1' },
+              { id: 'w2', title: '收尾节点', moduleId: 'core', phaseId: 'p2', dependsOn: ['w1'] },
+            ],
+          });
+
+          let wtRootCaptured = '';
+          const wtLauncher: rolesEpicPlugin.WorkerLauncherPort = {
+            launch: async req => {
+              wtRootCaptured = req.workspaceRoot;
+              return { sessionId: `wt-sess-${req.node.id}`, workspaceRoot: req.workspaceRoot };
+            },
+          };
+          const wtDispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+            launcher: wtLauncher,
+            isolationMode: 'worktree',
+            scribeInvalidationService: wtGraph,
+          });
+          const wtDispatch = await wtDispatcher.dispatchRunnable(wtEpic.id, { workspaceRoot: wtRepo });
+          expect(wtDispatch.launched).toHaveLength(1);
+          expect(wtRootCaptured).not.toBe('');
+          expect(realpathSync(resolve(wtRootCaptured))).not.toBe(wtMainCanonical);
+
+          // 保持主仓完全干净，仅在 Worker 工作树修改公开导出签名并提交前触发 Pre-PR。
+          await writeFile(
+            join(wtRootCaptured, 'api.ts'),
+            'export function fetchItem(id: string, includeMeta: boolean): string { return includeMeta ? id : ""; }\n',
+            'utf8',
+          );
+          const prePrEvent = await wtDispatcher.requestPrePrScribeBatch(wtEpic.id, wtRepo, {
+            scanWorkspaceRoot: wtRootCaptured,
+          });
+          expect(prePrEvent?.batch.shouldWakeScribe).toBe(true);
+          expect(prePrEvent?.batch.symbolSignatureDeltas).toEqual([
+            expect.objectContaining({ filePath: 'api.ts', modified: ['fetchItem'] }),
+          ]);
+
+          // 未绑定到该 Epic 的任意工作树路径必须被 Fail-Closed 拒绝。
+          const untrustedRejected = await wtDispatcher.requestPrePrScribeBatch(wtEpic.id, wtRepo, {
+            scanWorkspaceRoot: tmpdir(),
+          });
+          expect(untrustedRejected).toBeNull();
+
+          // 阶段收口短暂失败不得消耗 emittedPhaseBatches；恢复后同阶段重试仍应派发。
+          let failFirstPhase = true;
+          const resilientEpics = new rolesEpicPlugin.EpicDagService(wtStore);
+          const resilientEpic = resilientEpics.createEpic({
+            repoKey: wtMainCanonical,
+            title: '阶段批失败重试不丢键测试',
+            mode: 'execute',
+            nodes: [
+              { id: 's1', title: '一阶段', moduleId: 'core', phaseId: 'p1' },
+              { id: 's2', title: '二阶段', moduleId: 'core', phaseId: 'p2' },
+            ],
+          });
+          const sBatchSpy = vi.fn(async (root: string, opts?: { trigger?: string; phaseId?: string; epicId?: string }) => {
+            if (failFirstPhase) {
+              failFirstPhase = false;
+              throw new Error('transient batch failure');
+            }
+            return buildSpy(root, opts);
+          });
+          const resilientDisp = new rolesEpicPlugin.EpicDispatcher(resilientEpics, {
+            scribeInvalidationService: { buildScribeInvalidationBatch: sBatchSpy },
+          });
+          const r1 = resilientEpics.recordNodeAttemptStart(resilientEpic.id, 's1', {
+            runId: 'r-s1',
+            sessionId: 'sess-s1',
+            repoRoot: wtRepo,
+          });
+          await resilientDisp.handleNodeOutcome(resilientEpic.id, 's1', r1.run.runId, {
+            outcome: 'passed',
+            workspaceRoot: wtRepo,
+          });
+          expect(sBatchSpy).toHaveBeenCalledTimes(1);
+          expect(resilientDisp.listScribeBatches(resilientEpic.id)).toHaveLength(0);
+          const r1Retry = resilientEpics.recordNodeAttemptStart(resilientEpic.id, 's1', {
+            runId: 'r-s1-retry',
+            sessionId: 'sess-s1-retry',
+            repoRoot: wtRepo,
+          });
+          await resilientDisp.handleNodeOutcome(resilientEpic.id, 's1', r1Retry.run.runId, {
+            outcome: 'passed',
+            workspaceRoot: wtRepo,
+          });
+          expect(sBatchSpy).toHaveBeenCalledTimes(2);
+          expect(resilientDisp.listScribeBatches(resilientEpic.id)).toHaveLength(1);
+        } finally {
+          await wtGraph.close();
+          wtDb.close();
+        }
+      } finally {
+        await rm(wtRepo, { recursive: true, force: true });
+      }
     } finally {
       db.close();
     }

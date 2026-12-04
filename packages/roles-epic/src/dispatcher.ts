@@ -1,7 +1,35 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { captureWorktreeTreeOid } from '@dsh-workbench/code-analysis';
+
+const execFileAsync = promisify(execFile);
+const REPO_DIGEST_16_RE = /^[0-9a-f]{16}$/i;
+
+function resolveCanonicalWorkspaceRoot(inputPath: string): string {
+  const abs = resolve(inputPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function repoDigest16ForCanonicalRoot(canonicalRoot: string): string {
+  return createHash('sha256').update(canonicalRoot, 'utf8').digest('hex').slice(0, 16);
+}
+
+function matchesWorkspaceRepo(epicRepoKey: string, canonicalRoot: string): boolean {
+  const key = epicRepoKey.trim();
+  if (!key) return false;
+  // 先显式区分 16 位十六进制摘要键与历史路径键，禁止将摘要键按相对路径 resolve 后与目录路径混比。
+  if (REPO_DIGEST_16_RE.test(key)) {
+    return key.toLowerCase() === repoDigest16ForCanonicalRoot(canonicalRoot);
+  }
+  return resolveCanonicalWorkspaceRoot(key) === canonicalRoot;
+}
 import type {
   EpicDagNode,
   EpicDagService,
@@ -109,6 +137,61 @@ export interface OverlayCollisionEvent {
   readonly detectedAt: string;
 }
 
+/** 窄结构化 Scribe 阶段收口 / Pre-PR 批整理端口（与 `WorkbenchGraphService.buildScribeInvalidationBatch` 对齐）。 */
+export type ScribeBatchTrigger =
+  | 'phase_completed'
+  | 'epic_completed'
+  | 'pre_pr'
+  | 'backlog_threshold'
+  | 'p0_contract_break'
+  | 'manual';
+
+export interface ScribeInvalidationBatchSummary {
+  readonly trigger: ScribeBatchTrigger;
+  readonly shouldWakeScribe: boolean;
+  readonly reason: string;
+  readonly lineRef: string;
+  readonly phaseId?: string;
+  readonly epicId?: string;
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+  readonly truncated: boolean;
+  readonly totalDeltaCount?: number;
+  readonly totalSuspectCount?: number;
+  readonly totalObservedCount?: number;
+  readonly symbolSignatureDeltas: readonly unknown[];
+  readonly suspectNotes: readonly unknown[];
+  readonly observedDrafts: readonly unknown[];
+  readonly promptText: string;
+  readonly createdAt: string;
+}
+
+export interface ScribeInvalidationServicePort {
+  buildScribeInvalidationBatch?(
+    workspaceRoot: string,
+    opts?: {
+      trigger?: ScribeBatchTrigger;
+      lineRef?: string;
+      phaseId?: string;
+      epicId?: string;
+      maxBytes?: number;
+      baseRef?: string;
+      scanWorkspaceRoot?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ScribeInvalidationBatchSummary>;
+}
+
+/** 仅在阶段完成、Epic 结算、Pre-PR 或阈值命中时广播的 Scribe 批整理就绪事件（不对单文件或小节点高频唤醒）。 */
+export interface ScribeBatchReadyEvent {
+  readonly type: 'scribe_batch_ready';
+  readonly epicId: string;
+  readonly phaseId?: string;
+  readonly trigger: ScribeBatchTrigger;
+  readonly batch: ScribeInvalidationBatchSummary;
+  readonly createdAt: string;
+}
+
 export type EpicLifecycleEvent =
   | { type: 'epic_created'; epicId: string; status: EpicRecord['status'] }
   | { type: 'epic_confirmed'; epicId: string }
@@ -117,7 +200,8 @@ export type EpicLifecycleEvent =
   | { type: 'node_settled'; epicId: string; nodeId: string; runId: string; outcome: EpicNodeRunOutcome }
   | { type: 'node_escalated'; epicId: string; nodeId: string; runId: string; summary?: string }
   | { type: 'epic_completed'; epicId: string }
-  | OverlayCollisionEvent;
+  | OverlayCollisionEvent
+  | ScribeBatchReadyEvent;
 
 /** `EpicDispatcher` 构造配置项。 */
 export interface EpicDispatcherOptions {
@@ -130,6 +214,10 @@ export interface EpicDispatcherOptions {
   overlayService?: WorktreeOverlayServicePort | null;
   /** 检测到覆盖层冲突或合入冲突时触发的回调（异常会被隔离）。 */
   onOverlayCollision?: (event: OverlayCollisionEvent) => void | Promise<void>;
+  /** 可选 Scribe 阶段收口/Pre-PR 失效批组装端口（默认由插件层注入 `workbenchGraph`）。 */
+  scribeInvalidationService?: ScribeInvalidationServicePort | null;
+  /** 当阶段收口或 Pre-PR 生成需要 Scribe 介入的 `<= 16 KiB` 批清单时触发（异常会被隔离）。 */
+  onScribeBatchReady?: (event: ScribeBatchReadyEvent) => void | Promise<void>;
 }
 
 export type EpicIsolationMode = 'overlap_gate' | 'worktree';
@@ -268,14 +356,21 @@ export class EpicDispatcher {
   private readonly worktreeManager: GitWorktreeManager;
   private overlayService: WorktreeOverlayServicePort | null;
   private readonly onOverlayCollision: ((event: OverlayCollisionEvent) => void | Promise<void>) | null;
+  private scribeInvalidationService: ScribeInvalidationServicePort | null;
+  private readonly onScribeBatchReady: ((event: ScribeBatchReadyEvent) => void | Promise<void>) | null;
   private readonly overlapGates = new Map<string, OverlapGateRecord[]>();
   private readonly overlayCollisionsByEpic = new Map<string, OverlayCollisionEvent[]>();
   private readonly lastCollisionFingerprintByEpic = new Map<string, string>();
   // 未解决的 worktree 合入冲突独立受保护存储，直至对应节点通过或 Epic 结束才清理，绝不被其他 Epic 的历史淘汰挤出。
   private readonly activeMergeConflictsByEpic = new Map<string, Map<string, OverlayCollisionEvent>>();
+  // 记录阶段收口 / Pre-PR 生成且需唤醒 Scribe 的紧凑批事件（受单 Epic 20 / 全局 100 上限约束）。
+  private readonly scribeBatchesByEpic = new Map<string, ScribeBatchReadyEvent[]>();
+  private readonly emittedPhaseBatches = new Set<string>();
   // 全局保留的覆盖层碰撞历史上限与单 Epic 保留条数上限，避免长时间驻留进程内存无限增长。
   private static readonly MAX_EVENTS_PER_EPIC = 50;
   private static readonly MAX_GLOBAL_COLLISION_EVENTS = 200;
+  private static readonly MAX_SCRIBE_BATCHES_PER_EPIC = 20;
+  private static readonly MAX_GLOBAL_SCRIBE_BATCHES = 100;
   // 进程内原子认领集合（key: `${epicId}\0${nodeId}`），在首个 await 前占位避免并发重复派发。
   private readonly claimedNodeKeys = new Set<string>();
   // 记录通过 worktree 模式派发的 runId 对应的主仓根、工作树路径与 ID，供结算期自动合并/清理。
@@ -292,6 +387,8 @@ export class EpicDispatcher {
     this.worktreeManager = opts.worktreeManager ?? new GitWorktreeManager();
     this.overlayService = opts.overlayService ?? null;
     this.onOverlayCollision = opts.onOverlayCollision ?? null;
+    this.scribeInvalidationService = opts.scribeInvalidationService ?? null;
+    this.onScribeBatchReady = opts.onScribeBatchReady ?? null;
   }
 
   /** 动态挂载或替换工作树覆盖层服务端口。 */
@@ -302,6 +399,169 @@ export class EpicDispatcher {
   /** 读取当前已绑定的工作树覆盖层服务端口。 */
   getOverlayService(): WorktreeOverlayServicePort | null {
     return this.overlayService;
+  }
+
+  /** 动态挂载或替换阶段收口 Scribe 批组装服务端口。 */
+  setScribeInvalidationService(svc: ScribeInvalidationServicePort | null): void {
+    this.scribeInvalidationService = svc;
+  }
+
+  /** 读取当前已绑定的 Scribe 批组装服务端口。 */
+  getScribeInvalidationService(): ScribeInvalidationServicePort | null {
+    return this.scribeInvalidationService;
+  }
+
+  /** 查询已生成的阶段收口 / Pre-PR Scribe 批整理事件（可按 Epic 过滤）。 */
+  listScribeBatches(epicId?: string): readonly ScribeBatchReadyEvent[] {
+    if (epicId !== undefined) {
+      return [...(this.scribeBatchesByEpic.get(epicId) ?? [])];
+    }
+    const all: ScribeBatchReadyEvent[] = [];
+    for (const list of this.scribeBatchesByEpic.values()) {
+      all.push(...list);
+    }
+    return all;
+  }
+
+  /** Pre-PR 收口点显式请求为指定 Epic 组装一次 `<= 16 KiB` Scribe 批整理上下文；支持将未合入前的 Worker worktree 传入 `scanWorkspaceRoot`。 */
+  async requestPrePrScribeBatch(
+    epicId: string,
+    workspaceRoot: string,
+    signalOrOpts?: AbortSignal | { scanWorkspaceRoot?: string; signal?: AbortSignal },
+  ): Promise<ScribeBatchReadyEvent | null> {
+    const isSignal = Boolean(
+      signalOrOpts && (signalOrOpts instanceof AbortSignal || 'aborted' in signalOrOpts),
+    );
+    const signal = isSignal ? (signalOrOpts as AbortSignal) : (signalOrOpts as { signal?: AbortSignal } | undefined)?.signal;
+    const scanWorkspaceRoot = isSignal
+      ? undefined
+      : (signalOrOpts as { scanWorkspaceRoot?: string } | undefined)?.scanWorkspaceRoot;
+    const res = await this.triggerScribeInvalidationBatchCore(
+      epicId,
+      workspaceRoot,
+      { trigger: 'pre_pr', ...(scanWorkspaceRoot ? { scanWorkspaceRoot } : {}) },
+      signal,
+    );
+    return res.event;
+  }
+
+  private isTrustedEpicScanRoot(
+    epic: EpicRecord,
+    canonicalRepoRoot: string,
+    canonicalScanRoot: string,
+  ): boolean {
+    if (canonicalScanRoot === canonicalRepoRoot) return true;
+    const epicRunIds = new Set<string>();
+    for (const node of epic.nodes) {
+      for (const attempt of node.attempts ?? []) {
+        epicRunIds.add(attempt.runId);
+        if (typeof attempt.worktreePath === 'string' && attempt.worktreePath.trim()) {
+          if (
+            resolveCanonicalWorkspaceRoot(attempt.worktreePath) === canonicalScanRoot
+            && (!attempt.repoRoot || resolveCanonicalWorkspaceRoot(attempt.repoRoot) === canonicalRepoRoot)
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    for (const [runId, binding] of this.worktreeBindingsByRun.entries()) {
+      if (
+        epicRunIds.has(runId)
+        && resolveCanonicalWorkspaceRoot(binding.worktreePath) === canonicalScanRoot
+        && resolveCanonicalWorkspaceRoot(binding.repoRoot) === canonicalRepoRoot
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async triggerScribeInvalidationBatchCore(
+    epicId: string,
+    workspaceRoot: string,
+    opts: { trigger: ScribeBatchTrigger; phaseId?: string; scanWorkspaceRoot?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; event: ScribeBatchReadyEvent | null }> {
+    if (!this.scribeInvalidationService || typeof this.scribeInvalidationService.buildScribeInvalidationBatch !== 'function') {
+      return { ok: false, event: null };
+    }
+    const epic = this.epics.getEpic(epicId);
+    if (!epic) {
+      return { ok: false, event: null };
+    }
+    const canonicalRoot = resolveCanonicalWorkspaceRoot(workspaceRoot);
+    if (!matchesWorkspaceRepo(epic.repoKey, canonicalRoot)) {
+      return { ok: false, event: null };
+    }
+    let effectiveScanRoot: string | undefined;
+    if (opts.scanWorkspaceRoot && opts.scanWorkspaceRoot.trim().length > 0) {
+      const canonicalScanRoot = resolveCanonicalWorkspaceRoot(opts.scanWorkspaceRoot);
+      if (canonicalScanRoot !== canonicalRoot) {
+        // 严禁任意工作区外目录借 `scanWorkspaceRoot` 绕过仓库归属校验，必须命中本 Epic 的可信 worktree 绑定。
+        if (!this.isTrustedEpicScanRoot(epic, canonicalRoot, canonicalScanRoot)) {
+          return { ok: false, event: null };
+        }
+        effectiveScanRoot = canonicalScanRoot;
+      }
+    }
+    const baseRef = epic.baseCommitOid?.trim() || undefined;
+    try {
+      const batch = await this.scribeInvalidationService.buildScribeInvalidationBatch(
+        canonicalRoot,
+        {
+          trigger: opts.trigger,
+          epicId,
+          ...(opts.phaseId ? { phaseId: opts.phaseId } : {}),
+          ...(baseRef ? { baseRef } : {}),
+          ...(effectiveScanRoot ? { scanWorkspaceRoot: effectiveScanRoot } : {}),
+          maxBytes: 16 * 1024,
+        },
+        signal,
+      );
+      if (!batch || !batch.shouldWakeScribe) {
+        return { ok: true, event: null };
+      }
+      const event: ScribeBatchReadyEvent = {
+        type: 'scribe_batch_ready',
+        epicId,
+        ...(opts.phaseId ? { phaseId: opts.phaseId } : {}),
+        trigger: opts.trigger,
+        batch,
+        createdAt: batch.createdAt || new Date().toISOString(),
+      };
+      const prev = this.scribeBatchesByEpic.get(epicId) ?? [];
+      this.scribeBatchesByEpic.delete(epicId);
+      this.scribeBatchesByEpic.set(
+        epicId,
+        [...prev, event].slice(-EpicDispatcher.MAX_SCRIBE_BATCHES_PER_EPIC),
+      );
+      let total = 0;
+      for (const list of this.scribeBatchesByEpic.values()) total += list.length;
+      while (total > EpicDispatcher.MAX_GLOBAL_SCRIBE_BATCHES) {
+        const oldestKey = this.scribeBatchesByEpic.keys().next().value;
+        if (oldestKey === undefined) break;
+        const list = this.scribeBatchesByEpic.get(oldestKey);
+        if (!list || list.length <= 1) {
+          this.scribeBatchesByEpic.delete(oldestKey);
+          total -= list?.length ?? 0;
+        } else {
+          list.shift();
+          total -= 1;
+        }
+      }
+      this.emitEvent(event);
+      if (this.onScribeBatchReady) {
+        try {
+          await this.onScribeBatchReady(event);
+        } catch {
+          // 回调异常不得逆向阻断主流程。
+        }
+      }
+      return { ok: true, event };
+    } catch {
+      return { ok: false, event: null };
+    }
   }
 
   private static collisionFingerprint(event: OverlayCollisionEvent): string {
@@ -653,6 +913,33 @@ export class EpicDispatcher {
         launched: [],
         ...(overlapSkipped ? { skippedReason: 'candidate nodes overlap active modules/paths' } : {}),
       };
+    }
+
+    // 当 Epic 尚未持久记录 baseCommitOid 时，在首个节点启动前持久化当时 HEAD 到 SQLite（仅对 git rev-parse 捕获异常，不吞 SQLite 写入失败）。
+    if (!epic.baseCommitOid?.trim()) {
+      const baseRoot = resolveCanonicalWorkspaceRoot(reserved[0]!.baseWorkspaceRoot);
+      let oid = '';
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+          cwd: baseRoot,
+          timeout: 3000,
+          maxBuffer: 16 * 1024,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        oid = stdout.trim();
+      } catch {
+        // 非 Git 仓库或尚无 HEAD 提交时保留为空（默认回退 HEAD）。
+      }
+      if (oid) {
+        try {
+          this.epics.setBaseCommitOidIfUnset(epic.id, oid);
+        } catch (err) {
+          for (const item of reserved) {
+            this.claimedNodeKeys.delete(item.claimKey);
+          }
+          throw err;
+        }
+      }
     }
 
     const launched: DispatchRunnableResult['launched'] = [];
@@ -1021,20 +1308,69 @@ export class EpicDispatcher {
     }
 
     let dispatchedNext: DispatchRunnableResult | null = null;
+    const effectiveScribeRoot = binding?.repoRoot ?? input.workspaceRoot;
     if (updated.status === 'done' || updated.status === 'cancelled') {
       // Epic 完成后回收进程内碰撞历史与受保护合入冲突，避免长期驻留内存堆积。
       this.overlayCollisionsByEpic.delete(epicId);
       this.lastCollisionFingerprintByEpic.delete(epicId);
       this.activeMergeConflictsByEpic.delete(epicId);
+      for (const phaseKey of [...this.emittedPhaseBatches]) {
+        if (phaseKey.startsWith(`${epicId}\0`)) {
+          this.emittedPhaseBatches.delete(phaseKey);
+        }
+      }
+      if (updated.status === 'cancelled') {
+        this.scribeBatchesByEpic.delete(epicId);
+      }
       if (updated.status === 'done') {
         this.emitEvent({ type: 'epic_completed', epicId });
+        // 最终收口由 `epic_completed` 统一汇总全量增量，不再对同一次收口重复派发冗余 `phase_completed` 批。
+        if (effectiveScribeRoot) {
+          await this.triggerScribeInvalidationBatchCore(
+            epicId,
+            effectiveScribeRoot,
+            { trigger: 'epic_completed' },
+            input.signal,
+          );
+        }
       }
-    } else if (effectiveOutcome === 'passed' && updated.status === 'active' && updated.mode === 'execute') {
-      const dispatchRoot = binding?.repoRoot ?? input.workspaceRoot;
-      dispatchedNext = await this.dispatchRunnable(epicId, {
-        ...(dispatchRoot ? { workspaceRoot: dispatchRoot } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
+    } else if (effectiveOutcome === 'passed' && updated.status === 'active') {
+      // 收集本 Epic 全部待收口 Phase（优先当前结算节点所在阶段，并顺带重算此前因短暂失败尚未锁定 emittedPhaseBatches 的已完成阶段）。
+      const settledNode = updated.nodes.find(n => n.id === nodeId);
+      const settledPhaseId = settledNode?.phaseId?.trim();
+      const orderedPhaseIds: string[] = [];
+      if (settledPhaseId) orderedPhaseIds.push(settledPhaseId);
+      for (const n of updated.nodes) {
+        const pid = n.phaseId?.trim();
+        if (pid && !orderedPhaseIds.includes(pid)) {
+          orderedPhaseIds.push(pid);
+        }
+      }
+      for (const pid of orderedPhaseIds) {
+        const phaseNodes = updated.nodes.filter(n => n.phaseId === pid);
+        const phaseDone = phaseNodes.length > 0 && phaseNodes.every(n => n.status === 'done');
+        const phaseKey = `${epicId}\0${pid}`;
+        if (phaseDone && !this.emittedPhaseBatches.has(phaseKey) && effectiveScribeRoot) {
+          // 首个 await 前同步占位防止并发结算重复派发，构批失败时回滚释放以保留重试机会。
+          this.emittedPhaseBatches.add(phaseKey);
+          const res = await this.triggerScribeInvalidationBatchCore(
+            epicId,
+            effectiveScribeRoot,
+            { trigger: 'phase_completed', phaseId: pid },
+            input.signal,
+          );
+          if (!res.ok) {
+            this.emittedPhaseBatches.delete(phaseKey);
+          }
+        }
+      }
+      if (updated.mode === 'execute') {
+        const dispatchRoot = binding?.repoRoot ?? input.workspaceRoot;
+        dispatchedNext = await this.dispatchRunnable(epicId, {
+          ...(dispatchRoot ? { workspaceRoot: dispatchRoot } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+      }
     }
 
     return { epic: this.epics.getEpic(epicId) ?? updated, dispatchedNext };

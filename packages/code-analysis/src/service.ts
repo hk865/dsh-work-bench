@@ -10,7 +10,12 @@ import type { CoreCallContext } from './contracts/core/call-context.js';
 import { messageOf } from './contracts/error-message.js';
 import type { WorkspaceRef } from './contracts/ledger.js';
 import { withinKnowledgeDirectory } from './contracts/knowledge.js';
-import { ExternalFileFactCache, listFileExternalSymbolsForWorkspace } from './external-symbols.js';
+import {
+  ExternalFileFactCache,
+  computeSymbolSignatureMapForWorkspace,
+  diffSymbolSignatureMaps,
+  listFileExternalSymbolsForWorkspace,
+} from './external-symbols.js';
 import {
   FileGraphLruCache,
   cloneFileGraphShallow,
@@ -46,6 +51,7 @@ import {
   type FileGraphCacheStats,
   type FileGraphOptions,
   type FileGraphResult,
+  type FileSymbolSignatureMapResult,
   type FreshnessMode,
   type GitBlobInfo,
   type IncrementalFileGraphOptions,
@@ -53,6 +59,8 @@ import {
   type SymbolQueryHost,
   type SymbolQueryOptions,
   type SymbolQueryResult,
+  type SymbolSignatureDiff,
+  type SymbolSignatureEntry,
   type WorkspaceDiffChange,
   type WorkspaceDiffOptions,
   type WorkspaceDiffResult,
@@ -116,6 +124,7 @@ export {
   type FileGraphCacheStats,
   type FileGraphOptions,
   type FileGraphResult,
+  type FileSymbolSignatureMapResult,
   type FreshnessMode,
   type GitBlobInfo,
   type IncrementalFileGraphOptions,
@@ -123,11 +132,14 @@ export {
   type SymbolQueryHost,
   type SymbolQueryOptions,
   type SymbolQueryResult,
+  type SymbolSignatureDiff,
+  type SymbolSignatureEntry,
   type WorkspaceDiffChange,
   type WorkspaceDiffOptions,
   type WorkspaceDiffResult,
   type WorkspaceEntry,
 } from './service-types.js';
+export { computeSymbolSignatureMapFromBytes, computeSymbolSurfaceDigest, diffSymbolSignatureMaps } from './external-symbols.js';
 export { captureWorktreeTreeOid, cleanupWorkspaceProbeEnv, getWorkspaceProbeGitEnv } from './tree-probe.js';
 
 export class CodeAnalysisService {
@@ -289,11 +301,13 @@ export class CodeAnalysisService {
       this.pathInvalidationGen.set(pathKey, (this.pathInvalidationGen.get(pathKey) ?? 0) + 1);
     }
 
-    const entry = this.entries.get(resolvedRoot);
-    if (entry) {
-      this.workingSet.invalidatePath(entry.workspace.workspaceId, entry.scopeId, normalized);
-    } else {
-      this.workingSet.invalidateRepo(workspaceIdFor(resolvedRoot));
+    for (const suffix of ['', '\0blind']) {
+      const entry = this.entries.get(`${resolvedRoot}${suffix}`);
+      if (entry) {
+        this.workingSet.invalidatePath(entry.workspace.workspaceId, entry.scopeId, normalized);
+      } else if (!suffix) {
+        this.workingSet.invalidateRepo(workspaceIdFor(resolvedRoot));
+      }
     }
     this.bumpFileGraphGen(resolvedRoot);
   }
@@ -302,7 +316,7 @@ export class CodeAnalysisService {
   invalidateWorkspace(workspaceRoot: string): void {
     const resolvedRoot = resolve(workspaceRoot);
     this.workspaceInvalidationGen.set(resolvedRoot, (this.workspaceInvalidationGen.get(resolvedRoot) ?? 0) + 1);
-    const entry = this.entries.get(resolvedRoot);
+    const entry = this.entries.get(resolvedRoot) ?? this.entries.get(`${resolvedRoot}\0blind`);
     this.workingSet.invalidateRepo(entry ? entry.workspace.workspaceId : workspaceIdFor(resolvedRoot));
     this.bumpFileGraphGen(resolvedRoot);
   }
@@ -450,13 +464,20 @@ export class CodeAnalysisService {
     return { status: 'ready', hits };
   }
 
-  private async ensureWorkspace(workspaceRoot: string): Promise<WorkspaceEntry> {
+  private async ensureWorkspace(
+    workspaceRoot: string,
+    opts?: { excludeKnowledgeDir?: boolean },
+  ): Promise<WorkspaceEntry> {
     const resolvedRoot = resolve(workspaceRoot);
-    const existing = this.entries.get(resolvedRoot);
+    const blind = Boolean(opts?.excludeKnowledgeDir);
+    const entryKey = blind ? `${resolvedRoot}\0blind` : resolvedRoot;
+    const existing = this.entries.get(entryKey);
     if (existing) return existing;
 
+    // 独立盲审查询必须将 `.workbench` 压入底层 PathBoundary 拒绝前缀，确保遍历与读取前即彻底跳过。
+    const effectiveDenied = blind ? [...new Set([...this.deniedPrefixes, '.workbench'])] : this.deniedPrefixes;
     const boundary = await PathBoundary.create(resolvedRoot, {
-      deniedPrefixes: this.deniedPrefixes,
+      deniedPrefixes: effectiveDenied,
       maxFileBytes: 32 * 1024 * 1024,
     });
     const workspace: WorkspaceRef = {
@@ -474,7 +495,7 @@ export class CodeAnalysisService {
       authorize: async () => ({
         status: 'ready',
         value: {
-          subjectKey: 'dsh-workbench',
+          subjectKey: blind ? 'dsh-workbench-reviewer' : 'dsh-workbench',
           permissionRevision: '1',
           allowsRead: rel => boundary.isAllowedPath(rel),
         },
@@ -492,7 +513,7 @@ export class CodeAnalysisService {
       now: () => new Date().toISOString(),
       limits: { ...DEFAULT_WORKSPACE_LIMITS },
       sourceAnalyzers,
-      deniedPrefixes: this.deniedPrefixes,
+      deniedPrefixes: effectiveDenied,
     });
     const native = createNativeSingleFile({
       readWorkspaceFiles: handle.readWorkspaceFiles,
@@ -514,14 +535,14 @@ export class CodeAnalysisService {
     });
     const entry: WorkspaceEntry = {
       root: resolvedRoot,
-      scopeId: scopeIdFor(boundary.identity, this.deniedPrefixes),
+      scopeId: scopeIdFor(boundary.identity, effectiveDenied),
       workspace,
       boundary,
       handle,
       native,
       cppIndex,
     };
-    this.entries.set(resolvedRoot, entry);
+    this.entries.set(entryKey, entry);
     return entry;
   }
 
@@ -541,7 +562,7 @@ export class CodeAnalysisService {
   ): Promise<SymbolQueryResult> {
     const host: SymbolQueryHost = {
       defaultFreshnessMode: this.options.freshnessMode ?? 'hybrid',
-      ensureWorkspace: root => this.ensureWorkspace(root),
+      ensureWorkspace: (root, ensureOpts) => this.ensureWorkspace(root, ensureOpts),
       callContext: (entry, sig) => this.callContext(entry, sig),
       resolveCachedSingleFileSymbols: (entry, ctx, language, relPath, file, freshnessMode) =>
         this.resolveCachedSingleFileSymbols(entry, ctx, language, relPath, file, freshnessMode),
@@ -732,7 +753,7 @@ export class CodeAnalysisService {
     opts: WorkspaceDiffOptions = {},
     signal?: AbortSignal,
   ): Promise<WorkspaceDiffResult> {
-    const entry = await this.ensureWorkspace(workspaceRoot);
+    const entry = await this.ensureWorkspace(workspaceRoot, { excludeKnowledgeDir: Boolean(opts.excludeKnowledgeDir) });
     const ctx = this.callContext(entry, signal);
     const maxBytes = Math.max(256, Math.min(opts.maxBytes ?? DEFAULT_DIFF_MAX_BYTES, DEFAULT_DIFF_MAX_BYTES));
 
@@ -905,11 +926,32 @@ export class CodeAnalysisService {
   }
 
   /**
+   * 计算单文件公开导出表面声明级指纹（剥离函数体、私有成员与注释），
+   * 供上层 `workbench-graph` 区分纯实现改动与破坏性声明漂移。
+   */
+  async computeSymbolSignatureMap(
+    workspaceRoot: string,
+    relPath: string,
+    signal?: AbortSignal,
+  ): Promise<FileSymbolSignatureMapResult> {
+    return computeSymbolSignatureMapForWorkspace(
+      {
+        deniedPrefixes: this.deniedPrefixes,
+        ensureWorkspace: root => this.ensureWorkspace(root),
+        ...(this.options.disableCache ? {} : { externalFactCache: this.externalFactCache }),
+      },
+      workspaceRoot,
+      relPath,
+      signal,
+    );
+  }
+
+  /**
    * Release all cached workspace handles, clear in-memory working-set cache, and shut down resident Python / libclang analyzers.
    */
   async close(): Promise<void> {
     await this.waitForPendingProbes();
-    const roots = [...new Set([...this.entries.keys(), ...this.lastShellTreeByWorkspace.keys()])];
+    const roots = [...new Set([...[...this.entries.values()].map(e => e.root), ...this.lastShellTreeByWorkspace.keys()])];
     this.workingSet.clear();
     this.fileGraphCache.clear();
     this.externalFactCache.clear();

@@ -10,16 +10,27 @@
     "packages/code-analysis/src/workspace/cpp-source-index.ts"
   ],
   "basisHashes": {
-    "packages/code-analysis/src/index.ts": "0ad4326ce4a94bf84fafcc144ac20a4b3d8e621d",
-    "packages/code-analysis/src/service.ts": "5a75888b856b94c2954ecdce0607d2e6fcb3a3d3",
+    "packages/code-analysis/src/index.ts": "27f6ceb833bf7c9cbb7a5ab2792f10abf9e676b5",
+    "packages/code-analysis/src/service.ts": "80eb841f30e79df26ed85912a3174b6d16ab761c",
     "packages/code-analysis/src/workspace/cpp-source-index.ts": "93c80ae06fdfd7e7c650842138d424f5d8e1efc4"
+  },
+  "basisSymbolDigests": {
+    "packages/code-analysis/src/index.ts": {
+      "*": "surf1:989bfb3b29f6e1a5"
+    },
+    "packages/code-analysis/src/service.ts": {
+      "*": "surf1:46d6744329096dbe"
+    },
+    "packages/code-analysis/src/workspace/cpp-source-index.ts": {
+      "CppSourceIndex": "sig1:9e455b45c65dc70e"
+    }
   },
   "conclusion": "多 Worktree 并发短会话场景优先进程可控性与低内存开销，放弃跨工程常驻 LSP 状态同步。",
   "extraAnchors": [],
   "kind": "decision",
   "topic": "多语言静态分析采用内嵌 TS 编译器 + 隔离常驻 ast/libclang，而非重型 IDE LSP 集群",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T18:34:51.861Z",
+  "updatedAt": "2026-12-04T20:32:20.397Z",
   "updatedBy": "scribe"
 }
 ---
