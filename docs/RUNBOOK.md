@@ -103,9 +103,15 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench diff --check
   ```
 - **恢复动作**：
   - DSH 沙箱：正常部署应由 `@deepseek-ai/dsh` 自动回退至 `landlock-run`（可用 `landlock-run --probe` 验证 `landlock: fully enforced`）。
-  - 网络代理：在需要出网或调 Codex CLI 时显式覆盖为本地 HTTP 代理：
+  - 网络代理与本地 Codex CLI（如 `gpt-6.2-astra`）：在需要出网或调 Codex CLI 时显式覆盖全部代理与 `NO_PROXY` 变量为本地 HTTP 代理：
     ```bash
-    HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 <command>
+    proxy=http://127.0.0.1:7890
+    env HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
+      http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
+      NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1 \
+      "$HOME/.local/bin/codex" exec -m gpt-6.2-astra --ephemeral -s read-only \
+      -C /home/hyh001/projects/agent-platform/dsh-workbench \
+      '<prompt>'
     ```
   - Git SSH 推送：添加非交互参数防卡住：
     ```bash

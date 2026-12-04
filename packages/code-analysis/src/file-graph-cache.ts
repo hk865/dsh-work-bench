@@ -5,7 +5,6 @@
  */
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { promisify } from 'node:util';
@@ -24,9 +23,12 @@ import { readContinuationCurrentFile } from './workspace/continuation-diff-reads
 const execFileAsync = promisify(execFile);
 
 const MAX_FILE_GRAPH_CACHE_ENTRIES = 16;
+const MAX_FILE_GRAPH_CACHE_WEIGHT = 150_000;
+const MAX_SINGLE_FILE_GRAPH_WEIGHT = 100_000;
 const MAX_TRACKED_DIRTY_STATS = 256;
 const MAX_NONGIT_STAT_FILES = 2000;
 const MAX_INCREMENTAL_CHANGED_FILES = 64;
+const MAX_INCREMENTAL_CHANGED_BYTES = 2 * 1024 * 1024;
 
 const CONFIG_PATH_RE =
   /(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|jsconfig(?:\.[^/]+)?\.json|package\.json|pyproject\.toml|pyrightconfig\.json|setup\.cfg|compile_commands\.json)$/i;
@@ -44,9 +46,12 @@ const EXT_SWAP_TARGETS: Record<string, readonly string[]> = {
   '.cts': ['.cts', '.d.cts'],
 };
 
-interface FileGraphCacheRecord {
+export interface FileGraphCacheRecord {
   readonly gen: number;
   readonly freshnessSig: string | null;
+  readonly headOid: string | null;
+  readonly baseClean: boolean;
+  readonly weight: number;
   readonly graph: ProjectFileGraphV1;
 }
 
@@ -75,11 +80,16 @@ export function filterFileGraphByPrefix(graph: ProjectFileGraphV1, prefix?: stri
   };
 }
 
+export function computeFileGraphWeight(graph: ProjectFileGraphV1): number {
+  return graph.nodes.length + graph.edges.length + graph.unresolved.length;
+}
+
 /**
- * 进程内有界工作区文件图缓存，按 `resolvedRoot` 维护最近使用顺序与失效代次。
+ * 进程内有界工作区文件图缓存，按 `resolvedRoot` 维护最近使用顺序、边/节点总权重上限与失效代次。
  */
 export class FileGraphLruCache {
   private readonly entries = new Map<string, FileGraphCacheRecord>();
+  private totalWeight = 0;
   private hits = 0;
   private misses = 0;
   private evictions = 0;
@@ -100,25 +110,47 @@ export class FileGraphLruCache {
     this.misses += 1;
   }
 
-  put(resolvedRoot: string, record: FileGraphCacheRecord): void {
-    if (this.entries.has(resolvedRoot)) {
-      this.entries.delete(resolvedRoot);
-    } else if (this.entries.size >= MAX_FILE_GRAPH_CACHE_ENTRIES) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.entries.delete(oldestKey);
-        this.evictions += 1;
-      }
+  put(resolvedRoot: string, record: FileGraphCacheRecord): string[] {
+    if (record.weight > MAX_SINGLE_FILE_GRAPH_WEIGHT) {
+      return [];
     }
+    const existing = this.entries.get(resolvedRoot);
+    if (existing) {
+      this.totalWeight -= existing.weight;
+      this.entries.delete(resolvedRoot);
+    }
+
+    const evictedRoots: string[] = [];
+    while (
+      this.entries.size > 0
+      && (this.entries.size >= MAX_FILE_GRAPH_CACHE_ENTRIES || this.totalWeight + record.weight > MAX_FILE_GRAPH_CACHE_WEIGHT)
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) {
+        this.totalWeight -= oldest.weight;
+      }
+      this.evictions += 1;
+      evictedRoots.push(oldestKey);
+    }
+
     this.entries.set(resolvedRoot, record);
+    this.totalWeight += record.weight;
+    return evictedRoots;
   }
 
   delete(resolvedRoot: string): void {
+    const existing = this.entries.get(resolvedRoot);
+    if (!existing) return;
+    this.totalWeight -= existing.weight;
     this.entries.delete(resolvedRoot);
   }
 
   clear(): void {
     this.entries.clear();
+    this.totalWeight = 0;
   }
 
   stats(): FileGraphCacheStats {
@@ -127,6 +159,8 @@ export class FileGraphLruCache {
       hits: this.hits,
       misses: this.misses,
       evictions: this.evictions,
+      weight: this.totalWeight,
+      maxWeight: MAX_FILE_GRAPH_CACHE_WEIGHT,
     };
   }
 }
@@ -205,14 +239,16 @@ async function readGitPorcelainV2(
           });
         }
       } else if (tok.startsWith('2 ')) {
+        // porcelain v2 格式：`2 XY sub mH mI mW hH hI Xscore path\0origPath`；仅 R 开头视为重命名，C 开头视为复制（不删原路径）。
         const p = normalizeWorkspaceRelPath(resolvedRoot, parsePorcelainV2Path(tok, 9));
-        // porcelain v2 `-z` 中重命名记录后紧跟一个 NUL 分隔的原路径条目。
+        const scoreField = tok.split(' ', 9)[8] ?? '';
+        const isRename = scoreField.startsWith('R');
         const rawOrig = tokens[i + 1] ?? '';
         i += 1;
-        const origPath = normalizeWorkspaceRelPath(resolvedRoot, rawOrig);
+        const origPath = isRename ? normalizeWorkspaceRelPath(resolvedRoot, rawOrig) : null;
         if (p && entry.boundary.isAllowedPath(p)) {
           entries.push({
-            kind: 'renamed',
+            kind: isRename ? 'renamed' : 'modified',
             tag: tok.slice(0, 4),
             path: p,
             ...(origPath && entry.boundary.isAllowedPath(origPath) ? { origPath } : {}),
@@ -228,56 +264,137 @@ async function readGitPorcelainV2(
 }
 
 /**
- * 轻量探测 Git 工作区/Worktree 真实改动与删除路径（单次 `git status --porcelain=v2 -z`，约 4–7ms），
- * 用于碰撞雷达替代重型全仓比较，避免遗漏节点 `claimPaths` 之外的越界改动。
+ * 轻量探测 Git 工作区/Worktree 真实改动与删除路径（合并已提交未合入差异与工作树状态），
+ * `merge_base`（默认）使用 `baseCommit...HEAD` 仅提取工作分支相对共同祖先的自有改动；
+ * `direct` 使用 `baseCommit..HEAD` 提取精确两树差异供与指定 Base OID 对齐的增量构图。
  */
 export async function listGitWorktreeChangedPaths(
   resolvedRoot: string,
   entry: WorkspaceEntry,
-  opts: { excludeKnowledgeDir?: boolean } = {},
-): Promise<{ status: 'ready' | 'not_git'; changedPaths: string[]; deletedPaths: string[] }> {
+  opts: { excludeKnowledgeDir?: boolean; baseCommit?: string; diffMode?: 'merge_base' | 'direct' } = {},
+): Promise<{ status: 'ready' | 'not_git' | 'failed'; headOid: string | null; changedPaths: string[]; deletedPaths: string[] }> {
   const parsed = await readGitPorcelainV2(resolvedRoot, entry);
   if (!parsed) {
-    return { status: 'not_git', changedPaths: [], deletedPaths: [] };
+    return { status: 'not_git', headOid: null, changedPaths: [], deletedPaths: [] };
   }
 
+  const normalizedHead = parsed.headOid && !parsed.headOid.startsWith('(') ? parsed.headOid : null;
   const changed = new Set<string>();
   const deleted = new Set<string>();
   const skipPath = (p: string): boolean => Boolean(opts.excludeKnowledgeDir && withinKnowledgeDirectory(p));
 
+  const baseCommit = opts.baseCommit?.trim();
+  const rangeExpr = opts.diffMode === 'direct' ? `${baseCommit}..HEAD` : `${baseCommit}...HEAD`;
+  if (baseCommit && normalizedHead && baseCommit !== normalizedHead) {
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        [
+          '--no-optional-locks',
+          '-c',
+          'core.fsmonitor=false',
+          '-C',
+          resolvedRoot,
+          'diff',
+          '--name-status',
+          '-z',
+          rangeExpr,
+        ],
+        { timeout: TREE_CAPTURE_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+      );
+      const tokens = stdout.split('\0');
+      for (let i = 0; i < tokens.length; i += 1) {
+        const statusTok = tokens[i];
+        if (!statusTok) continue;
+        const kindChar = statusTok[0];
+        if (kindChar === 'R' || kindChar === 'C') {
+          const rawOld = tokens[i + 1] ?? '';
+          const rawNew = tokens[i + 2] ?? '';
+          i += 2;
+          const oldPath = normalizeWorkspaceRelPath(resolvedRoot, rawOld);
+          const newPath = normalizeWorkspaceRelPath(resolvedRoot, rawNew);
+          if (kindChar === 'R' && oldPath && entry.boundary.isAllowedPath(oldPath) && !skipPath(oldPath)) {
+            deleted.add(oldPath);
+            changed.delete(oldPath);
+          }
+          if (newPath && entry.boundary.isAllowedPath(newPath) && !skipPath(newPath)) {
+            changed.add(newPath);
+            deleted.delete(newPath);
+          }
+        } else {
+          const rawPath = tokens[i + 1] ?? '';
+          i += 1;
+          const p = normalizeWorkspaceRelPath(resolvedRoot, rawPath);
+          if (!p || !entry.boundary.isAllowedPath(p) || skipPath(p)) continue;
+          if (kindChar === 'D') {
+            deleted.add(p);
+            changed.delete(p);
+          } else {
+            changed.add(p);
+            deleted.delete(p);
+          }
+        }
+      }
+    } catch {
+      return { status: 'failed', headOid: normalizedHead, changedPaths: [], deletedPaths: [] };
+    }
+  }
+
   for (const item of parsed.entries) {
     if (item.kind === 'deleted') {
-      if (!skipPath(item.path)) deleted.add(item.path);
+      if (!skipPath(item.path)) {
+        deleted.add(item.path);
+        changed.delete(item.path);
+      }
     } else if (item.kind === 'renamed') {
-      if (!skipPath(item.path)) changed.add(item.path);
-      if (item.origPath && !skipPath(item.origPath)) deleted.add(item.origPath);
-    } else {
-      if (!skipPath(item.path)) changed.add(item.path);
+      if (!skipPath(item.path)) {
+        changed.add(item.path);
+        deleted.delete(item.path);
+      }
+      if (item.origPath && !skipPath(item.origPath)) {
+        deleted.add(item.origPath);
+        changed.delete(item.origPath);
+      }
+    } else if (!skipPath(item.path)) {
+      changed.add(item.path);
+      deleted.delete(item.path);
     }
   }
 
   return {
     status: 'ready',
+    headOid: normalizedHead,
     changedPaths: [...changed].sort(compareAscii),
     deletedPaths: [...deleted].sort(compareAscii),
   };
 }
 
+export interface WorkspaceFreshnessState {
+  readonly sig: string | null;
+  readonly headOid: string | null;
+  readonly isClean: boolean;
+}
+
 /**
  * 在 Git 仓库内通过单次 `git status --porcelain=v2 --branch -z --untracked-files=all`
- * 结合脏路径的 `lstat(size, mtimeMs, ctimeMs)` 构造精确新鲜度指纹（约 4–7ms）。
+ * 结合脏路径的 `lstat(size, mtimeMs, ctimeMs)` 构造精确新鲜度指纹（约 4–7ms），并记录 HEAD 与是否干净。
  * 非 Git 工作区回退为轻量目录树 `lstat` 指纹，确保外部直接修改文件也能及时发现。
  */
-export async function computeWorkspaceFreshnessSig(
+export async function computeWorkspaceFreshnessState(
   resolvedRoot: string,
   entry: WorkspaceEntry,
-): Promise<string | null> {
+): Promise<WorkspaceFreshnessState> {
   const parsed = await readGitPorcelainV2(resolvedRoot, entry);
   if (!parsed) {
-    return computeNonGitDirSig(resolvedRoot, entry);
+    return {
+      sig: await computeNonGitDirSig(resolvedRoot, entry),
+      headOid: null,
+      isClean: false,
+    };
   }
+  const normalizedHead = parsed.headOid && !parsed.headOid.startsWith('(') ? parsed.headOid : null;
   if (parsed.entries.length > MAX_TRACKED_DIRTY_STATS) {
-    return null;
+    return { sig: null, headOid: normalizedHead, isClean: false };
   }
 
   const dirtyRecords = [...parsed.entries].sort(
@@ -294,7 +411,11 @@ export async function computeWorkspaceFreshnessSig(
     }
     hasher.update(`${rec.tag}\0${rec.path}\0${statKey}\0`);
   }
-  return `git:${hasher.digest('hex').slice(0, 24)}`;
+  return {
+    sig: `git:${hasher.digest('hex').slice(0, 24)}`,
+    headOid: normalizedHead,
+    isClean: dirtyRecords.length === 0 && normalizedHead !== null,
+  };
 }
 
 async function computeNonGitDirSig(resolvedRoot: string, entry: WorkspaceEntry): Promise<string | null> {
@@ -393,19 +514,28 @@ function resolveRelativeTarget(
   return null;
 }
 
-function buildWorkspacePackageTargetMap(
+async function buildWorkspacePackageTargetMap(
   worktreeRoot: string,
+  entry: WorkspaceEntry,
+  deniedPrefixes: readonly string[],
   knownFiles: ReadonlySet<string>,
-): Map<string, string> {
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
   const pkgEntries = new Map<string, string>();
   const packageJsonPaths = [...knownFiles].filter(p => p === 'package.json' || p.endsWith('/package.json')).sort(compareAscii);
 
   for (const pkgPath of packageJsonPaths) {
-    const absPath = join(worktreeRoot, pkgPath);
-    if (!existsSync(absPath)) continue;
+    signal?.throwIfAborted();
+    if (!entry.boundary.isAllowedPath(pkgPath)) continue;
+    const readRes = await readContinuationCurrentFile(worktreeRoot, pkgPath, deniedPrefixes, {
+      allowsRead: p => entry.boundary.isAllowedPath(p),
+      signal: signal ?? new AbortController().signal,
+    });
+    if (readRes.status !== 'ready') continue;
     let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(readFileSync(absPath, 'utf8')) as Record<string, unknown>;
+      const jsonText = Buffer.from(readRes.bytes.buffer, readRes.bytes.byteOffset, readRes.bytes.byteLength).toString('utf8');
+      parsed = JSON.parse(jsonText) as Record<string, unknown>;
     } catch {
       continue;
     }
@@ -455,6 +585,7 @@ function buildWorkspacePackageTargetMap(
  */
 export async function tryBuildIncrementalFileGraph(opts: {
   baseGraph: ProjectFileGraphV1;
+  baseClean?: boolean;
   worktreeRoot: string;
   entry: WorkspaceEntry;
   deniedPrefixes: readonly string[];
@@ -463,9 +594,11 @@ export async function tryBuildIncrementalFileGraph(opts: {
   factCache: ExternalFileFactCache;
   signal?: AbortSignal;
 }): Promise<ProjectFileGraphV1 | null> {
-  const { baseGraph, worktreeRoot, entry, deniedPrefixes, factCache, signal } = opts;
+  const { baseGraph, baseClean = true, worktreeRoot, entry, deniedPrefixes, factCache, signal } = opts;
   // 包含 `.md`/`.yml` 等 `other` 类型文件的真实仓库 `baseGraph.complete` 常为 `false`，不应误触发整仓回退。
   if (baseGraph.nodes.length === 0) return null;
+  // 若主仓 Base 图捕获时处于未提交脏状态或无法验证干净，保守回退避免主仓脏改动串入隔离 Worktree。
+  if (!baseClean) return null;
 
   const normChanged = [...new Set(
     opts.changedPaths
@@ -501,6 +634,12 @@ export async function tryBuildIncrementalFileGraph(opts: {
   for (const node of baseGraph.nodes) {
     nodeMap.set(node.path, node);
   }
+  // 新增文件可能命中原本未解析的引用（unresolved），需回退冷扫重算受影响的未改 importer。
+  const hasNewFile = normChanged.some(p => !nodeMap.has(p));
+  if (hasNewFile && baseGraph.unresolved.length > 0) {
+    return null;
+  }
+
   for (const delPath of normDeleted) {
     nodeMap.delete(delPath);
   }
@@ -509,6 +648,7 @@ export async function tryBuildIncrementalFileGraph(opts: {
   const changedBytes = new Map<string, { bytes: Uint8Array; text: string }>();
   const deletedSet = new Set(normDeleted);
   const affectedSet = new Set<string>([...normChanged, ...normDeleted]);
+  let totalChangedBytes = 0;
 
   for (const relPath of normChanged) {
     signal?.throwIfAborted();
@@ -520,6 +660,10 @@ export async function tryBuildIncrementalFileGraph(opts: {
       nodeMap.delete(relPath);
       deletedSet.add(relPath);
       continue;
+    }
+    totalChangedBytes += readRes.bytes.byteLength;
+    if (totalChangedBytes > MAX_INCREMENTAL_CHANGED_BYTES) {
+      return null;
     }
     const text = Buffer.from(readRes.bytes.buffer, readRes.bytes.byteOffset, readRes.bytes.byteLength).toString('utf8');
     changedBytes.set(relPath, { bytes: readRes.bytes, text });
@@ -534,6 +678,11 @@ export async function tryBuildIncrementalFileGraph(opts: {
       nonBlankLines,
       indexed: TS_SOURCE_EXT_RE.test(relPath) || lang === 'typescript',
     });
+  }
+
+  // 若被删除的目标存在未修改的引用方（importer），必须回退以让该未改引用方的导入重新进入 unresolved。
+  if (deletedSet.size > 0 && baseGraph.edges.some(e => deletedSet.has(e.to) && !affectedSet.has(e.from))) {
+    return null;
   }
 
   const knownFiles = new Set(nodeMap.keys());
@@ -554,8 +703,15 @@ export async function tryBuildIncrementalFileGraph(opts: {
       if (item.specifier.startsWith('./') || item.specifier.startsWith('../') || item.specifier === '.') {
         target = resolveRelativeTarget(relPath, item.specifier, knownFiles);
       } else {
-        pkgTargets ??= buildWorkspacePackageTargetMap(worktreeRoot, knownFiles);
+        pkgTargets ??= await buildWorkspacePackageTargetMap(worktreeRoot, entry, deniedPrefixes, knownFiles, signal);
         target = pkgTargets.get(item.specifier) ?? null;
+        // 遇到未知 TS paths/subpath 别名（如 @/...、~/...、#...）时保守回退冷扫读取 tsconfig paths。
+        if (
+          !target
+          && (item.specifier.startsWith('@/') || item.specifier.startsWith('~/') || item.specifier.startsWith('#'))
+        ) {
+          return null;
+        }
       }
 
       if (target && target !== relPath) {

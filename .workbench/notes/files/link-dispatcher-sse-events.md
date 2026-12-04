@@ -10,7 +10,7 @@
     "packages/workbench-ui/src/sse.ts"
   ],
   "basisHashes": {
-    "packages/roles-epic/src/dispatcher.ts": "1974f09723dfedd0eecce95f71ffa77f7e5277ea",
+    "packages/roles-epic/src/dispatcher.ts": "b1c710e3ed3a757125e4af6365ec7c30b167bce1",
     "packages/workbench-ui/src/adapter.ts": "5df872c79668271b87d539086c6f0592f2c147b5",
     "packages/workbench-ui/src/sse.ts": "1ccb265bc07e93ac84b095b6bbbc695f839ae561"
   },
@@ -24,7 +24,7 @@
   "kind": "link",
   "topic": "EpicDispatcher 生命周期事件向 WorkbenchChangeFeed SSE 广播链",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T17:10:27.881Z",
+  "updatedAt": "2026-12-04T18:32:45.399Z",
   "updatedBy": "scribe"
 }
 ---

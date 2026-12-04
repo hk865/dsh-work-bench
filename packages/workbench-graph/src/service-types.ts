@@ -282,6 +282,7 @@ export interface WorktreeOverlayRecord {
   moduleId?: string;
   claimPaths: readonly string[];
   changedPaths: readonly string[];
+  deletedPaths?: readonly string[];
   touchedSymbols: readonly WorktreeOverlaySymbolTouch[];
   crossModuleImports: readonly {
     fromFile: string;
@@ -313,6 +314,8 @@ export interface OverlayCollisionReport {
   epicId?: string;
   overlays: readonly WorktreeOverlayRecord[];
   collisions: readonly OverlayCollisionItem[];
+  /** 当工作区尚未加载或未对账到经过 PathBoundary 校验的正式目录快照时标记为 true。 */
+  catalogIncomplete?: boolean;
   detectedAt: string;
 }
 
@@ -440,6 +443,7 @@ export interface GraphServiceHost {
   upsertCleanKnowledgeRow(realRoot: string, lineRef: string, relPath: string, kind: 'architecture' | 'module' | 'note', blobSha: string, meta: Record<string, unknown>, entityId: string | null, decodedNote?: NoteFileV1 | null): void;
   scanKnowledgeFiles(realRoot: string, opts?: { includeNotes?: boolean }, signal?: AbortSignal): Promise<KnowledgeScanResult>;
   loadCatalogFromSqlCache(repoKey: string, lineRef: string): LoadedArchitectureCatalog | null;
+  getVerifiedCatalogSnapshot(repoKey: string): LoadedArchitectureCatalog | null;
   listIndexedNotes(repoKey: string, lineRef: string): IndexedNoteSummary[];
   listStaleRows(repoKey: string, lineRef: string): Array<{ path: string; kind: string; verifyReason: VerifyReason }>;
   reconcile(workspaceRoot: string, opts?: { lineRef?: string; trigger?: ReconcileTrigger }, signal?: AbortSignal): Promise<ReconcileReport>;

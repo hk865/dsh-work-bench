@@ -3,28 +3,16 @@
  * 严格复用 `workbench_knowledge_files`（`schema v3` 6 表约束），严禁向主工作区磁盘 `.workbench/` 写入临时叠加层文件。
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
 import { realpathSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
-import { join, posix, resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
 import { gitBlobId, type ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import {
-  ARCHITECTURE_FILE_PATH,
-  MODULES_DIRECTORY,
-  buildAdoptedArchitecture,
-  decodeArchitectureFile,
-  decodeModuleFile,
-  isSafeNoteIdSegment,
-  moduleIdFromFilePath,
-  type ArchitectureFileV1,
-  type ModuleFileV1,
-} from './codec.js';
+import { isSafeNoteIdSegment } from './codec.js';
 import { pathOwnershipOf } from './formal-diff.js';
-import { compareAscii, repoKeyFor } from './note-helpers.js';
+import { compareAscii, readGitHeadOid, repoKeyFor } from './note-helpers.js';
 import {
   CURRENT_CODEC_REV,
   type GraphServiceHost,
-  type LoadedArchitectureCatalog,
   type OverlayCollisionItem,
   type OverlayCollisionKind,
   type OverlayCollisionReport,
@@ -132,57 +120,6 @@ function resolveFilesToInspect(
   return [...collected].sort(compareAscii);
 }
 
-/** 同步回退读取 `.workbench/` 正式架构目录，确保离线/未调用 `reconcile` 时碰撞雷达仍可校验声明依赖与接口边界。 */
-function loadCatalogSyncForCollisions(
-  host: GraphServiceHost,
-  realRoot: string,
-  repoKey: string,
-): LoadedArchitectureCatalog | null {
-  const cached = host.loadCatalogFromSqlCache(repoKey, host.defaultLineRef);
-  if (cached && cached.status !== 'missing') {
-    return cached;
-  }
-
-  let architecture: ArchitectureFileV1 = { modules: [], crossWorkspace: { dependsOn: [], contains: [] } };
-  try {
-    const archBytes = readFileSync(join(realRoot, ARCHITECTURE_FILE_PATH));
-    const decodedArch = decodeArchitectureFile(archBytes);
-    if (typeof decodedArch === 'string') {
-      return null;
-    }
-    architecture = decodedArch;
-  } catch {
-    return null;
-  }
-
-  const moduleEntries: { path: string; module: ModuleFileV1 }[] = [];
-  try {
-    const entries = readdirSync(join(realRoot, MODULES_DIRECTORY), { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      const relPath = `${MODULES_DIRECTORY}/${entry.name}`;
-      const modBytes = readFileSync(join(realRoot, relPath));
-      const decodedMod = decodeModuleFile(relPath, modBytes);
-      if (typeof decodedMod === 'string') continue;
-      const expectedId = moduleIdFromFilePath(relPath);
-      if (expectedId && expectedId !== decodedMod.id) continue;
-      moduleEntries.push({ path: relPath, module: decodedMod });
-    }
-  } catch {
-    // modules 目录不存在时视为空模块列表继续组装。
-  }
-
-  const built = buildAdoptedArchitecture(architecture, moduleEntries);
-  return {
-    status: built.conflicts.length > 0 ? 'invalid' : 'ready',
-    architecture,
-    modules: built.catalog.modules,
-    adopted: built.catalog,
-    conflicts: built.conflicts,
-    issues: [],
-  };
-}
-
 function parseOverlayRecord(rawJson: string): WorktreeOverlayRecord | null {
   try {
     const parsed = JSON.parse(rawJson) as unknown;
@@ -200,6 +137,7 @@ function parseOverlayRecord(rawJson: string): WorktreeOverlayRecord | null {
       ...(typeof rec.moduleId === 'string' && rec.moduleId.length > 0 ? { moduleId: rec.moduleId } : {}),
       claimPaths: Array.isArray(rec.claimPaths) ? rec.claimPaths : [],
       changedPaths: Array.isArray(rec.changedPaths) ? rec.changedPaths : [],
+      deletedPaths: Array.isArray(rec.deletedPaths) ? rec.deletedPaths : [],
       touchedSymbols: Array.isArray(rec.touchedSymbols) ? rec.touchedSymbols : [],
       crossModuleImports: Array.isArray(rec.crossModuleImports) ? rec.crossModuleImports : [],
       updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : '',
@@ -237,6 +175,22 @@ function parseSharedContractRecord(rawJson: string): SharedContractNoteRecord | 
   } catch {
     return null;
   }
+}
+
+function overlayPayloadWithoutTimestamp(record: Omit<WorktreeOverlayRecord, 'updatedAt'>): string {
+  return JSON.stringify({
+    repoKey: record.repoKey,
+    lineRef: record.lineRef,
+    worktreePath: record.worktreePath,
+    epicId: record.epicId ?? null,
+    nodeId: record.nodeId ?? null,
+    moduleId: record.moduleId ?? null,
+    claimPaths: record.claimPaths,
+    changedPaths: record.changedPaths,
+    deletedPaths: record.deletedPaths ?? [],
+    touchedSymbols: record.touchedSymbols,
+    crossModuleImports: record.crossModuleImports,
+  });
 }
 
 function upsertOverlayKnowledgeRow(
@@ -282,7 +236,7 @@ function upsertOverlayKnowledgeRow(
 }
 
 /**
- * 零 LLM Token 扫描指定 Worktree 的变更/声明文件、被外部引用导出符号及跨模块导入边，
+ * 零 LLM Token 扫描指定 Worktree 的变更/删除/声明文件、被外部引用导出符号及跨模块导入边，
  * 并以 `kind = 'overlay'` 持久化至 `workbench_knowledge_files`（不修改磁盘 `.workbench/`）。
  */
 export async function runProjectWorktreeOverlay(
@@ -306,17 +260,30 @@ export async function runProjectWorktreeOverlay(
   const claimPaths = normalizeRelPaths(input.claimPaths);
   let changedPaths = normalizeRelPaths(input.changedPaths);
   let deletedPaths: string[] = [];
+  const baseHeadRaw = await readGitHeadOid(realRoot);
+  const baseCommit = /^[a-f0-9]{40,64}$/.test(baseHeadRaw) ? baseHeadRaw : undefined;
+  let wtHeadOid: string | null = null;
+  let probedWorktreeStatus: 'ready' | 'not_git' | 'failed' | null = null;
 
-  // 若调用方未显式指定 changedPaths，即使已声明 claimPaths，也优先用轻量 git status 探针捕捉真实改动，避免漏报越界文件。
+  // 若调用方未显式指定 changedPaths，使用 `merge_base`（`baseCommit...HEAD` + 工作树）只归属工作线自身改动，
+  // 防止主线单侧新增文件被误归属为 Worktree 删除而引发虚假碰撞。
   if (input.changedPaths === undefined) {
+    let resolvedByFastProbe = false;
     try {
       if (typeof codeAnalysis.listWorktreeChangedPaths === 'function') {
-        const fastRes = await codeAnalysis.listWorktreeChangedPaths(worktreePath, { excludeKnowledgeDir: true });
+        const fastRes = await codeAnalysis.listWorktreeChangedPaths(worktreePath, {
+          excludeKnowledgeDir: true,
+          ...(baseCommit ? { baseCommit, diffMode: 'merge_base' as const } : {}),
+        });
+        probedWorktreeStatus = fastRes.status;
+        wtHeadOid = fastRes.headOid;
         if (fastRes.status === 'ready') {
           changedPaths = normalizeRelPaths(fastRes.changedPaths);
           deletedPaths = normalizeRelPaths(fastRes.deletedPaths);
+          resolvedByFastProbe = true;
         }
-      } else {
+      }
+      if (!resolvedByFastProbe) {
         const diffRes = await codeAnalysis.analyzeWorkspaceDiff(
           worktreePath,
           { excludeKnowledgeDir: true, includeDuplicates: false },
@@ -343,23 +310,96 @@ export async function runProjectWorktreeOverlay(
 
   let fileGraph: ProjectFileGraphV1 | null = null;
   try {
-    const graphRes =
-      worktreePath !== realRoot && typeof codeAnalysis.captureIncrementalFileGraph === 'function'
-        ? await codeAnalysis.captureIncrementalFileGraph(
-            worktreePath,
-            {
-              baseWorkspaceRoot: realRoot,
-              changedPaths,
-              deletedPaths,
-            },
-            signal,
-          )
-        : await codeAnalysis.captureFileGraph(worktreePath, {}, signal);
+    let canUseIncremental = worktreePath !== realRoot && typeof codeAnalysis.captureIncrementalFileGraph === 'function';
+    let graphChangedPaths = changedPaths;
+    let graphDeletedPaths = deletedPaths;
+    if (canUseIncremental && input.changedPaths === undefined) {
+      if (probedWorktreeStatus !== 'ready') {
+        canUseIncremental = false;
+      } else if (baseCommit && wtHeadOid !== baseCommit) {
+        // 增量构图需使用与 Base 图 OID 对齐的两树精确 `direct` 差异（`baseCommit..HEAD` + 工作树），而非 `...`。
+        if (typeof codeAnalysis.listWorktreeChangedPaths === 'function') {
+          try {
+            const directRes = await codeAnalysis.listWorktreeChangedPaths(worktreePath, {
+              excludeKnowledgeDir: true,
+              baseCommit,
+              diffMode: 'direct',
+            });
+            if (directRes.status === 'ready') {
+              graphChangedPaths = normalizeRelPaths(directRes.changedPaths);
+              graphDeletedPaths = normalizeRelPaths(directRes.deletedPaths);
+            } else {
+              canUseIncremental = false;
+            }
+          } catch {
+            canUseIncremental = false;
+          }
+        } else {
+          canUseIncremental = false;
+        }
+      } else if (!baseCommit && wtHeadOid !== null) {
+        canUseIncremental = false;
+      }
+    }
+
+    let graphRes: Awaited<ReturnType<typeof codeAnalysis.captureFileGraph>> | null = null;
+    if (canUseIncremental && typeof codeAnalysis.captureIncrementalFileGraph === 'function') {
+      try {
+        const incRes = await codeAnalysis.captureIncrementalFileGraph(
+          worktreePath,
+          {
+            baseWorkspaceRoot: realRoot,
+            ...(baseCommit ? { baseHeadOid: baseCommit } : {}),
+            changedPaths: graphChangedPaths,
+            deletedPaths: graphDeletedPaths,
+          },
+          signal,
+        );
+        if (incRes.status === 'ready' || ('code' in incRes && incRes.code === 'cancelled')) {
+          graphRes = incRes;
+        }
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err;
+        }
+        graphRes = null;
+      }
+    }
+    if (!graphRes) {
+      signal?.throwIfAborted();
+      graphRes = await codeAnalysis.captureFileGraph(
+        worktreePath,
+        worktreePath !== realRoot ? { freshnessMode: 'strict' } : {},
+        signal,
+      );
+    }
     if (graphRes.status === 'ready') {
       fileGraph = graphRes.value;
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
     fileGraph = null;
+  }
+
+  // 一次构图线性预构建目标文件反向邻接索引，避免对每个变更文件重复遍历全部边。
+  let importersByTarget: Map<string, string[]> | undefined;
+  if (fileGraph) {
+    const rev = new Map<string, Set<string>>();
+    for (const edge of fileGraph.edges) {
+      if (edge.from === edge.to) continue;
+      let bucket = rev.get(edge.to);
+      if (!bucket) {
+        bucket = new Set<string>();
+        rev.set(edge.to, bucket);
+      }
+      bucket.add(edge.from);
+    }
+    importersByTarget = new Map<string, string[]>();
+    for (const [to, froms] of rev.entries()) {
+      importersByTarget.set(to, [...froms].sort(compareAscii));
+    }
   }
 
   const filesToInspect = resolveFilesToInspect(changedPaths, claimPaths, fileGraph);
@@ -371,6 +411,7 @@ export async function runProjectWorktreeOverlay(
     try {
       const extRes = await codeAnalysis.listFileExternalSymbols(worktreePath, relPath, {
         ...(fileGraph ? { fileGraph } : {}),
+        ...(importersByTarget ? { importersByTarget } : {}),
         signal,
       });
       if (extRes.status === 'ready') {
@@ -391,11 +432,38 @@ export async function runProjectWorktreeOverlay(
       // 单文件静态分析不可用时跳过该文件符号提取，不影响其余文件。
     }
   }
+
+  // 对工作树内已删除文件，从主仓 Base 提取曾被外部引用的导出符号，防止 Worktree A 删接口与 Worktree B 改接口漏报。
+  if (deletedPaths.length > 0 && worktreePath !== realRoot) {
+    for (const delPath of deletedPaths) {
+      signal?.throwIfAborted();
+      try {
+        const baseExtRes = await codeAnalysis.listFileExternalSymbols(realRoot, delPath, { signal });
+        if (baseExtRes.status === 'ready') {
+          for (const sym of baseExtRes.symbols) {
+            const key = `${delPath}\0${sym.name}`;
+            if (seenSymbols.has(key)) continue;
+            seenSymbols.add(key);
+            touchedSymbols.push({
+              filePath: delPath,
+              symbolName: sym.name,
+              kind: sym.kind,
+              isExported: true,
+              callersCount: sym.refCount,
+            });
+          }
+        }
+      } catch {
+        // Base 不存在该文件或不可解析时跳过。
+      }
+    }
+  }
+
   touchedSymbols.sort(
     (a, b) => compareAscii(a.filePath, b.filePath) || compareAscii(a.symbolName, b.symbolName),
   );
 
-  // 对照正式 `.workbench/` 模块归属计算该 Worktree 涉及的跨模块导入边。
+  // 对照正式 `.workbench/` 模块归属计算该 Worktree 涉及的跨模块导入边（单次调用内按路径记忆化归属查询）。
   let catalog = await host.loadArchitecture(realRoot, signal);
   if (catalog.status === 'missing') {
     const cached = host.loadCatalogFromSqlCache(repoKey, host.defaultLineRef);
@@ -403,10 +471,14 @@ export async function runProjectWorktreeOverlay(
   }
   const modules = catalog.adopted?.modules ?? catalog.modules;
   const candidates = modules.map(mod => ({ value: mod, paths: mod.paths }));
+  const ownerMemo = new Map<string, string | null>();
   const ownerModuleId = (filePath: string): string | null => {
     if (candidates.length === 0) return null;
+    if (ownerMemo.has(filePath)) return ownerMemo.get(filePath)!;
     const own = pathOwnershipOf(filePath, candidates);
-    return own.status === 'owner' ? own.owner.id : null;
+    const id = own.status === 'owner' ? own.owner.id : null;
+    ownerMemo.set(filePath, id);
+    return id;
   };
 
   const relevantFiles = new Set(filesToInspect);
@@ -450,10 +522,26 @@ export async function runProjectWorktreeOverlay(
     ...(input.moduleId?.trim() ? { moduleId: input.moduleId.trim() } : {}),
     claimPaths,
     changedPaths,
+    deletedPaths,
     touchedSymbols,
     crossModuleImports,
     updatedAt: now,
   };
+
+  // 若业务字段与已持久化行完全一致，跳过无意义 UPSERT 与 write_rev 自增。
+  const existingRow = host.store.db
+    .prepare(
+      `SELECT meta_json
+       FROM workbench_knowledge_files
+       WHERE repo_key = ? AND line_ref = ? AND path = ? AND kind = 'overlay'`,
+    )
+    .get(repoKey, lineRef, OVERLAY_STATE_PATH) as { meta_json: string } | undefined;
+  if (existingRow) {
+    const prevRecord = parseOverlayRecord(existingRow.meta_json);
+    if (prevRecord && overlayPayloadWithoutTimestamp(prevRecord) === overlayPayloadWithoutTimestamp(record)) {
+      return prevRecord;
+    }
+  }
 
   upsertOverlayKnowledgeRow(
     host,
@@ -580,11 +668,12 @@ export function runDetectOverlayCollisions(
     });
   }
 
-  // 2a) 边界文件碰撞（跨 Worktree）：多个不同 lineRef 修改同一文件或声明重叠的 claimPaths 边界。
+  // 2a) 边界文件碰撞（跨 Worktree）：多个不同 lineRef 修改/删除同一文件或声明重叠的 claimPaths 边界。
   const fileTouches = new Map<string, WorktreeOverlayRecord[]>();
   for (const ov of overlays) {
     const touchedFiles = new Set<string>([
       ...ov.changedPaths,
+      ...(ov.deletedPaths ?? []),
       ...ov.touchedSymbols.map(s => s.filePath),
     ]);
     for (const fp of touchedFiles) {
@@ -608,14 +697,14 @@ export function runDetectOverlayCollisions(
     });
   }
 
-  // 检查两两工作树的 claimPaths / changedPaths 前缀重叠。
+  // 检查两两工作树的 claimPaths / changedPaths / deletedPaths 前缀重叠。
   for (let i = 0; i < overlays.length; i += 1) {
     const left = overlays[i]!;
-    const leftPaths = new Set<string>([...left.claimPaths, ...left.changedPaths]);
+    const leftPaths = new Set<string>([...left.claimPaths, ...left.changedPaths, ...(left.deletedPaths ?? [])]);
     for (let j = i + 1; j < overlays.length; j += 1) {
       const right = overlays[j]!;
       if (left.lineRef === right.lineRef) continue;
-      const rightPaths = new Set<string>([...right.claimPaths, ...right.changedPaths]);
+      const rightPaths = new Set<string>([...right.claimPaths, ...right.changedPaths, ...(right.deletedPaths ?? [])]);
       for (const lp of leftPaths) {
         for (const rp of rightPaths) {
           if (!pathsOverlap(lp, rp)) continue;
@@ -634,20 +723,25 @@ export function runDetectOverlayCollisions(
     }
   }
 
-  // 2b & 3) 对照正式 `.workbench/` 目录检查跨模块接口越界与未声明跨模块边。
-  const catalog = loadCatalogSyncForCollisions(host, realRoot, repoKey);
-  const modules = catalog?.adopted?.modules ?? catalog?.modules ?? [];
+  // 2b & 3) 仅消费经过 PathBoundary 验证并缓存的 `.workbench/` 正式架构目录快照；缺失时显式标记 catalogIncomplete，绝不绕过统一边界同步裸读磁盘。
+  const sqlCatalog = host.loadCatalogFromSqlCache(repoKey, host.defaultLineRef);
+  const catalog =
+    sqlCatalog && sqlCatalog.status !== 'missing'
+      ? sqlCatalog
+      : host.getVerifiedCatalogSnapshot(repoKey);
+  const catalogIncomplete = !catalog || catalog.status === 'missing';
+  const modules = catalogIncomplete ? [] : (catalog.adopted?.modules ?? catalog.modules);
   const declaredPairs = new Set(
-    (catalog?.adopted?.dependencies ?? []).map(dep => `${dep.from}\0${dep.to}`),
+    catalogIncomplete ? [] : (catalog.adopted?.dependencies ?? []).map(dep => `${dep.from}\0${dep.to}`),
   );
 
-  if (modules.length > 0) {
+  if (!catalogIncomplete && modules.length > 0) {
     const interfaceOwnerCandidates = modules.flatMap(mod =>
       mod.interfaces.flatMap(iface => iface.paths.map(p => ({ moduleId: mod.id, interfaceId: iface.id, path: p }))),
     );
     for (const ov of overlays) {
       if (!ov.moduleId) continue;
-      const touchedFiles = [...new Set([...ov.changedPaths, ...ov.touchedSymbols.map(s => s.filePath)])];
+      const touchedFiles = [...new Set([...ov.changedPaths, ...(ov.deletedPaths ?? []), ...ov.touchedSymbols.map(s => s.filePath)])];
       for (const fp of touchedFiles) {
         for (const iface of interfaceOwnerCandidates) {
           if (iface.moduleId === ov.moduleId) continue;
@@ -665,36 +759,40 @@ export function runDetectOverlayCollisions(
     }
   }
 
-  // 3) 未声明跨模块导入边：聚合相同 `fromModule -> toModule` 目标。
-  const undeclaredEdges = new Map<string, { target: string; lineRefs: Set<string>; nodeIds: Set<string>; samples: string[] }>();
-  for (const ov of overlays) {
-    for (const edge of ov.crossModuleImports) {
-      if (!edge.fromModule || !edge.toModule || edge.fromModule === edge.toModule) continue;
-      if (declaredPairs.has(`${edge.fromModule}\0${edge.toModule}`)) continue;
-      const target = `${edge.fromModule} -> ${edge.toModule}`;
-      const bucket = undeclaredEdges.get(target) ?? {
-        target,
-        lineRefs: new Set<string>(),
-        nodeIds: new Set<string>(),
-        samples: [],
-      };
-      bucket.lineRefs.add(ov.lineRef);
-      if (ov.nodeId) bucket.nodeIds.add(ov.nodeId);
-      const sample = `${edge.fromFile} -> ${edge.toFile}`;
-      if (!bucket.samples.includes(sample)) bucket.samples.push(sample);
-      undeclaredEdges.set(target, bucket);
+  // 3) 未声明跨模块导入边：仅在拥有已验证正式目录快照时判定，聚合相同 `fromModule -> toModule` 目标。
+  if (!catalogIncomplete) {
+    const undeclaredEdges = new Map<string, { target: string; lineRefs: Set<string>; nodeIds: Set<string>; samples: string[] }>();
+    for (const ov of overlays) {
+      for (const edge of ov.crossModuleImports) {
+        if (!edge.fromModule || !edge.toModule || edge.fromModule === edge.toModule) continue;
+        if (declaredPairs.has(`${edge.fromModule}\0${edge.toModule}`)) continue;
+        const target = `${edge.fromModule} -> ${edge.toModule}`;
+        const bucket = undeclaredEdges.get(target) ?? {
+          target,
+          lineRefs: new Set<string>(),
+          nodeIds: new Set<string>(),
+          samples: [],
+        };
+        bucket.lineRefs.add(ov.lineRef);
+        if (ov.nodeId) bucket.nodeIds.add(ov.nodeId);
+        const sample = `${edge.fromFile} -> ${edge.toFile}`;
+        if (bucket.samples.length < 3 && !bucket.samples.includes(sample)) {
+          bucket.samples.push(sample);
+        }
+        undeclaredEdges.set(target, bucket);
+      }
     }
-  }
-  for (const bucket of undeclaredEdges.values()) {
-    const lineRefs = [...bucket.lineRefs].sort(compareAscii);
-    const nodeIds = [...bucket.nodeIds].sort(compareAscii);
-    pushCollision({
-      kind: 'undeclared_cross_module_edge',
-      lineRefs,
-      nodeIds,
-      target: bucket.target,
-      reason: `发现未在 .workbench/ 声明的跨模块依赖边 ${bucket.target}（样本：${bucket.samples.slice(0, 3).join('; ')}）`,
-    });
+    for (const bucket of undeclaredEdges.values()) {
+      const lineRefs = [...bucket.lineRefs].sort(compareAscii);
+      const nodeIds = [...bucket.nodeIds].sort(compareAscii);
+      pushCollision({
+        kind: 'undeclared_cross_module_edge',
+        lineRefs,
+        nodeIds,
+        target: bucket.target,
+        reason: `发现未在 .workbench/ 声明的跨模块依赖边 ${bucket.target}（样本：${bucket.samples.slice(0, 3).join('; ')}）`,
+      });
+    }
   }
 
   collisions.sort(
@@ -709,6 +807,7 @@ export function runDetectOverlayCollisions(
     ...(filter?.epicId?.trim() ? { epicId: filter.epicId.trim() } : {}),
     overlays,
     collisions,
+    ...(catalogIncomplete ? { catalogIncomplete: true } : {}),
     detectedAt: new Date().toISOString(),
   };
 }
@@ -875,19 +974,15 @@ export function runListSharedContractsForProjection(
   const q = query?.trim().toLowerCase() ?? '';
   const byContractId = new Map<string, SharedContractNoteRecord>();
 
+  // 先确定每个 contractId 的有效胜出版本（工作线优先于主线，同线取最高 version），再按 query 过滤，防止被覆盖旧版本借搜索词复活。
   for (const row of rows) {
     const rec = parseSharedContractRecord(row.meta_json);
     if (!rec) continue;
-    if (q.length > 0) {
-      const hay = `${rec.contractId}\0${rec.moduleId}\0${rec.summary}\0${rec.epicId ?? ''}\0${rec.paths.join('\0')}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
     const existing = byContractId.get(rec.contractId);
     if (!existing) {
       byContractId.set(rec.contractId, rec);
       continue;
     }
-    // 同名契约同时存在主线与当前工作线版本时，优先采用当前 lineRef 或更高版本。
     const recIsExact = rec.lineRef === lineRef;
     const existingIsExact = existing.lineRef === lineRef;
     if ((recIsExact && !existingIsExact) || (recIsExact === existingIsExact && rec.version > existing.version)) {
@@ -895,5 +990,13 @@ export function runListSharedContractsForProjection(
     }
   }
 
-  return [...byContractId.values()].sort((a, b) => compareAscii(a.contractId, b.contractId));
+  const winners = [...byContractId.values()];
+  const filtered = q.length > 0
+    ? winners.filter(rec => {
+        const hay = `${rec.contractId}\0${rec.moduleId}\0${rec.summary}\0${rec.epicId ?? ''}\0${rec.paths.join('\0')}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : winners;
+
+  return filtered.sort((a, b) => compareAscii(a.contractId, b.contractId));
 }

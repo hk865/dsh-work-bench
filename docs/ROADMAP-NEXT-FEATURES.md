@@ -26,7 +26,7 @@
 - [x] **提交 Track 0 基线**：已于 `main` 提交封版基线，并切出 Track 1 特性分支 `feat/graph-epic-ui-worktree-overlay` 准备开始功能开发。
 
 ### Track 1–4：后续特性开发队列（按顺序/契约并行推进）
-- [ ] **Track 1 — `feat/graph-epic-ui-worktree-overlay`（下一开发重点｜涉及 `workbench-graph` / `roles-epic` / `workbench-ui` + `code-analysis` 雷达）**：`1 Base + N Worktree Overlays`（零新表）、零 Token 导出符号碰撞雷达、`shared_contracts` 切片、`epic_plan(steer_node)` 与 UI Overlay 高亮（详见第 2 章）。
+- [x] **Track 1 — `feat/ca-graph-epic-ui-worktree-overlay`（已完成并合入本地 `main`｜涉及 `code-analysis` / `workbench-graph` / `roles-epic` / `workbench-ui`）**：`1 Base + N Worktree Overlays`（零新表）、M1 `FileGraphLruCache`/`ExternalFileFactCache`/增量构图与轻量 Git 探针、零 Token 导出符号碰撞雷达、`shared_contracts` 切片、`epic_plan(steer_node)` 与 UI Overlay/决策卡高亮；经 `gpt-6.2-astra` 6 轮复核签核，5 包 **104/104 单测通过**、`lintKnowledge clean`（详见第 2 章）。
 - [ ] **Track 2 — `feat/ca-graph-epic-scribe-invalidation`（涉及 `code-analysis` / `workbench-graph` / `roles-epic`）**：声明级签名指纹 + 1-hop 依赖传播记账 + 阶段收口 / Pre-PR Scribe `<= 16 KiB` 批整理（详见第 3 章）。
 - [ ] **Track 3 — `feat/host-gate-dsh-e2e` + A/B 实测（涉及 `DSH Host` / `quality-gate` / 评测脚本）**：真实 DSH Host CLI + `cordis.patch.yml` 端到端进程集成验证，并实跑 `.eval-bench` 对照 vs 实验组验证工具净收益（详见第 4 章）。
 - [ ] **Track 4 — `feat/graph-ui-memory-skill-loop`（涉及 `workbench-graph` / `workbench-ui`）**：实现 `KnowledgeMemorySource` 接入外部记忆、Eval-to-Skill 一键审批落盘 `.workbench/skills/`、接入历史 DSH 会话归档源（替换 `withoutArchivedAt` 的 `unavailable`）（详见第 5 章）。

@@ -115,6 +115,8 @@ export class WorkbenchGraphService {
   private readonly scheduler: ReconcileScheduler;
   private readonly knowledgeSources = new Map<string, KnowledgeMemorySource>();
   private readonly knowledgeAnchorsByScope = new Map<string, WorkspaceAnchor>();
+  // 进程内缓存经 PathBoundary 校验过的正式目录快照，供同步碰撞雷达直接复用而绝不裸读磁盘。
+  private readonly verifiedCatalogCache = new Map<string, LoadedArchitectureCatalog>();
   private readonly noteLocks = new Map<string, Promise<void>>();
   private readonly runReconcileBound = (
     workspaceRoot: string,
@@ -382,6 +384,7 @@ export class WorkbenchGraphService {
         runUpsertCleanKnowledgeRow(this.asHost(), realRoot, lineRef, relPath, kind, blobSha, meta, entityId, decodedNote),
       scanKnowledgeFiles: (realRoot, opts, signal) => this.scanKnowledgeFiles(realRoot, opts, signal),
       loadCatalogFromSqlCache: (repoKey, lineRef) => runLoadCatalogFromSqlCache(this.asHost(), repoKey, lineRef),
+      getVerifiedCatalogSnapshot: repoKey => this.verifiedCatalogCache.get(repoKey) ?? null,
       listIndexedNotes: (repoKey, lineRef) => runListIndexedNotes(this.asHost(), repoKey, lineRef),
       listStaleRows: (repoKey, lineRef) => runListStaleRows(this.asHost(), repoKey, lineRef),
       reconcile: (workspaceRoot, opts, signal) => this.reconcile(workspaceRoot, opts, signal),
@@ -395,73 +398,15 @@ export class WorkbenchGraphService {
   async reconcile(workspaceRoot: string, opts: { lineRef?: string; trigger?: ReconcileTrigger } = {}, signal?: AbortSignal): Promise<ReconcileReport> {
     const realRoot = await realpath(resolve(workspaceRoot));
     const repoKey = repoKeyFor(realRoot);
-    const lineRef = opts.lineRef ?? this.defaultLineRef;
     const trigger: ReconcileTrigger = opts.trigger ?? 'manual';
 
-    // 合入工作树分支线（line_merged）时先清理对应 Worktree 叠加层行，避免误计入磁盘删除统计。
+    // 合入工作树分支线（line_merged）时先清理对应 Worktree 叠加层行，磁盘对账查询本身已严格排除虚拟行避免竞态复活。
     if (trigger === 'line_merged' && opts.lineRef) {
       runClearWorktreeOverlay(this.asHost(), realRoot, opts.lineRef);
     }
 
-    // 仅存于 SQLite 的共享契约行与未合入的叠加层行不应被磁盘对账扫描误删。
-    const protectedKinds = trigger === 'line_merged' ? ['shared_contract'] : ['overlay', 'shared_contract'];
-    const preservedRows = this.store.db
-      .prepare(
-        `SELECT path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at, entity_id, codec_rev, write_rev
-         FROM workbench_knowledge_files
-         WHERE repo_key = ? AND line_ref = ? AND kind IN (${protectedKinds.map(() => '?').join(', ')})`,
-      )
-      .all(repoKey, lineRef, ...protectedKinds) as Array<{
-        path: string;
-        kind: string;
-        blob_sha: string;
-        verify_state: string | null;
-        verify_reason: string | null;
-        meta_json: string;
-        updated_at: string;
-        entity_id: string | null;
-        codec_rev: number;
-        write_rev: number;
-      }>;
-
     const report = await runReconcile(this.asHost(), workspaceRoot, opts, signal);
-
-    if (preservedRows.length > 0) {
-      let restored = 0;
-      this.store.atomic(() => {
-        const existsStmt = this.store.db.prepare(
-          'SELECT 1 FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ? AND path = ?',
-        );
-        const restoreStmt = this.store.db.prepare(
-          `INSERT INTO workbench_knowledge_files
-            (repo_key, line_ref, path, kind, blob_sha, verify_state, verify_reason, meta_json, updated_at, entity_id, codec_rev, write_rev)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        for (const row of preservedRows) {
-          if (!existsStmt.get(repoKey, lineRef, row.path)) {
-            restoreStmt.run(
-              repoKey,
-              lineRef,
-              row.path,
-              row.kind,
-              row.blob_sha,
-              row.verify_state,
-              row.verify_reason,
-              row.meta_json,
-              row.updated_at,
-              row.entity_id,
-              row.codec_rev,
-              row.write_rev,
-            );
-            restored += 1;
-          }
-        }
-      });
-      if (restored > 0) {
-        return { ...report, removed: Math.max(0, report.removed - restored) };
-      }
-    }
-
+    this.verifiedCatalogCache.delete(repoKey);
     return report;
   }
 
@@ -495,13 +440,30 @@ export class WorkbenchGraphService {
     return runListSharedContractNotes(this.asHost(), workspaceRoot, filter);
   }
   async loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog> {
-    return runLoadArchitecture(this.asHost(), workspaceRoot, signal);
+    const res = await runLoadArchitecture(this.asHost(), workspaceRoot, signal);
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    if (res.status === 'missing') {
+      this.verifiedCatalogCache.delete(repoKey);
+    } else {
+      this.verifiedCatalogCache.delete(repoKey);
+      this.verifiedCatalogCache.set(repoKey, res);
+      if (this.verifiedCatalogCache.size > 32) {
+        const oldestKey = this.verifiedCatalogCache.keys().next().value;
+        if (oldestKey !== undefined) this.verifiedCatalogCache.delete(oldestKey);
+      }
+    }
+    return res;
   }
   async writeArchitecture(workspaceRoot: string, arch: ArchitectureFileV1, opts: { lineRef?: string } = {}): Promise<{ path: string; blobSha: string }> {
-    return runWriteArchitecture(this.asHost(), workspaceRoot, arch, opts);
+    const res = await runWriteArchitecture(this.asHost(), workspaceRoot, arch, opts);
+    this.verifiedCatalogCache.delete(repoKeyFor(await realpath(resolve(workspaceRoot))));
+    return res;
   }
   async writeModule(workspaceRoot: string, mod: ModuleFileV1, opts: { lineRef?: string } = {}): Promise<{ path: string; blobSha: string }> {
-    return runWriteModule(this.asHost(), workspaceRoot, mod, opts);
+    const res = await runWriteModule(this.asHost(), workspaceRoot, mod, opts);
+    this.verifiedCatalogCache.delete(repoKeyFor(await realpath(resolve(workspaceRoot))));
+    return res;
   }
   async recordNote(workspaceRoot: string, input: RecordNoteInput, opts: { lineRef?: string } = {}): Promise<RecordNoteResult> {
     return runRecordNote(this.asHost(), workspaceRoot, input, opts);

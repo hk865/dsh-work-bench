@@ -14,7 +14,8 @@ import { ExternalFileFactCache, listFileExternalSymbolsForWorkspace } from './ex
 import {
   FileGraphLruCache,
   cloneFileGraphShallow,
-  computeWorkspaceFreshnessSig,
+  computeFileGraphWeight,
+  computeWorkspaceFreshnessState,
   filterFileGraphByPrefix,
   listGitWorktreeChangedPaths,
   tryBuildIncrementalFileGraph,
@@ -558,6 +559,8 @@ export class CodeAnalysisService {
     const canUseCache = !this.options.disableCache && effectiveMode !== 'strict';
     const genAtStart = this.fileGraphGen.get(entry.root) ?? 0;
     let currentSig: string | null = null;
+    let currentHeadOid: string | null = null;
+    let currentClean = false;
 
     if (canUseCache) {
       const cached = this.fileGraphCache.get(entry.root);
@@ -566,13 +569,25 @@ export class CodeAnalysisService {
           this.fileGraphCache.recordHit();
           return { status: 'ready', value: filterFileGraphByPrefix(cloneFileGraphShallow(cached.graph), opts.prefix) };
         }
-        currentSig = await computeWorkspaceFreshnessSig(entry.root, entry);
+        const st = await computeWorkspaceFreshnessState(entry.root, entry);
+        currentSig = st.sig;
+        currentHeadOid = st.headOid;
+        currentClean = st.isClean;
         if (currentSig !== null && cached.freshnessSig !== null && currentSig === cached.freshnessSig) {
           this.fileGraphCache.recordHit();
           return { status: 'ready', value: filterFileGraphByPrefix(cloneFileGraphShallow(cached.graph), opts.prefix) };
         }
       } else if (effectiveMode === 'hybrid') {
-        currentSig = await computeWorkspaceFreshnessSig(entry.root, entry);
+        const st = await computeWorkspaceFreshnessState(entry.root, entry);
+        currentSig = st.sig;
+        currentHeadOid = st.headOid;
+        currentClean = st.isClean;
+      } else {
+        // cache_first 首次冷扫时同步采样一次干净态/HEAD 供后续增量基线判断是否安全。
+        const st = await computeWorkspaceFreshnessState(entry.root, entry);
+        currentSig = st.sig;
+        currentHeadOid = st.headOid;
+        currentClean = st.isClean;
       }
       this.fileGraphCache.recordMiss();
     }
@@ -589,15 +604,25 @@ export class CodeAnalysisService {
       if (graphRes.status !== 'ready') return graphRes;
 
       if (canUseCache && (this.fileGraphGen.get(entry.root) ?? 0) === genAtStart) {
-        this.fileGraphCache.put(entry.root, {
+        const evictedRoots = this.fileGraphCache.put(entry.root, {
           gen: genAtStart,
           freshnessSig: currentSig,
+          headOid: currentHeadOid,
+          baseClean: currentClean,
+          weight: computeFileGraphWeight(graphRes.value),
           graph: graphRes.value,
         });
+        for (const evicted of evictedRoots) {
+          this.fileGraphGen.delete(evicted);
+        }
       }
 
-      if (!opts.prefix) return graphRes;
-      return { status: 'ready', value: filterFileGraphByPrefix(graphRes.value, opts.prefix) };
+      // 始终返回浅拷贝视图，避免调用方就地修改数组污染进程内缓存。
+      const safeClone = cloneFileGraphShallow(graphRes.value);
+      return {
+        status: 'ready',
+        value: opts.prefix ? filterFileGraphByPrefix(safeClone, opts.prefix) : safeClone,
+      };
     } finally {
       await entry.handle.tools.releaseCapture(ctx, cap.value.ref).catch(() => undefined);
     }
@@ -606,39 +631,49 @@ export class CodeAnalysisService {
   /**
    * 基于主仓 Base 文件图构建 Worktree 增量文件依赖图：
    * 先通过失效缓存取得主仓 Base 图，再按 `changedPaths`/`deletedPaths` 增量重算受影响节点出边，
-   * 避免并发多 Worktree 重复全仓冷扫；触及工程配置或非 TS/JS 语言时保守回退全仓扫描。
+   * 避免并发多 Worktree 重复全仓冷扫；触及工程配置、删除被引用目标、未知 alias 或主仓非干净基线时保守回退全仓扫描。
    */
   async captureIncrementalFileGraph(
     worktreeRoot: string,
     opts: IncrementalFileGraphOptions,
     signal?: AbortSignal,
   ): Promise<FileGraphResult> {
+    const fgOpts: FileGraphOptions = opts.freshnessMode ? { freshnessMode: opts.freshnessMode } : {};
     const resolvedWt = resolve(worktreeRoot);
     const resolvedBase = resolve(opts.baseWorkspaceRoot);
     if (resolvedWt === resolvedBase) {
-      return this.captureFileGraph(
-        worktreeRoot,
-        ...(opts.freshnessMode ? [{ freshnessMode: opts.freshnessMode }] : []),
-        signal,
-      );
+      return this.captureFileGraph(worktreeRoot, fgOpts, signal);
     }
 
-    const baseRes = await this.captureFileGraph(
-      opts.baseWorkspaceRoot,
-      ...(opts.freshnessMode ? [{ freshnessMode: opts.freshnessMode }] : []),
-      signal,
-    );
+    const baseRes = await this.captureFileGraph(opts.baseWorkspaceRoot, fgOpts, signal);
     if (baseRes.status !== 'ready') {
-      return this.captureFileGraph(
-        worktreeRoot,
-        ...(opts.freshnessMode ? [{ freshnessMode: opts.freshnessMode }] : []),
-        signal,
-      );
+      return this.captureFileGraph(worktreeRoot, { ...fgOpts, freshnessMode: 'strict' }, signal);
+    }
+
+    const baseEntry = await this.ensureWorkspace(opts.baseWorkspaceRoot);
+    const effectiveMode = opts.freshnessMode ?? this.options.freshnessMode ?? 'hybrid';
+    const canUseBaseCache = !this.options.disableCache && effectiveMode !== 'strict';
+    const cachedBaseRecord = canUseBaseCache ? this.fileGraphCache.get(baseEntry.root) : undefined;
+    let baseClean = false;
+    let baseActualHeadOid: string | null = null;
+    if (cachedBaseRecord) {
+      baseClean = cachedBaseRecord.baseClean;
+      baseActualHeadOid = cachedBaseRecord.headOid;
+    } else {
+      // strict 或禁用缓存时绝不复用旧缓存记录里的 baseClean/OID；实时探测主仓干净态与实际 HEAD OID。
+      const baseFreshness = await computeWorkspaceFreshnessState(baseEntry.root, baseEntry);
+      baseClean = baseFreshness.isClean;
+      baseActualHeadOid = baseFreshness.headOid;
+    }
+    const expectedBaseOid = opts.baseHeadOid?.trim();
+    if (expectedBaseOid && baseActualHeadOid !== expectedBaseOid) {
+      baseClean = false;
     }
 
     const wtEntry = await this.ensureWorkspace(worktreeRoot);
     const patched = await tryBuildIncrementalFileGraph({
       baseGraph: baseRes.value,
+      baseClean,
       worktreeRoot: wtEntry.root,
       entry: wtEntry,
       deniedPrefixes: this.deniedPrefixes,
@@ -651,11 +686,7 @@ export class CodeAnalysisService {
       return { status: 'ready', value: patched };
     }
 
-    return this.captureFileGraph(
-      worktreeRoot,
-      ...(opts.freshnessMode ? [{ freshnessMode: opts.freshnessMode }] : []),
-      signal,
-    );
+    return this.captureFileGraph(worktreeRoot, { ...fgOpts, freshnessMode: 'strict' }, signal);
   }
 
   /**
@@ -682,13 +713,13 @@ export class CodeAnalysisService {
   }
 
   /**
-   * 轻量探测 Git 工作区/Worktree 真实改动与删除路径（单次 `git status --porcelain=v2 -z`，约 4–7ms），
-   * 供 Worktree 覆盖层投影快速捕捉声明边界外的真实改盘，避免触发重型 `compareWorkspace`。
+   * 轻量探测 Git 工作区/Worktree 真实改动与删除路径（合并已提交未合入差异与工作树状态），
+   * 默认 `diffMode: 'merge_base'`（`baseCommit...HEAD`）仅返回工作线自有改动；传 `'direct'` 则比较 `baseCommit..HEAD`。
    */
   async listWorktreeChangedPaths(
     workspaceRoot: string,
-    opts: { excludeKnowledgeDir?: boolean } = {},
-  ): Promise<{ status: 'ready' | 'not_git'; changedPaths: string[]; deletedPaths: string[] }> {
+    opts: { excludeKnowledgeDir?: boolean; baseCommit?: string; diffMode?: 'merge_base' | 'direct' } = {},
+  ): Promise<{ status: 'ready' | 'not_git' | 'failed'; headOid: string | null; changedPaths: string[]; deletedPaths: string[] }> {
     const entry = await this.ensureWorkspace(workspaceRoot);
     return listGitWorktreeChangedPaths(entry.root, entry, opts);
   }
@@ -857,7 +888,11 @@ export class CodeAnalysisService {
   async listFileExternalSymbols(
     workspaceRoot: string,
     relPath: string,
-    opts?: { fileGraph?: import('./workspace/architecture-language-provider.js').ProjectFileGraphV1; signal?: AbortSignal },
+    opts?: {
+      fileGraph?: import('./workspace/architecture-language-provider.js').ProjectFileGraphV1;
+      importersByTarget?: ReadonlyMap<string, readonly string[]>;
+      signal?: AbortSignal;
+    },
   ): Promise<FileExternalSymbolsResult> {
     const host: ExternalSymbolsHost = {
       deniedPrefixes: this.deniedPrefixes,

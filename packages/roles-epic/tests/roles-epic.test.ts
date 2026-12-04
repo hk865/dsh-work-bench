@@ -1852,4 +1852,185 @@ describe('@dsh-workbench/roles-epic', () => {
     expect(advisorSkill.content).toContain('steer_node');
     expect(advisorSkill.content).toContain('contracts_json');
   });
+
+  it('steer_node 拒绝跨工作区与已结算节点误纠偏，且碰撞历史去重并随 Epic 完成回收', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '纠偏边界测试',
+        mode: 'execute',
+        nodes: [{ id: 'n1', title: '执行节点', moduleId: 'core' }],
+      });
+      const started = epics.recordNodeAttemptStart(epic.id, 'n1', {
+        sessionId: 'sess-run-1',
+        ticketId: 'tk-1',
+      });
+      epics.recordNodeAttemptFinish(epic.id, 'n1', started.run.runId, {
+        outcome: 'passed',
+      });
+
+      const promptSpy = vi.fn();
+      const ctxLike: rolesEpicPlugin.StructuralContextLike = {
+        get: key => (key === 'sessionController' ? { prompt: promptSpy } : undefined),
+      };
+
+      // 1) 跨工作区调用必须被拒绝。
+      const crossRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-b', { ctx: ctxLike });
+      const crossRes = await crossRepoTools[0]!.execute(
+        { action: 'steer_node', epic_id: epic.id, node_id: 'n1', message: '越界纠偏' },
+        { signal: new AbortController().signal },
+      );
+      expect(crossRes['status']).toBe('rejected');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // 2) 同工作区但节点已结算（done）必须返回 unavailable，绝不回投历史 sess-run-1。
+      const sameRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-a', { ctx: ctxLike });
+      const settledRes = await sameRepoTools[0]!.execute(
+        { action: 'steer_node', epic_id: epic.id, node_id: 'n1', message: '尝试纠偏已结束节点' },
+        { signal: new AbortController().signal },
+      );
+      expect(settledRes['status']).toBe('unavailable');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // 2b) active 节点若无带 sessionId 的 running attempt（即便节点残存历史 sessionId），仍必须拒绝回退并阻断投递。
+      const epicNoAttempt = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '无活动 attempt 阻断回退测试',
+        mode: 'execute',
+        nodes: [{ id: 'n_active_no_sess', title: '无会话活动节点', moduleId: 'core' }],
+      });
+      const startedOld = epics.recordNodeAttemptStart(epicNoAttempt.id, 'n_active_no_sess', {
+        sessionId: 'stale-legacy-sess',
+        ticketId: 'tk-old',
+      });
+      epics.recordNodeAttemptFinish(epicNoAttempt.id, 'n_active_no_sess', startedOld.run.runId, {
+        outcome: 'failed',
+      });
+      epics.updateNodeStatus(epicNoAttempt.id, 'n_active_no_sess', 'active');
+      const noAttemptRes = await sameRepoTools[0]!.execute(
+        { action: 'steer_node', epic_id: epicNoAttempt.id, node_id: 'n_active_no_sess', message: '拒绝回退历史会话' },
+        { signal: new AbortController().signal },
+      );
+      expect(noAttemptRes['status']).toBe('unavailable');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // 2c) 下游介入返回值非明确成功白名单时（例如缺失 status 或未知字符串）不得伪造 status='ready'。
+      const weirdTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-a', {
+        intervene: async () => ({ unexpected: true }),
+      });
+      const weirdRes = await weirdTools[0]!.execute(
+        { action: 'steer_node', epic_id: epicNoAttempt.id, node_id: 'n_active_no_sess', message: '校验未知状态映射' },
+        { signal: new AbortController().signal },
+      );
+      expect(weirdRes['status']).toBe('error');
+
+      // 3) 重复碰撞报告合并去重，并在 Epic 全部 done 结算后清理历史事件。
+      const epic2 = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '碰撞历史回收测试',
+        mode: 'execute',
+        nodes: [{ id: 'n_only', title: '唯一节点', moduleId: 'core' }],
+      });
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        overlayService: {
+          detectOverlayCollisions: () => ({
+            epicId: epic2.id,
+            overlays: [],
+            collisions: [
+              {
+                kind: 'exported_symbol_conflict',
+                lineRefs: ['wb/a', 'wb/b'],
+                nodeIds: ['n_only'],
+                target: 'src/a.ts',
+                symbolName: 'fnA',
+                reason: 'dup',
+              },
+            ],
+            detectedAt: new Date().toISOString(),
+          }),
+        },
+      });
+      dispatcher.checkOverlayCollisions(epic2.id, '/tmp/steer-scope-a');
+      dispatcher.checkOverlayCollisions(epic2.id, '/tmp/steer-scope-a');
+      expect(dispatcher.listOverlayCollisions(epic2.id)).toHaveLength(1);
+
+      const started2 = epics.recordNodeAttemptStart(epic2.id, 'n_only', { sessionId: 'sess-2', ticketId: 'tk-2' });
+      await dispatcher.handleNodeOutcome(epic2.id, 'n_only', started2.run.runId, { outcome: 'passed' });
+      expect(dispatcher.listOverlayCollisions(epic2.id)).toHaveLength(0);
+
+      // 4) 其他 Epic 刷入超 200 条普通告警时，仍处于 blocked 的未解决 worktree_merge_conflict 绝不得被全局淘汰。
+      const epicA = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '受保护合入冲突测试 A',
+        mode: 'execute',
+        nodes: [{ id: 'na', title: '阻塞节点', moduleId: 'core' }],
+      });
+      epics.updateNodeStatus(epicA.id, 'na', 'blocked');
+      const epicB = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '高频噪声测试 B',
+        mode: 'execute',
+        nodes: [{ id: 'nb', title: '噪声节点', moduleId: 'api' }],
+      });
+      let floodSeq = 0;
+      const floodDispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        overlayService: {
+          detectOverlayCollisions: (_root, opts) => {
+            if (opts?.epicId === epicA.id) {
+              return {
+                epicId: epicA.id,
+                overlays: [],
+                collisions: [
+                  {
+                    kind: 'worktree_merge_conflict',
+                    lineRefs: ['wb/na'],
+                    nodeIds: ['na'],
+                    target: 'src/conflict.ts',
+                    reason: '未解决合入冲突',
+                  },
+                ],
+                detectedAt: new Date().toISOString(),
+              };
+            }
+            floodSeq += 1;
+            return {
+              epicId: epicB.id,
+              overlays: [],
+              collisions: [
+                {
+                  kind: 'boundary_file_conflict',
+                  lineRefs: ['wb/b1', 'wb/b2'],
+                  nodeIds: ['nb'],
+                  target: `src/flood-${floodSeq}.ts`,
+                  reason: `flood-${floodSeq}`,
+                },
+              ],
+              detectedAt: new Date().toISOString(),
+            };
+          },
+        },
+      });
+      floodDispatcher.checkOverlayCollisions(epicA.id, '/tmp/steer-scope-a', {
+        trigger: 'worktree_merge_conflict',
+      });
+      for (let i = 0; i < 210; i += 1) {
+        floodDispatcher.checkOverlayCollisions(epicB.id, '/tmp/steer-scope-a', {
+          trigger: 'boundary_changed',
+        });
+      }
+      const retainedA = floodDispatcher.listOverlayCollisions(epicA.id);
+      expect(retainedA).toHaveLength(1);
+      expect(retainedA[0]!.trigger).toBe('worktree_merge_conflict');
+
+      const startedNa = epics.recordNodeAttemptStart(epicA.id, 'na', { sessionId: 'sess-na', ticketId: 'tk-na' });
+      await floodDispatcher.handleNodeOutcome(epicA.id, 'na', startedNa.run.runId, { outcome: 'passed' });
+      expect(floodDispatcher.listOverlayCollisions(epicA.id)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
 });

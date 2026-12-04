@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -466,5 +466,199 @@ describe('Worktree 叠加层、零 Token 碰撞雷达与共享契约切片', () 
     expect(
       report.collisions.some(c => c.kind === 'boundary_file_conflict' && c.target === 'src/auth/session.ts'),
     ).toBe(true);
+  });
+
+  it('已删除接口纳入符号/边界碰撞，reconcile 不复活已删 overlay，同内容重复投影不递增 write_rev，且契约先择优再过滤', async () => {
+    // 1) wtA 删掉 src/auth/session.ts 并 commit（工作树干净），wtB 编辑 src/auth/session.ts；雷达仍需检出碰撞。
+    await runGit(wtA, ['rm', 'src/auth/session.ts']);
+    await runGit(wtA, ['commit', '-m', 'remove session']);
+    await writeFile(
+      join(wtB, 'src/auth/session.ts'),
+      'export interface SessionToken { id: string }\nexport function issueToken(userId: string): SessionToken {\n  return { id: userId + "_v2" };\n}\n',
+      'utf8',
+    );
+
+    const ovA = await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/epic1-nodeA',
+      worktreePath: wtA,
+      epicId: 'epic-1',
+      nodeId: 'nodeA',
+      moduleId: 'auth',
+      claimPaths: ['src/auth'],
+    });
+    expect(ovA.deletedPaths).toContain('src/auth/session.ts');
+    expect(ovA.touchedSymbols.some(s => s.symbolName === 'issueToken')).toBe(true);
+
+    // 同内容重复投影不得自增 write_rev。
+    const repoKey = repoKeyFor(await realpath(repo));
+    const revBefore = db
+      .prepare("SELECT write_rev FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = 'wb/epic1-nodeA' AND kind = 'overlay'")
+      .get(repoKey) as { write_rev: number };
+    await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/epic1-nodeA',
+      worktreePath: wtA,
+      epicId: 'epic-1',
+      nodeId: 'nodeA',
+      moduleId: 'auth',
+      claimPaths: ['src/auth'],
+    });
+    const revAfter = db
+      .prepare("SELECT write_rev FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = 'wb/epic1-nodeA' AND kind = 'overlay'")
+      .get(repoKey) as { write_rev: number };
+    expect(revAfter.write_rev).toBe(revBefore.write_rev);
+
+    await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/epic1-nodeB',
+      worktreePath: wtB,
+      epicId: 'epic-1',
+      nodeId: 'nodeB',
+      moduleId: 'auth',
+      claimPaths: ['src/auth/session.ts'],
+    });
+    const delReport = graph.detectOverlayCollisions(repo, { epicId: 'epic-1' });
+    expect(delReport.collisions.some(c => c.kind === 'exported_symbol_conflict' && c.symbolName === 'issueToken')).toBe(true);
+
+    // 2) clearWorktreeOverlay 与 reconcile 并发时，reconcile 直接排除 overlay 行且不复活已删行。
+    const cleared = graph.clearWorktreeOverlay(repo, 'wb/epic1-nodeA');
+    expect(cleared.cleared).toBe(1);
+    await graph.reconcile(repo, { lineRef: 'wb/epic1-nodeA', trigger: 'manual' });
+    expect(graph.listWorktreeOverlays(repo).some(o => o.lineRef === 'wb/epic1-nodeA')).toBe(false);
+
+    // 3) 契约先择优工作线 v2，再按 query 过滤：检索只存在于被覆盖主线 v1 的旧词时不得复活 v1。
+    graph.publishSharedContractNote({
+      workspaceRoot: repo,
+      contractId: 'token-contract',
+      moduleId: 'auth',
+      lineRef: 'main',
+      version: 1,
+      summary: 'legacy_token_keyword 旧版约束',
+    });
+    graph.publishSharedContractNote({
+      workspaceRoot: repo,
+      contractId: 'token-contract',
+      moduleId: 'auth',
+      lineRef: 'wb/epic1-nodeB',
+      version: 2,
+      summary: '新版结构化 token schema',
+    });
+    const wtProvider = graph.createRoleContextProvider({
+      role: 'worker',
+      repoKey,
+      workspaceRoot: repo,
+      lineRef: 'wb/epic1-nodeB',
+      allowedSlices: ['shared_contracts'],
+    });
+    const staleSearch = await wtProvider.project({ slice: 'shared_contracts', maxBytes: 4096, query: 'legacy_token_keyword' });
+    expect(staleSearch.text).not.toContain('legacy_token_keyword');
+    expect(staleSearch.availability).toBe('empty');
+  });
+
+  it('主线单侧新增文件不触发旧 Worktree 虚假碰撞，冷检测缺失目录快照标记 catalogIncomplete，且统一边界严格拒绝符号链接', async () => {
+    const wt1 = join(repo, '.wt-adv-1');
+    const wt2 = join(repo, '.wt-adv-2');
+    const baseCommitA = await runGit(repo, ['rev-parse', 'HEAD']);
+    await runGit(repo, ['worktree', 'add', '-b', 'wb/adv-1', wt1, baseCommitA]);
+    await runGit(repo, ['worktree', 'add', '-b', 'wb/adv-2', wt2, baseCommitA]);
+
+    // 主线单独新增文件并提交，两棵干净工作树自身未做任何改动。
+    await writeFile(join(repo, 'src/main-added.ts'), 'export function mainAddedFn() { return 42; }\n', 'utf8');
+    await runGit(repo, ['add', 'src/main-added.ts']);
+    await runGit(repo, ['commit', '-m', 'mainline side only change']);
+
+    // 在主仓植入指向仓库外敏感路径的伪模块符号链接，验证统一 PathBoundary 异步扫描严格跳过且不泄露目标内容。
+    await writeFile(join(repo, 'secret-env.json'), '{"secret":"leak"}', 'utf8');
+    await symlink('../../secret-env.json', join(repo, '.workbench', 'modules', 'evil-link.json'));
+
+    // 对全新空库实例未执行过 reconcile / loadArchitecture / projectWorktreeOverlay 调用同步雷达，
+    // 必须诚实返回 catalogIncomplete: true 且绝不裸读磁盘；加载 loadArchitecture（经 PathBoundary 跳过符号链接）后转为完整。
+    const coldDb = new DatabaseSync(':memory:');
+    try {
+      const coldStore = wrapDatabaseSync(coldDb);
+      ensureWorkbenchSchema(coldStore);
+      const coldGraph = new WorkbenchGraphService({ store: coldStore, resolveCodeAnalysis: () => codeAnalysis });
+      const coldReport = coldGraph.detectOverlayCollisions(repo, { epicId: 'epic-adv' });
+      expect(coldReport.catalogIncomplete).toBe(true);
+
+      const loadedCatalog = await coldGraph.loadArchitecture(repo);
+      expect(loadedCatalog.modules.some(m => m.id === 'evil-link')).toBe(false);
+      const warmedReport = coldGraph.detectOverlayCollisions(repo, { epicId: 'epic-adv' });
+      expect(warmedReport.catalogIncomplete).toBeUndefined();
+    } finally {
+      coldDb.close();
+    }
+
+    await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/adv-1',
+      worktreePath: wt1,
+      epicId: 'epic-adv',
+      nodeId: 'node-adv-1',
+      moduleId: 'auth',
+      claimPaths: ['src/auth'],
+    });
+    await graph.projectWorktreeOverlay({
+      workspaceRoot: repo,
+      lineRef: 'wb/adv-2',
+      worktreePath: wt2,
+      epicId: 'epic-adv',
+      nodeId: 'node-adv-2',
+      moduleId: 'auth',
+      claimPaths: ['src/auth'],
+    });
+
+    const overlays = graph.listWorktreeOverlays(repo, { epicId: 'epic-adv' });
+    expect(overlays.every(o => !o.changedPaths.includes('src/main-added.ts') && !o.deletedPaths.includes('src/main-added.ts'))).toBe(true);
+    const report = graph.detectOverlayCollisions(repo, { epicId: 'epic-adv' });
+    expect(report.catalogIncomplete).toBeUndefined();
+    expect(report.collisions.some(c => c.target.includes('src/main-added.ts'))).toBe(false);
+
+    // 验证增量抓图返回非 ready 或抛错时均自动触发 freshnessMode: 'strict' 完整冷扫，绝不留下空图。
+    const calls: Array<Record<string, unknown>> = [];
+    let mode: 'reject' | 'throw' = 'reject';
+    const fallbackCA = {
+      listWorktreeChangedPaths: (root: string, opts?: unknown) => codeAnalysis.listWorktreeChangedPaths(root, opts as never),
+      captureIncrementalFileGraph: async () => {
+        if (mode === 'throw') throw new Error('boom');
+        return { status: 'rejected' as const, code: 'internal_error' as const, reason: 'mock' };
+      },
+      captureFileGraph: async (root: string, opts?: Record<string, unknown>, sig?: AbortSignal) => {
+        calls.push(opts ?? {});
+        return codeAnalysis.captureFileGraph(root, opts as never, sig);
+      },
+      listFileExternalSymbols: (root: string, rel: string, opts?: unknown) =>
+        codeAnalysis.listFileExternalSymbols(root, rel, opts as never),
+    };
+    const fbDb = new DatabaseSync(':memory:');
+    try {
+      const fbStore = wrapDatabaseSync(fbDb);
+      ensureWorkbenchSchema(fbStore);
+      const fbGraph = new WorkbenchGraphService({
+        store: fbStore,
+        resolveCodeAnalysis: () => fallbackCA as never,
+      });
+      await fbGraph.projectWorktreeOverlay({
+        workspaceRoot: repo,
+        lineRef: 'wb/adv-1',
+        worktreePath: wt1,
+        epicId: 'epic-fb',
+        nodeId: 'n1',
+        moduleId: 'auth',
+      });
+      mode = 'throw';
+      await fbGraph.projectWorktreeOverlay({
+        workspaceRoot: repo,
+        lineRef: 'wb/adv-2',
+        worktreePath: wt2,
+        epicId: 'epic-fb',
+        nodeId: 'n2',
+        moduleId: 'auth',
+      });
+      expect(calls).toEqual([{ freshnessMode: 'strict' }, { freshnessMode: 'strict' }]);
+    } finally {
+      fbDb.close();
+    }
   });
 });

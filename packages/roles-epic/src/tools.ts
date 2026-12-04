@@ -250,16 +250,25 @@ async function defaultInterveneNodeSafepoint(
   if (!node) {
     return { status: 'unavailable', reason: `在 Epic ${input.epicId} 中未找到节点: ${input.nodeId}` };
   }
-  const latestAttemptSession = [...(node.attempts ?? [])]
+  // 仅允许对处于 active 运行中的节点下发安全点纠偏，严禁投递给已结算/取消/待运行节点或历史 attempt 会话。
+  if (node.status !== 'active') {
+    return {
+      status: 'unavailable',
+      epicId: input.epicId,
+      nodeId: input.nodeId,
+      reason: `节点 ${input.nodeId} 当前状态为 ${node.status}（仅运行中 active 节点允许下发安全点纠偏）`,
+    };
+  }
+  const activeAttempt = [...(node.attempts ?? [])]
     .reverse()
-    .find(a => typeof a.sessionId === 'string' && a.sessionId.trim().length > 0)?.sessionId;
-  const targetAgentId = (node.sessionId?.trim() || latestAttemptSession?.trim() || '');
+    .find(a => a.status === 'running' && a.finishedAt === null && typeof a.sessionId === 'string' && a.sessionId.trim().length > 0);
+  const targetAgentId = activeAttempt?.sessionId?.trim() ?? '';
   if (!targetAgentId) {
     return {
       status: 'unavailable',
       epicId: input.epicId,
       nodeId: input.nodeId,
-      reason: `节点 ${input.nodeId} 暂无关联的运行中 Worker 会话`,
+      reason: `节点 ${input.nodeId} 暂无活动运行中的 attempt 会话（拒绝回退历史 sessionId）`,
     };
   }
   return interveneSafepoint(ctx, {
@@ -502,6 +511,21 @@ export function createAdvisorEpicTools(
           if (!epic) {
             return { status: 'not_found', epicId, nodeId, summary: `未找到 Epic: ${epicId}` };
           }
+          // 校验目标 Epic 是否归属当前 Advisor 所在工作区，防止跨仓库误纠偏。
+          const matchesCallerRepo =
+            epic.repoKey === repoKey
+            || epic.repoKey === root
+            || resolve(epic.repoKey) === resolve(root)
+            || repoKeyFromRoot(epic.repoKey) === repoKey;
+          if (!matchesCallerRepo) {
+            return {
+              status: 'rejected',
+              action: 'steer_node',
+              epicId,
+              nodeId,
+              reason: `Epic ${epicId} 不属于当前工作区 (${root})`,
+            };
+          }
           const node = epic.nodes.find(n => n.id === nodeId);
           if (!node) {
             return { status: 'not_found', epicId, nodeId, summary: `在 Epic ${epicId} 中未找到节点: ${nodeId}` };
@@ -516,13 +540,30 @@ export function createAdvisorEpicTools(
           const interventionRec =
             intervention && typeof intervention === 'object' ? (intervention as Record<string, unknown>) : null;
           const interventionStatus = interventionRec?.['status'];
-          if (interventionStatus === 'unavailable') {
+          const isExplicitSuccess =
+            interventionStatus === 'dispatched'
+            || interventionStatus === 'ready'
+            || interventionStatus === 'steered'
+            || interventionStatus === 'queued'
+            || interventionStatus === 'ok';
+          if (!isExplicitSuccess) {
+            const knownFailureStatus =
+              interventionStatus === 'unavailable'
+              || interventionStatus === 'rejected'
+              || interventionStatus === 'error'
+              || interventionStatus === 'stale'
+              || interventionStatus === 'not_found'
+              || interventionStatus === 'cancelled'
+                ? interventionStatus
+                : 'error';
             const reason =
               typeof interventionRec?.['reason'] === 'string'
                 ? interventionRec['reason']
-                : '无法路由到运行中的 Worker 会话';
+                : typeof interventionStatus === 'string'
+                  ? `安全点纠偏下游返回未就绪状态: ${interventionStatus}`
+                  : '安全点纠偏下游未返回有效成功状态';
             return {
-              status: 'unavailable',
+              status: knownFailureStatus,
               action: 'steer_node',
               epicId,
               nodeId,

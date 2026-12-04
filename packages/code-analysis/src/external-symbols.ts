@@ -79,6 +79,7 @@ interface CacheEntry {
 
 const DEFAULT_FACT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const DEFAULT_FACT_CACHE_MAX_ENTRIES = 4_000;
+const MAX_SINGLE_FACT_RECORD_BYTES = 256 * 1024;
 const ENTRY_OVERHEAD_BYTES = 192;
 
 function truncateSig(raw: string): string {
@@ -86,30 +87,43 @@ function truncateSig(raw: string): string {
   return single.length > 100 ? `${single.slice(0, 99)}…` : single;
 }
 
-function estimateParsedFactsBytes(facts: ParsedFileFacts): number {
-  let bytes = ENTRY_OVERHEAD_BYTES;
+function estimateParsedFactsBytes(cacheKey: string, facts: ParsedFileFacts): number {
+  let bytes = ENTRY_OVERHEAD_BYTES + cacheKey.length * 2;
   for (const exp of facts.exports) {
-    bytes += 48 + exp.name.length + exp.signature.length;
+    bytes += 48 + exp.name.length * 2 + exp.signature.length * 2;
   }
   for (const imp of facts.importSpecifiers) {
-    bytes += 24 + imp.specifier.length;
+    bytes += 24 + imp.specifier.length * 2;
   }
   if (facts.tsImports) {
     for (const item of facts.tsImports) {
-      bytes += 32 + item.specifier.length + item.named.length * 20;
+      let namedBytes = 0;
+      for (const n of item.named) {
+        namedBytes += 20 + n.orig.length * 2;
+      }
+      bytes += 32 + item.specifier.length * 2 + (item.namespaceAlias?.length ?? 0) * 2 + namedBytes;
     }
   }
   if (facts.tsNsUsages) {
-    bytes += facts.tsNsUsages.length * 32;
+    for (const u of facts.tsNsUsages) {
+      bytes += 24 + u.alias.length * 2 + u.member.length * 2;
+    }
   }
   if (facts.pyFromImports) {
     for (const item of facts.pyFromImports) {
-      bytes += 32 + item.modExpr.length + (Array.isArray(item.names) ? item.names.length * 16 : 8);
+      let namesBytes = 8;
+      if (Array.isArray(item.names)) {
+        namesBytes = 0;
+        for (const name of item.names) namesBytes += 12 + name.length * 2;
+      }
+      bytes += 32 + item.modExpr.length * 2 + namesBytes;
     }
   }
   if (facts.pyIdentLines) {
     for (const line of facts.pyIdentLines) {
-      bytes += 16 + line.idents.length * 14;
+      let identBytes = 16;
+      for (const id of line.idents) identBytes += 8 + id.length * 2;
+      bytes += identBytes;
     }
   }
   return bytes;
@@ -154,8 +168,8 @@ export class ExternalFileFactCache implements ExternalFileFactCacheLike {
 
     this.misses += 1;
     const facts = compute();
-    const accountedBytes = estimateParsedFactsBytes(facts);
-    if (accountedBytes > this.maxBytes) {
+    const accountedBytes = estimateParsedFactsBytes(cacheKey, facts);
+    if (accountedBytes > MAX_SINGLE_FACT_RECORD_BYTES || accountedBytes > this.maxBytes) {
       return facts;
     }
 
@@ -510,18 +524,21 @@ function getOrParseFacts(
   bytes: Uint8Array,
   text?: string,
 ): ParsedFileFacts {
-  const ext = posix.extname(relPath).toLowerCase() || '.none';
-  const rawSha = createHash('sha256').update(bytes).digest('hex');
-  const key = language === 'typescript'
-    ? `ts-facts-v1:${ts.version}:${ext}:${rawSha}`
-    : `py-facts-v1:${ext}:${rawSha}`;
   const compute = (): ParsedFileFacts => {
     const content = text ?? bytesToUtf8(bytes);
     return language === 'typescript'
       ? parseTypeScriptFacts(relPath, content)
       : parsePythonFacts(content);
   };
-  return cache ? cache.getOrCompute(key, compute) : compute();
+  if (!cache || cache.maxBytes === 0 || cache.maxEntries === 0) {
+    return compute();
+  }
+  const ext = posix.extname(relPath).toLowerCase() || '.none';
+  const rawSha = createHash('sha256').update(bytes).digest('hex');
+  const key = language === 'typescript'
+    ? `ts-facts-v1:${ts.version}:${ext}:${rawSha}`
+    : `py-facts-v1:${ext}:${rawSha}`;
+  return cache.getOrCompute(key, compute);
 }
 
 /**
@@ -541,7 +558,11 @@ export async function listFileExternalSymbolsForWorkspace(
   host: ExternalSymbolsHost,
   workspaceRoot: string,
   relPath: string,
-  opts?: { fileGraph?: ProjectFileGraphV1; signal?: AbortSignal },
+  opts?: {
+    fileGraph?: ProjectFileGraphV1;
+    importersByTarget?: ReadonlyMap<string, readonly string[]>;
+    signal?: AbortSignal;
+  },
 ): Promise<FileExternalSymbolsResult> {
   const normalizedRelPath = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   const ext = posix.extname(normalizedRelPath).toLowerCase();
@@ -598,16 +619,18 @@ export async function listFileExternalSymbolsForWorkspace(
   const factCache = host.externalFactCache instanceof ExternalFileFactCache ? host.externalFactCache : undefined;
 
   let graph = opts?.fileGraph ?? null;
-  if (!graph) {
+  if (!graph && !opts?.importersByTarget) {
     const captured = await host.captureFileGraph(workspaceRoot, {}, effSignal);
     if (captured.status === 'ready') graph = captured.value;
   }
 
-  const importers = graph
-    ? [...new Set(graph.edges.filter(e => e.to === normalizedRelPath && e.from !== normalizedRelPath).map(e => e.from))]
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-        .slice(0, 60)
-    : [];
+  const importers = opts?.importersByTarget
+    ? [...(opts.importersByTarget.get(normalizedRelPath) ?? [])].filter(from => from !== normalizedRelPath).slice(0, 60)
+    : graph
+      ? [...new Set(graph.edges.filter(e => e.to === normalizedRelPath && e.from !== normalizedRelPath).map(e => e.from))]
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+          .slice(0, 60)
+      : [];
 
   const exportMap = new Map<string, ExportMeta>();
   if (language === 'typescript' || language === 'python') {
@@ -698,7 +721,9 @@ export async function listFileExternalSymbolsForWorkspace(
           nsAliases.add(imp.namespaceAlias);
         }
         if (imp.starExport) {
+          // `export * from '...'` 不会重导出原模块的 `default` 导出。
           for (const expName of exportMap.keys()) {
+            if (expName === 'default') continue;
             addSite(expName, impPath, imp.line);
           }
         }

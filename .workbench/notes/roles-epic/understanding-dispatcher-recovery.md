@@ -10,7 +10,7 @@
     "packages/roles-epic/src/worktree-manager.ts"
   ],
   "basisHashes": {
-    "packages/roles-epic/src/dispatcher.ts": "1974f09723dfedd0eecce95f71ffa77f7e5277ea",
+    "packages/roles-epic/src/dispatcher.ts": "b1c710e3ed3a757125e4af6365ec7c30b167bce1",
     "packages/roles-epic/src/epic-service.ts": "1c7547169f6c562ad00a7dd0934e7cca211ff506",
     "packages/roles-epic/src/worktree-manager.ts": "bad1e001a26676c5887ba4f899e13ae02ef7af65"
   },
@@ -19,7 +19,7 @@
   "kind": "understanding",
   "topic": "EpicDispatcher 并发占位与宿主重启 Worktree 结算心智模型",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T17:10:27.887Z",
+  "updatedAt": "2026-12-04T18:32:45.408Z",
   "updatedBy": "scribe"
 }
 ---

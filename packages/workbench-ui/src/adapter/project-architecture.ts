@@ -461,7 +461,7 @@ function overlayMatchesFile(ov: WorktreeOverlaySummary, filePath: string): boole
   if (ov.touchedSymbols.some((sym) => sym.filePath === filePath)) return true;
   return ov.claimPaths.some((cp) => {
     const clean = normalizeOverlayPath(cp);
-    return clean.length > 0 && (filePath === clean || filePath.startsWith(`${clean}/`));
+    return clean === '.' || (clean.length > 0 && (filePath === clean || filePath.startsWith(`${clean}/`)));
   });
 }
 
@@ -559,8 +559,8 @@ export async function readWorktreeOverlaySnapshot(
   detectedAt: string | null;
 }> {
   const port = workbenchGraph as WorkbenchGraphOverlayPort | undefined;
-  const hasList = typeof port?.listWorktreeOverlays === 'function';
   const hasDetect = typeof port?.detectOverlayCollisions === 'function';
+  const hasList = typeof port?.listWorktreeOverlays === 'function';
   if (!hasList && !hasDetect) {
     return {
       availability: 'unavailable',
@@ -570,36 +570,34 @@ export async function readWorktreeOverlaySnapshot(
     };
   }
   try {
-    let listedOverlays: WorktreeOverlaySummary[] | null = null;
-    if (hasList) {
-      const raw = await Promise.resolve(port!.listWorktreeOverlays!(workspaceRoot, filter));
-      if (Array.isArray(raw)) {
-        listedOverlays = [...raw];
-      }
-    }
-    let report: OverlayCollisionReport | null = null;
+    // 优先通过单次 detectOverlayCollisions 获取一致的 overlays + collisions 快照，避免重复查询 SQLite。
     if (hasDetect) {
       const rawReport = await Promise.resolve(port!.detectOverlayCollisions!(workspaceRoot, filter));
       if (rawReport && typeof rawReport === 'object') {
-        report = rawReport;
+        return {
+          availability: 'ready',
+          overlays: Array.isArray(rawReport.overlays) ? [...rawReport.overlays] : [],
+          collisions: Array.isArray(rawReport.collisions) ? [...rawReport.collisions] : [],
+          detectedAt: rawReport.detectedAt || new Date().toISOString(),
+        };
       }
     }
-    if (listedOverlays === null && report === null) {
-      return {
-        availability: 'unavailable',
-        overlays: [],
-        collisions: [],
-        detectedAt: null,
-      };
+    if (hasList) {
+      const raw = await Promise.resolve(port!.listWorktreeOverlays!(workspaceRoot, filter));
+      if (Array.isArray(raw)) {
+        return {
+          availability: 'ready',
+          overlays: [...raw],
+          collisions: [],
+          detectedAt: null,
+        };
+      }
     }
-    const overlays = listedOverlays ?? (Array.isArray(report?.overlays) ? [...report!.overlays] : []);
-    const collisions = Array.isArray(report?.collisions) ? [...report!.collisions] : [];
-    const detectedAt = report ? (report.detectedAt || new Date().toISOString()) : null;
     return {
-      availability: 'ready',
-      overlays,
-      collisions,
-      detectedAt,
+      availability: 'unavailable',
+      overlays: [],
+      collisions: [],
+      detectedAt: null,
     };
   } catch {
     return {
@@ -611,12 +609,12 @@ export async function readWorktreeOverlaySnapshot(
   }
 }
 
-/** 聚合 `workbenchGraph.detectOverlayCollisions` 与 `rolesEpic.listOverlayCollisions` 的去重碰撞列表。 */
+/** 聚合 `workbenchGraph.detectOverlayCollisions` 实时快照与 `rolesEpic.listOverlayCollisions` 的未解决碰撞列表。 */
 export async function collectAggregatedOverlayCollisions(
   workbenchGraph: unknown,
   rolesEpic: unknown,
   workspaceRoot: string,
-  opts?: { epicId?: string },
+  opts?: { epicId?: string; epics?: readonly EpicRecord[] },
 ): Promise<{
   overlayAvailability: 'ready' | 'unavailable';
   overlayCollisions: OverlayCollisionItem[];
@@ -654,6 +652,9 @@ export async function collectAggregatedOverlayCollisions(
 
   let detectedAt: string | null = null;
   let anySucceeded = false;
+  let graphLiveReportSucceeded = false;
+  const activeOverlayLineRefs = new Set<string>();
+  const epicById = new Map((opts?.epics ?? []).map((e) => [e.id, e]));
 
   if (hasGraphDetect) {
     try {
@@ -662,9 +663,11 @@ export async function collectAggregatedOverlayCollisions(
       );
       if (report && typeof report === 'object') {
         anySucceeded = true;
+        graphLiveReportSucceeded = true;
         if (report.detectedAt) detectedAt = report.detectedAt;
         const overlayEpicByLineRef = new Map<string, string>();
         for (const ov of report.overlays ?? []) {
+          activeOverlayLineRefs.add(ov.lineRef);
           if (ov.epicId) overlayEpicByLineRef.set(ov.lineRef, ov.epicId);
         }
         for (const col of report.collisions ?? []) {
@@ -688,17 +691,37 @@ export async function collectAggregatedOverlayCollisions(
         for (const entry of rawEvents) {
           if (entry && typeof entry === 'object' && 'collisions' in entry && Array.isArray(entry.collisions)) {
             if (epicId && entry.epicId && entry.epicId !== epicId) continue;
-            if (!epicId && entry.epicId && typeof rolesPort?.getEpic === 'function') {
-              const ep = rolesPort.getEpic(entry.epicId);
-              if (ep && path.resolve(ep.repoKey) !== resolvedRoot) continue;
+            const ep = entry.epicId
+              ? epicById.get(entry.epicId) ?? rolesPort?.getEpic?.(entry.epicId) ?? undefined
+              : undefined;
+            if (!epicId && ep && path.resolve(ep.repoKey) !== resolvedRoot) continue;
+            if (ep && (ep.status === 'done' || ep.status === 'cancelled')) continue;
+
+            // 实时图雷达可用时，非 merge 历史事件以实时覆盖层为准，禁止任何历史残留复活；
+            // 仅 `worktree_merge_conflict` 独立保留，且无论是否存在其它活跃 overlay 都必须绑定未结算 Affected 节点。
+            const trigger = (entry as { trigger?: string }).trigger;
+            const isMergeConflict = trigger === 'worktree_merge_conflict';
+            if (graphLiveReportSucceeded && !isMergeConflict) {
+              continue;
             }
             if (entry.detectedAt && (!detectedAt || entry.detectedAt > detectedAt)) {
               detectedAt = entry.detectedAt;
             }
-            for (const col of entry.collisions) {
+            const eventAffectedIds = (entry as { affectedNodeIds?: readonly string[] }).affectedNodeIds ?? [];
+            for (const col of entry.collisions as readonly OverlayCollisionItem[]) {
+              if (isMergeConflict) {
+                if (!ep) continue;
+                const candidateNodeIds = eventAffectedIds.length > 0 ? eventAffectedIds : col.nodeIds;
+                if (candidateNodeIds.length === 0) continue;
+                const hasUnsettledAffectedNode = candidateNodeIds.some((nid) => {
+                  const node = ep.nodes.find((n) => n.id === nid);
+                  return Boolean(node && (node.status === 'blocked' || node.status === 'active'));
+                });
+                if (!hasUnsettledAffectedNode) continue;
+              }
               recordCollision(col, entry.epicId);
             }
-          } else if (entry && typeof entry === 'object' && 'kind' in entry && 'target' in entry) {
+          } else if (!graphLiveReportSucceeded && entry && typeof entry === 'object' && 'kind' in entry && 'target' in entry) {
             recordCollision(entry as OverlayCollisionItem, epicId);
           }
         }

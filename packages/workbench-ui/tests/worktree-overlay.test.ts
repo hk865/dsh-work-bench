@@ -9,7 +9,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EpicRecord } from '@dsh-workbench/roles-epic';
 import type { LoadedArchitectureCatalog } from '@dsh-workbench/workbench-graph';
 import { CORE_API_PREFIX, PLATFORM_TOKEN_HEADER } from '../src/contracts/host-http.js';
@@ -296,7 +296,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
         {
           type: 'overlay_collision' as const,
           epicId: epic.id,
-          trigger: 'boundary_changed' as const,
+          trigger: 'worktree_merge_conflict' as const,
           affectedNodeIds: ['node-core', 'node-api'],
           // 故意包含与 graphCollision 重复的一项以验证去重，以及一条新增的 boundaryCollision
           collisions: epicId && epicId !== epic.id ? [] : [graphCollision, boundaryCollision],
@@ -560,5 +560,172 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
     expect(conflictsRes.value?.cards).toEqual([]);
     expect(conflictsRes.value?.overlayCollisions).toEqual([]);
     expect(conflictsRes.value?.overlayAvailability).toBe('ready');
+  });
+
+  it('overlayMatchesFile 支持 "." 根路径匹配，detect 只调用一次，且历史已清理碰撞不再复活为待决卡', async () => {
+    const repoDir = await createTempWorkspace();
+    cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+
+    const epic = makeSampleEpic(repoDir);
+    const scope = { projectId: 'proj-hist', workspaceId: 'main' };
+    const catalog = makeSampleCatalog();
+
+    // 1) claimPaths=['.'] 时每个项目文件都匹配到活跃 overlay
+    const dotScope = buildArchitectureWorkScope(scope, [epic], catalog, {
+      overlays: [
+        {
+          repoKey: repoDir,
+          lineRef: 'wb/dot-ov',
+          worktreePath: '/tmp/wt-dot',
+          epicId: epic.id,
+          nodeId: 'node-core',
+          moduleId: 'core',
+          claimPaths: ['.'],
+          changedPaths: [],
+          touchedSymbols: [],
+          updatedAt: '2026-12-05T00:20:00.000Z',
+        },
+      ],
+      collisions: [],
+      overlayAvailability: 'ready',
+    });
+    expect(dotScope.files.find((f) => f.path === 'src/core/engine.ts')?.activeOverlays).toHaveLength(1);
+
+    // 2) 当 workbenchGraph 返回仍有另一条活跃 overlay 且 collisions=[] 时，
+    // rolesEpic 的旧 boundary_changed（即便关联同一 lineRef）与已结算节点的旧 worktree_merge_conflict 均不得复活，且不重复调用 listWorktreeOverlays。
+    const mixedEpic: EpicRecord = {
+      ...epic,
+      nodes: [
+        { ...epic.nodes[0]!, status: 'active' },
+        { ...epic.nodes[1]!, status: 'done' },
+      ],
+    };
+    const listSpy = vi.fn(() => []);
+    const detectSpy = vi.fn(() => ({
+      overlays: [
+        {
+          repoKey: repoDir,
+          lineRef: 'wb/active-still',
+          worktreePath: '/tmp/wt-active-still',
+          epicId: mixedEpic.id,
+          nodeId: 'node-core',
+          moduleId: 'core',
+          claimPaths: ['src/core/engine.ts'],
+          changedPaths: [],
+          touchedSymbols: [],
+          updatedAt: '2026-12-05T00:21:00.000Z',
+        },
+      ],
+      collisions: [],
+      detectedAt: '2026-12-05T00:21:00.000Z',
+    }));
+    const srv = await startStandaloneWorkbenchServer({
+      workspaces: [{ projectId: 'proj-hist', workspaceId: 'main', root: repoDir }],
+      workbenchGraph: {
+        listWorktreeOverlays: listSpy,
+        detectOverlayCollisions: detectSpy,
+      } as never,
+      rolesEpic: {
+        listEpics: () => [mixedEpic],
+        getEpic: (id: string) => (id === mixedEpic.id ? mixedEpic : null),
+        listOverlapGates: () => [],
+        listOverlayCollisions: () => [
+          {
+            type: 'overlay_collision' as const,
+            epicId: mixedEpic.id,
+            trigger: 'boundary_changed' as const,
+            affectedNodeIds: ['node-core', 'node-api'],
+            collisions: [
+              {
+                kind: 'exported_symbol_conflict' as const,
+                lineRefs: ['wb/active-still', 'wb/old-2'],
+                nodeIds: ['node-core', 'node-api'],
+                target: 'src/core/engine.ts',
+                symbolName: 'computeScore',
+                reason: '实时雷达已清空的非 merge 旧碰撞',
+              },
+            ],
+            detectedAt: '2026-12-05T00:10:00.000Z',
+          },
+          {
+            type: 'overlay_collision' as const,
+            epicId: mixedEpic.id,
+            trigger: 'worktree_merge_conflict' as const,
+            affectedNodeIds: ['node-api'],
+            collisions: [
+              {
+                kind: 'worktree_merge_conflict' as const,
+                lineRefs: ['wb/done-line'],
+                nodeIds: ['node-api'],
+                target: 'src/api/routes.ts',
+                reason: '已结算节点的历史合入冲突',
+              },
+            ],
+            detectedAt: '2026-12-05T00:11:00.000Z',
+          },
+          {
+            type: 'overlay_collision' as const,
+            epicId: 'epic-unknown',
+            trigger: 'worktree_merge_conflict' as const,
+            affectedNodeIds: ['node-api'],
+            collisions: [
+              {
+                kind: 'worktree_merge_conflict' as const,
+                lineRefs: ['wb/unknown-epic'],
+                nodeIds: ['node-api'],
+                target: 'src/api/unknown.ts',
+                reason: '缺失所属 Epic 身份的孤儿合并冲突不得入卡',
+              },
+            ],
+            detectedAt: '2026-12-05T00:11:10.000Z',
+          },
+          {
+            type: 'overlay_collision' as const,
+            epicId: mixedEpic.id,
+            trigger: 'worktree_merge_conflict' as const,
+            affectedNodeIds: [],
+            collisions: [
+              {
+                kind: 'worktree_merge_conflict' as const,
+                lineRefs: ['wb/empty-nodes'],
+                nodeIds: [],
+                target: 'src/api/empty.ts',
+                reason: '未绑定任何节点 ID 的合并冲突不得跳过节点状态校验',
+              },
+            ],
+            detectedAt: '2026-12-05T00:11:20.000Z',
+          },
+          {
+            kind: 'boundary_file_conflict' as const,
+            lineRefs: ['wb/legacy-flat'],
+            nodeIds: ['node-core'],
+            target: 'src/legacy/flat.ts',
+            reason: '实时雷达成功时旧扁平历史项不得复活',
+          },
+        ],
+      } as never,
+    });
+    cleanups.push(() => srv.close());
+
+    const origin = `http://127.0.0.1:${srv.port}`;
+    const callPost = async <T>(route: string, input: unknown): Promise<{ status: string; value?: T }> => {
+      const r = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PLATFORM_TOKEN_HEADER]: srv.token },
+        body: JSON.stringify({ scope, input }),
+      });
+      return (await r.json()) as { status: string; value?: T };
+    };
+
+    await callPost('architecture/overlays', {});
+    expect(detectSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    const conflictsRes = await callPost<{
+      cards: unknown[];
+      overlayCollisions: unknown[];
+    }>('goals/conflicts', {});
+    expect(conflictsRes.value?.cards).toEqual([]);
+    expect(conflictsRes.value?.overlayCollisions).toEqual([]);
   });
 });

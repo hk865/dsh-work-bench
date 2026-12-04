@@ -160,6 +160,7 @@ export async function handleGoalsTasksRoute(
           ctx.workbenchGraph,
           ctx.rolesEpic,
           ws.root,
+          { epics },
         );
         const cards = buildOverlayConflictCards(scope, epics, aggregated.overlayCollisions, {
           detectedAt: aggregated.detectedAt,
@@ -223,7 +224,7 @@ export async function handleGoalsTasksRoute(
           ctx.workbenchGraph,
           ctx.rolesEpic,
           ws.root,
-          goalFilter ? { epicId: goalFilter } : undefined,
+          { ...(goalFilter ? { epicId: goalFilter } : {}), epics },
         );
         return okReady({
           gates,
