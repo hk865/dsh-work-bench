@@ -1369,4 +1369,668 @@ describe('@dsh-workbench/roles-epic', () => {
       disposeRev();
     }
   });
+
+  it('upsertEpicContract 自动递增契约版本号并严格复用 6 张 SQLite 表（contracts_json）', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const svc = new EpicDagService(store);
+
+      const epic = svc.createEpic({
+        repoKey: 'repo-contracts',
+        title: '契约版本演进测试',
+        contracts: [{ id: 'c_init', moduleId: 'graph', summary: '初始基线契约', paths: ['packages/workbench-graph/src'] }],
+        nodes: [{ id: 'n1', title: '核心任务', moduleId: 'graph' }],
+      });
+
+      // 新增契约从 v1 起步，再次更新递增至 v2。
+      const afterNew = svc.upsertEpicContract(
+        epic.id,
+        {
+          id: 'c_overlay',
+          moduleId: 'roles-epic',
+          summary: '暴露 WorktreeOverlayServicePort',
+          paths: ['packages/roles-epic/src/dispatcher.ts'],
+        },
+        { updatedBy: 'advisor' },
+      );
+      const cOverlayV1 = afterNew.contracts.find(c => c.id === 'c_overlay');
+      expect(cOverlayV1?.version).toBe(1);
+      expect(cOverlayV1?.updatedBy).toBe('advisor');
+      expect(cOverlayV1?.updatedAt).toBeTruthy();
+
+      const afterBump = svc.upsertEpicContract(
+        epic.id,
+        {
+          id: 'c_overlay',
+          moduleId: 'roles-epic',
+          summary: '新增 OverlayCollisionEvent 冲突雷达契约',
+          paths: ['packages/roles-epic/src/dispatcher.ts', 'packages/roles-epic/src/index.ts'],
+        },
+        { updatedBy: 'coordinator' },
+      );
+      const cOverlayV2 = afterBump.contracts.find(c => c.id === 'c_overlay');
+      expect(cOverlayV2?.version).toBe(2);
+      expect(cOverlayV2?.updatedBy).toBe('coordinator');
+      expect(cOverlayV2?.paths).toEqual([
+        'packages/roles-epic/src/dispatcher.ts',
+        'packages/roles-epic/src/index.ts',
+      ]);
+
+      // 更新未显式声明版本的既有契约时，将其视为基线 v1 并递增到 v2。
+      const afterInitBump = svc.upsertEpicContract(epic.id, {
+        id: 'c_init',
+        moduleId: 'graph',
+        summary: '补充共享契约投影接口',
+      });
+      expect(afterInitBump.contracts.find(c => c.id === 'c_init')?.version).toBe(2);
+
+      // 校验严格 6 表不变量（排除 SQLite FTS5 内部影子表），未新增任何 SQLite 表。
+      const tables = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'workbench_notes_fts_%' ORDER BY name",
+        )
+        .all() as Array<{ name: string }>;
+      expect(tables.map(t => t.name)).toEqual([
+        'workbench_arch_snapshots',
+        'workbench_code_files',
+        'workbench_epics',
+        'workbench_gate_runs',
+        'workbench_knowledge_files',
+        'workbench_notes_fts',
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('epic_plan(steer_node) 保持 Advisor 工具数 <= 10 并路由到 interveneSafepoint', async () => {
+    const advisorPreset = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-advisor')!;
+    expect(advisorPreset.allowTools.length).toBeLessThanOrEqual(10);
+    expect(advisorPreset.allowTools).toHaveLength(10);
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: '/tmp/steer-repo',
+        title: '下行安全点纠偏测试',
+        mode: 'execute',
+        nodes: [
+          { id: 'n1', title: '实现认证模块', moduleId: 'auth' },
+          { id: 'n2', title: '无会话节点', moduleId: 'ui' },
+        ],
+      });
+      epics.recordNodeAttemptStart(epic.id, 'n1', {
+        sessionId: 'worker-sess-n1',
+        ticketId: 't-n1',
+      });
+
+      const cancelSpy = vi.fn();
+      const promptSpy = vi.fn(async (_req: unknown, _sig: unknown) => ({ accepted: true }));
+      const ctxLike: rolesEpicPlugin.StructuralContextLike = {
+        get: key => {
+          if (key === 'agents') {
+            return { get: (id: string) => (id === 'worker-sess-n1' ? { cancel: cancelSpy } : undefined) };
+          }
+          if (key === 'sessionController') {
+            return { create: vi.fn(), prompt: promptSpy };
+          }
+          return undefined;
+        },
+      };
+
+      // 1) 默认路由到 interveneSafepoint（steer 模式中断当前轮次并发送纠偏指令）。
+      const tools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-repo', { ctx: ctxLike });
+      expect(tools).toHaveLength(1);
+      const epicPlan = tools[0]!;
+      const actionEnum = (epicPlan.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum;
+      expect(actionEnum).toEqual(['propose', 'revise', 'inspect', 'steer_node']);
+
+      const steerRes = await epicPlan.execute(
+        {
+          action: 'steer_node',
+          epic_id: epic.id,
+          node_id: 'n1',
+          intervention_mode: 'steer',
+          message: '请对齐 v2 共享契约后再导出符号',
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(steerRes['status']).toBe('ready');
+      expect(steerRes['action']).toBe('steer_node');
+      expect(steerRes['mode']).toBe('steer');
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(promptSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 'worker-sess-n1',
+          mode: 'steer',
+          content: [{ type: 'text', text: '请对齐 v2 共享契约后再导出符号' }],
+        }),
+        expect.any(AbortSignal),
+      );
+
+      // 2) queue 模式不取消当前轮次（cancelActive=false），仅投递指引。
+      cancelSpy.mockClear();
+      promptSpy.mockClear();
+      const queueRes = await epicPlan.execute(
+        {
+          action: 'steer_node',
+          epic_id: epic.id,
+          node_id: 'n1',
+          intervention_mode: 'queue',
+          message: '下个检查点补充边界路径单测',
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(queueRes['status']).toBe('ready');
+      expect(queueRes['mode']).toBe('queue');
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(promptSpy).toHaveBeenCalledTimes(1);
+
+      // 3) 未绑定 Worker 会话的节点诚实返回 unavailable，不伪造成功。
+      const noSessionRes = await epicPlan.execute(
+        {
+          action: 'steer_node',
+          epic_id: epic.id,
+          node_id: 'n2',
+          message: '尝试纠偏未启动节点',
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(noSessionRes['status']).toBe('unavailable');
+
+      // 4) 支持注入自定义 intervene 回调，且向后兼容两参调用。
+      const customIntervene = vi.fn(async () => ({ status: 'dispatched', custom: true }));
+      const customTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-repo', {
+        ctx: ctxLike,
+        intervene: customIntervene,
+      });
+      const customRes = await customTools[0]!.execute(
+        {
+          action: 'steer_node',
+          epic_id: epic.id,
+          node_id: 'n1',
+          message: '自定义纠偏回调验证',
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(customRes['status']).toBe('ready');
+      expect(customIntervene).toHaveBeenCalledWith(ctxLike, epics, {
+        epicId: epic.id,
+        nodeId: 'n1',
+        mode: 'steer',
+        message: '自定义纠偏回调验证',
+      });
+
+      const legacyTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-repo');
+      expect(legacyTools).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('checkOverlayCollisions 事件驱动派发 OverlayCollisionEvent 并在合同变更时联动冲突雷达', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: '/tmp/radar-repo',
+        title: '双工作树冲突雷达验证',
+        mode: 'execute',
+        nodes: [
+          { id: 'n1', title: '工作树 1', moduleId: 'core', lineRef: 'wb/e1-n1' },
+          { id: 'n2', title: '工作树 2', moduleId: 'api', lineRef: 'wb/e1-n2' },
+        ],
+      });
+
+      let simulatedCollisions: rolesEpicPlugin.OverlayCollisionItem[] = [];
+      const overlayPort: rolesEpicPlugin.WorktreeOverlayServicePort = {
+        detectOverlayCollisions: (_root, filter) => ({
+          ...(filter?.epicId ? { epicId: filter.epicId } : {}),
+          overlays: [],
+          collisions: simulatedCollisions,
+          detectedAt: '2026-12-05T01:00:00.000Z',
+        }),
+      };
+
+      const callbackEvents: rolesEpicPlugin.OverlayCollisionEvent[] = [];
+      const lifecycleEvents: rolesEpicPlugin.EpicLifecycleEvent[] = [];
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        overlayService: overlayPort,
+        onOverlayCollision: ev => {
+          callbackEvents.push(ev);
+        },
+      });
+      dispatcher.onEvent(ev => lifecycleEvents.push(ev));
+
+      // 无冲突时不触发任何事件且返回 null。
+      expect(dispatcher.checkOverlayCollisions(epic.id, '/tmp/radar-repo')).toBeNull();
+      expect(callbackEvents).toHaveLength(0);
+      expect(dispatcher.listOverlayCollisions(epic.id)).toHaveLength(0);
+
+      // 模拟两并发工作树修改同一导出符号 -> 触发 OverlayCollisionEvent。
+      simulatedCollisions = [
+        {
+          kind: 'exported_symbol_conflict',
+          lineRefs: ['wb/e1-n1', 'wb/e1-n2'],
+          nodeIds: ['n1', 'n2'],
+          target: 'packages/core/src/index.ts',
+          symbolName: 'buildToken',
+          reason: '两个并发工作树同时修改了导出符号 buildToken',
+        },
+      ];
+      const detected = dispatcher.checkOverlayCollisions(epic.id, '/tmp/radar-repo', {
+        trigger: 'boundary_changed',
+      });
+      expect(detected).not.toBeNull();
+      expect(detected?.type).toBe('overlay_collision');
+      expect(detected?.trigger).toBe('boundary_changed');
+      expect(detected?.affectedNodeIds).toEqual(['n1', 'n2']);
+      expect(detected?.collisions[0]?.symbolName).toBe('buildToken');
+      expect(callbackEvents).toHaveLength(1);
+      expect(lifecycleEvents.some(e => e.type === 'overlay_collision')).toBe(true);
+      expect(dispatcher.listOverlayCollisions(epic.id)).toHaveLength(1);
+      expect(dispatcher.listOverlayCollisions()).toHaveLength(1);
+
+      // 通过 Cordis 插件验证 RolesEpicService.upsertEpicContract 自动同步共享契约并触发 contract_changed 雷达。
+      const publishSpy = vi.fn(() => ({ contractId: 'c_api' }));
+      const ctx = new Context();
+      ctx.provide('workbenchGraph', {
+        getSqlStore: () => store,
+        publishSharedContractNote: publishSpy,
+        detectOverlayCollisions: overlayPort.detectOverlayCollisions,
+      });
+      const fork = await ctx.plugin(rolesEpicPlugin, { defaultWorkspaceRoot: '/tmp/radar-repo' });
+      try {
+        const updatedEpic = ctx.rolesEpic.upsertEpicContract(
+          epic.id,
+          { id: 'c_api', moduleId: 'api', summary: '统一 buildToken 返回结构' },
+          { updatedBy: 'advisor', workspaceRoot: '/tmp/radar-repo' },
+        );
+        expect(updatedEpic.contracts[0]?.version).toBe(1);
+        expect(publishSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            workspaceRoot: '/tmp/radar-repo',
+            contractId: 'c_api',
+            moduleId: 'api',
+            epicId: epic.id,
+            version: 1,
+            authorRole: 'advisor',
+          }),
+        );
+        const serviceCollisions = ctx.rolesEpic.listOverlayCollisions(epic.id);
+        expect(serviceCollisions).toHaveLength(1);
+        expect(serviceCollisions[0]?.trigger).toBe('contract_changed');
+      } finally {
+        await fork.dispose();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('worktree 合入成功时清理 wb/ 覆盖层并触发 line_merged 对账，合入冲突时发射 worktree_merge_conflict 事件', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-wt-overlay-clean-'));
+    const db = new DatabaseSync(':memory:');
+    ensureWorkbenchSchema(wrapDatabaseSync(db));
+    const store = wrapDatabaseSync(db);
+
+    try {
+      await execFileAsync('git', ['init'], { cwd: tmpRepo });
+      await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+      await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+      await writeFile(join(tmpRepo, '.gitignore'), '.workbench/local/\n', 'utf8');
+      await writeFile(join(tmpRepo, 'shared.ts'), 'export const value = "base";\n', 'utf8');
+      await writeFile(join(tmpRepo, 'clean.ts'), 'export const clean = 0;\n', 'utf8');
+      await execFileAsync('git', ['add', '.'], { cwd: tmpRepo });
+      await execFileAsync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+      const projectSpy = vi.fn(async () => ({ ok: true }));
+      const clearSpy = vi.fn(() => ({ cleared: 1 }));
+      const reconcileSpy = vi.fn(async () => ({ status: 'ok' }));
+      const overlayPort: rolesEpicPlugin.WorktreeOverlayServicePort = {
+        projectWorktreeOverlay: projectSpy,
+        detectOverlayCollisions: (_root, filter) => ({
+          ...(filter?.epicId ? { epicId: filter.epicId } : {}),
+          overlays: [],
+          collisions: [],
+          detectedAt: new Date().toISOString(),
+        }),
+        clearWorktreeOverlay: clearSpy,
+        reconcile: reconcileSpy,
+      };
+
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: tmpRepo,
+        title: 'Worktree 覆盖层生命周期验证',
+        mode: 'execute',
+        nodes: [
+          { id: 'n_clean', title: '干净合入节点', moduleId: 'core' },
+          { id: 'n_conflict', title: '冲突合入节点', moduleId: 'shared' },
+        ],
+      });
+      epics.confirmEpic(epic.id);
+
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        isolationMode: 'worktree',
+        maxConcurrency: 2,
+        overlayService: overlayPort,
+        launcher: {
+          launch: async req => {
+            if (req.node.id === 'n_clean') {
+              await writeFile(join(req.workspaceRoot, 'clean.ts'), 'export const clean = 1;\n', 'utf8');
+            } else {
+              await writeFile(join(req.workspaceRoot, 'shared.ts'), 'export const value = "worker-conflict";\n', 'utf8');
+            }
+            return { sessionId: `sess-${req.node.id}`, workspaceRoot: req.workspaceRoot, lineRef: req.lineRef };
+          },
+        },
+      });
+
+      const d = await dispatcher.dispatchRunnable(epic.id, { workspaceRoot: tmpRepo });
+      expect(d.launched).toHaveLength(2);
+      expect(projectSpy).toHaveBeenCalledTimes(2);
+
+      const cleanLaunch = d.launched.find(l => l.nodeId === 'n_clean')!;
+      const conflictLaunch = d.launched.find(l => l.nodeId === 'n_conflict')!;
+
+      // 1) n_clean 合入成功 -> 必须清理 wb/ 覆盖层并调用 reconcile(..., { lineRef, trigger: 'line_merged' })。
+      await dispatcher.handleNodeOutcome(epic.id, 'n_clean', cleanLaunch.runId, { outcome: 'passed' });
+      expect(clearSpy).toHaveBeenCalledWith(tmpRepo, cleanLaunch.branchName);
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        tmpRepo,
+        { lineRef: cleanLaunch.branchName, trigger: 'line_merged' },
+        undefined,
+      );
+
+      // 2) 主干提交同文件改动以制造真实合并冲突 -> 必须发射 worktree_merge_conflict 事件且不清理冲突分支覆盖层。
+      await writeFile(join(tmpRepo, 'shared.ts'), 'export const value = "main-ahead";\n', 'utf8');
+      await execFileAsync('git', ['add', 'shared.ts'], { cwd: tmpRepo });
+      await execFileAsync('git', ['commit', '-m', 'main edit'], { cwd: tmpRepo });
+
+      clearSpy.mockClear();
+      const collisionEvents: rolesEpicPlugin.OverlayCollisionEvent[] = [];
+      dispatcher.onEvent(ev => {
+        if (ev.type === 'overlay_collision') collisionEvents.push(ev);
+      });
+
+      const settledConflict = await dispatcher.handleNodeOutcome(epic.id, 'n_conflict', conflictLaunch.runId, {
+        outcome: 'passed',
+      });
+      expect(settledConflict.epic.nodes.find(n => n.id === 'n_conflict')?.status).toBe('blocked');
+      expect(clearSpy).not.toHaveBeenCalled();
+      expect(collisionEvents).toHaveLength(1);
+      expect(collisionEvents[0]?.trigger).toBe('worktree_merge_conflict');
+      expect(collisionEvents[0]?.affectedNodeIds).toEqual(['n_conflict']);
+      expect(collisionEvents[0]?.collisions.some(c => c.target === 'shared.ts' && c.kind === 'boundary_file_conflict')).toBe(
+        true,
+      );
+      expect(dispatcher.listOverlayCollisions(epic.id)).toHaveLength(1);
+    } finally {
+      db.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('非 Reviewer 角色订阅 shared_contracts 切片，Reviewer 严格排除 shared_contracts 且角色规程禁止 Worker 自由群聊', async () => {
+    const advisor = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-advisor')!;
+    const secretary = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-secretary')!;
+    const scribe = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-scribe')!;
+    const reviewer = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-reviewer')!;
+
+    for (const nonRev of [secretary, advisor, scribe]) {
+      expect(rolesEpicPlugin.resolveRoleContextSlices(nonRev) as readonly string[]).toContain('shared_contracts');
+    }
+    expect(rolesEpicPlugin.resolveRoleContextSlices(reviewer)).toEqual([]);
+
+    // 即便传入异常构造的 reviewer 预设（强行附带切片），仍必须严格排除 shared_contracts。
+    const forgedReviewer: rolesEpicPlugin.WorkbenchRolePreset = {
+      ...reviewer,
+      hideKnowledgeDir: false,
+      defaultContextSlices: ['architecture_summary'],
+    };
+    expect(rolesEpicPlugin.resolveRoleContextSlices(forgedReviewer)).toEqual([]);
+
+    // 验证 Advisor 正常接收 shared_contracts 内容并保持在 12 KiB 预算内，Reviewer 零调用。
+    const advisorProjectSpy = vi.fn(async ({ slice }: { slice: string; maxBytes: number }) => {
+      if (slice === 'shared_contracts') {
+        const text = 'contract c_api (v2): export buildToken()';
+        return {
+          slice: slice as workbenchGraphPlugin.ContextSliceKind,
+          availability: 'ready' as const,
+          text,
+          byteLength: Buffer.byteLength(text, 'utf8'),
+          sourceVersion: 'sc-v2',
+          truncated: false,
+        };
+      }
+      return {
+        slice: slice as workbenchGraphPlugin.ContextSliceKind,
+        availability: 'unavailable' as const,
+        text: '',
+        byteLength: 0,
+        sourceVersion: 'v0',
+        truncated: false,
+      };
+    });
+    const advisorContext = await buildRoleContextText(
+      {
+        binding: { role: 'advisor', repoKey: 'r-sc', workspaceRoot: '/tmp/r-sc' },
+        project: advisorProjectSpy,
+      },
+      advisor,
+    );
+    expect(advisorContext).toContain('[shared_contracts @ sc-v2]');
+    expect(advisorContext).toContain('contract c_api (v2)');
+    expect(Buffer.byteLength(advisorContext, 'utf8')).toBeLessThanOrEqual(MAX_ROLE_CONTEXT_TOTAL_BYTES);
+
+    const reviewerProjectSpy = vi.fn();
+    const reviewerContext = await buildRoleContextText(
+      {
+        binding: { role: 'reviewer', repoKey: 'r-sc', workspaceRoot: '/tmp/r-sc' },
+        project: reviewerProjectSpy,
+      },
+      reviewer,
+    );
+    expect(reviewerContext).toBe('');
+    expect(reviewerProjectSpy).not.toHaveBeenCalled();
+
+    // 校验 Worker 与 Advisor 行为规程包含禁自由群聊、契约上行回报、OverlayCollisionEvent 与 steer_node 指引。
+    const workerSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')!;
+    const advisorSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'advisor')!;
+    expect(workerSkill.content).toContain('禁止 Worker ↔ Worker 自由群聊');
+    expect(workerSkill.content).toContain('contracts_json');
+    expect(workerSkill.content).toContain('shared_contracts');
+    expect(advisorSkill.content).toContain('OverlayCollisionEvent');
+    expect(advisorSkill.content).toContain('steer_node');
+    expect(advisorSkill.content).toContain('contracts_json');
+  });
+
+  it('steer_node 拒绝跨工作区与已结算节点误纠偏，且碰撞历史去重并随 Epic 完成回收', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const store = wrapDatabaseSync(db);
+      ensureWorkbenchSchema(store);
+      const epics = new EpicDagService(store);
+      const epic = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '纠偏边界测试',
+        mode: 'execute',
+        nodes: [{ id: 'n1', title: '执行节点', moduleId: 'core' }],
+      });
+      const started = epics.recordNodeAttemptStart(epic.id, 'n1', {
+        sessionId: 'sess-run-1',
+        ticketId: 'tk-1',
+      });
+      epics.recordNodeAttemptFinish(epic.id, 'n1', started.run.runId, {
+        outcome: 'passed',
+      });
+
+      const promptSpy = vi.fn();
+      const ctxLike: rolesEpicPlugin.StructuralContextLike = {
+        get: key => (key === 'sessionController' ? { prompt: promptSpy } : undefined),
+      };
+
+      // 1) 跨工作区调用必须被拒绝。
+      const crossRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-b', { ctx: ctxLike });
+      const crossRes = await crossRepoTools[0]!.execute(
+        { action: 'steer_node', epic_id: epic.id, node_id: 'n1', message: '越界纠偏' },
+        { signal: new AbortController().signal },
+      );
+      expect(crossRes['status']).toBe('rejected');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // 2) 同工作区但节点已结算（done）必须返回 unavailable，绝不回投历史 sess-run-1。
+      const sameRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-a', { ctx: ctxLike });
+      const settledRes = await sameRepoTools[0]!.execute(
+        { action: 'steer_node', epic_id: epic.id, node_id: 'n1', message: '尝试纠偏已结束节点' },
+        { signal: new AbortController().signal },
+      );
+      expect(settledRes['status']).toBe('unavailable');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // 2b) active 节点若无带 sessionId 的 running attempt（即便节点残存历史 sessionId），仍必须拒绝回退并阻断投递。
+      const epicNoAttempt = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '无活动 attempt 阻断回退测试',
+        mode: 'execute',
+        nodes: [{ id: 'n_active_no_sess', title: '无会话活动节点', moduleId: 'core' }],
+      });
+      const startedOld = epics.recordNodeAttemptStart(epicNoAttempt.id, 'n_active_no_sess', {
+        sessionId: 'stale-legacy-sess',
+        ticketId: 'tk-old',
+      });
+      epics.recordNodeAttemptFinish(epicNoAttempt.id, 'n_active_no_sess', startedOld.run.runId, {
+        outcome: 'failed',
+      });
+      epics.updateNodeStatus(epicNoAttempt.id, 'n_active_no_sess', 'active');
+      const noAttemptRes = await sameRepoTools[0]!.execute(
+        { action: 'steer_node', epic_id: epicNoAttempt.id, node_id: 'n_active_no_sess', message: '拒绝回退历史会话' },
+        { signal: new AbortController().signal },
+      );
+      expect(noAttemptRes['status']).toBe('unavailable');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // 2c) 下游介入返回值非明确成功白名单时（例如缺失 status 或未知字符串）不得伪造 status='ready'。
+      const weirdTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-a', {
+        intervene: async () => ({ unexpected: true }),
+      });
+      const weirdRes = await weirdTools[0]!.execute(
+        { action: 'steer_node', epic_id: epicNoAttempt.id, node_id: 'n_active_no_sess', message: '校验未知状态映射' },
+        { signal: new AbortController().signal },
+      );
+      expect(weirdRes['status']).toBe('error');
+
+      // 3) 重复碰撞报告合并去重，并在 Epic 全部 done 结算后清理历史事件。
+      const epic2 = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '碰撞历史回收测试',
+        mode: 'execute',
+        nodes: [{ id: 'n_only', title: '唯一节点', moduleId: 'core' }],
+      });
+      const dispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        overlayService: {
+          detectOverlayCollisions: () => ({
+            epicId: epic2.id,
+            overlays: [],
+            collisions: [
+              {
+                kind: 'exported_symbol_conflict',
+                lineRefs: ['wb/a', 'wb/b'],
+                nodeIds: ['n_only'],
+                target: 'src/a.ts',
+                symbolName: 'fnA',
+                reason: 'dup',
+              },
+            ],
+            detectedAt: new Date().toISOString(),
+          }),
+        },
+      });
+      dispatcher.checkOverlayCollisions(epic2.id, '/tmp/steer-scope-a');
+      dispatcher.checkOverlayCollisions(epic2.id, '/tmp/steer-scope-a');
+      expect(dispatcher.listOverlayCollisions(epic2.id)).toHaveLength(1);
+
+      const started2 = epics.recordNodeAttemptStart(epic2.id, 'n_only', { sessionId: 'sess-2', ticketId: 'tk-2' });
+      await dispatcher.handleNodeOutcome(epic2.id, 'n_only', started2.run.runId, { outcome: 'passed' });
+      expect(dispatcher.listOverlayCollisions(epic2.id)).toHaveLength(0);
+
+      // 4) 其他 Epic 刷入超 200 条普通告警时，仍处于 blocked 的未解决 worktree_merge_conflict 绝不得被全局淘汰。
+      const epicA = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '受保护合入冲突测试 A',
+        mode: 'execute',
+        nodes: [{ id: 'na', title: '阻塞节点', moduleId: 'core' }],
+      });
+      epics.updateNodeStatus(epicA.id, 'na', 'blocked');
+      const epicB = epics.createEpic({
+        repoKey: '/tmp/steer-scope-a',
+        title: '高频噪声测试 B',
+        mode: 'execute',
+        nodes: [{ id: 'nb', title: '噪声节点', moduleId: 'api' }],
+      });
+      let floodSeq = 0;
+      const floodDispatcher = new rolesEpicPlugin.EpicDispatcher(epics, {
+        overlayService: {
+          detectOverlayCollisions: (_root, opts) => {
+            if (opts?.epicId === epicA.id) {
+              return {
+                epicId: epicA.id,
+                overlays: [],
+                collisions: [
+                  {
+                    kind: 'worktree_merge_conflict',
+                    lineRefs: ['wb/na'],
+                    nodeIds: ['na'],
+                    target: 'src/conflict.ts',
+                    reason: '未解决合入冲突',
+                  },
+                ],
+                detectedAt: new Date().toISOString(),
+              };
+            }
+            floodSeq += 1;
+            return {
+              epicId: epicB.id,
+              overlays: [],
+              collisions: [
+                {
+                  kind: 'boundary_file_conflict',
+                  lineRefs: ['wb/b1', 'wb/b2'],
+                  nodeIds: ['nb'],
+                  target: `src/flood-${floodSeq}.ts`,
+                  reason: `flood-${floodSeq}`,
+                },
+              ],
+              detectedAt: new Date().toISOString(),
+            };
+          },
+        },
+      });
+      floodDispatcher.checkOverlayCollisions(epicA.id, '/tmp/steer-scope-a', {
+        trigger: 'worktree_merge_conflict',
+      });
+      for (let i = 0; i < 210; i += 1) {
+        floodDispatcher.checkOverlayCollisions(epicB.id, '/tmp/steer-scope-a', {
+          trigger: 'boundary_changed',
+        });
+      }
+      const retainedA = floodDispatcher.listOverlayCollisions(epicA.id);
+      expect(retainedA).toHaveLength(1);
+      expect(retainedA[0]!.trigger).toBe('worktree_merge_conflict');
+
+      const startedNa = epics.recordNodeAttemptStart(epicA.id, 'na', { sessionId: 'sess-na', ticketId: 'tk-na' });
+      await floodDispatcher.handleNodeOutcome(epicA.id, 'na', startedNa.run.runId, { outcome: 'passed' });
+      expect(floodDispatcher.listOverlayCollisions(epicA.id)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
 });

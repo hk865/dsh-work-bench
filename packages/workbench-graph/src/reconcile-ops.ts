@@ -135,7 +135,7 @@ export async function runReconcile(
       .prepare(
         `SELECT doc_id, path, kind, blob_sha, verify_state, verify_reason, meta_json, entity_id, codec_rev, write_rev
          FROM workbench_knowledge_files
-         WHERE repo_key = ? AND line_ref = ?`,
+         WHERE repo_key = ? AND line_ref = ? AND kind NOT IN ('overlay', 'shared_contract')`,
       )
       .all(repoKey, lineRef) as ExistingKnowledgeRow[];
     const existingByPath = new Map(existingRows.map(r => [r.path, r]));

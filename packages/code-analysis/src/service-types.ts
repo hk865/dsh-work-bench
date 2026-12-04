@@ -86,6 +86,54 @@ export type FileGraphOptions = {
   freshnessMode?: FreshnessMode;
 };
 
+/** 基于主仓 Base 文件图的增量 Worktree 文件图构建参数。 */
+export interface IncrementalFileGraphOptions {
+  /** 主仓（Base）工作区根目录；增量更新优先复用其已缓存的 ProjectFileGraphV1。 */
+  readonly baseWorkspaceRoot: string;
+  /** 期望主仓 Base 对应的 HEAD OID；若与实际捕获到的 Base OID 不一致，保守回退全仓扫描。 */
+  readonly baseHeadOid?: string | null;
+  /** 当前 Worktree 内发生新增或修改的相对路径列表。 */
+  readonly changedPaths: readonly string[];
+  /** 当前 Worktree 内已删除的相对路径列表。 */
+  readonly deletedPaths?: readonly string[];
+  /** 可选新鲜度策略（默认继承服务配置）。 */
+  readonly freshnessMode?: FreshnessMode;
+}
+
+/** `listWorktreeChangedPaths` 参数。 */
+export interface WorktreeChangedPathsOptions {
+  /** 是否过滤 `.workbench/` 目录路径。 */
+  readonly excludeKnowledgeDir?: boolean;
+  /** 基线提交 OID 或 ref。 */
+  readonly baseCommit?: string;
+  /**
+   * 差异模式：
+   * - `merge_base`（默认）：基于 `baseCommit...HEAD` 仅计算工作分支相对共同祖先的自有改动（用于碰撞归属，防止主线单侧新增文件误报为 Worktree 删除）；
+   * - `direct`：基于 `baseCommit..HEAD` 计算两树之间的精确端到端差异（用于与指定 Base OID 对齐的增量构图）。
+   */
+  readonly diffMode?: 'merge_base' | 'direct';
+}
+
+/** 文件依赖图缓存命中与容量统计。 */
+export interface FileGraphCacheStats {
+  readonly entries: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+  readonly weight?: number;
+  readonly maxWeight?: number;
+}
+
+/** 按文件 raw-sha256 内容哈希跨 Worktree 复用的单文件导出/导入摘要缓存统计。 */
+export interface ExternalSymbolCacheStats {
+  readonly entries: number;
+  readonly accountedBytes: number;
+  readonly maxBytes: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+}
+
 export type FileGraphResult = WorkspaceResult<ProjectFileGraphV1>;
 
 export type WorkspaceDiffOptions = {
@@ -193,11 +241,17 @@ export interface SymbolQueryHost {
   >;
 }
 
+export interface ExternalFileFactCacheLike {
+  readonly kind: 'external_file_fact_cache';
+}
+
 export interface ExternalSymbolsHost {
   readonly deniedPrefixes: readonly string[];
   ensureWorkspace(workspaceRoot: string): Promise<WorkspaceEntry>;
   captureFileGraph(workspaceRoot: string, opts?: FileGraphOptions, signal?: AbortSignal): Promise<FileGraphResult>;
   querySymbols(workspaceRoot: string, opts?: SymbolQueryOptions, signal?: AbortSignal): Promise<SymbolQueryResult>;
+  /** 可选共享单文件导出/导入事实缓存（按 raw-sha256 内容哈希跨 Worktree 复用）。 */
+  readonly externalFactCache?: ExternalFileFactCacheLike;
 }
 
 export function normalizeWorkspaceRelPath(resolvedRoot: string, rawPath: string): string | null {

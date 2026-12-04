@@ -283,6 +283,7 @@ export * from './code-index-store.js';
 export * from './codec.js';
 export * from './formal-diff.js';
 export * from './git-probe.js';
+export * from './overlay-ops.js';
 export * from './reconcile-scheduler.js';
 export * from './service.js';
 export * from './tools.js';

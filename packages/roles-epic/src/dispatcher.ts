@@ -37,6 +37,78 @@ export interface WorkerLauncherPort {
   launch(request: WorkerLaunchRequest, signal?: AbortSignal): Promise<WorkerLaunchReceipt>;
 }
 
+/** 覆盖层冲突项类型（与 `workbench-graph` 锁定形状保持结构兼容）。 */
+export type OverlayCollisionKind =
+  | 'exported_symbol_conflict'
+  | 'boundary_file_conflict'
+  | 'undeclared_cross_module_edge';
+
+/** 跨工作树覆盖层冲突详情条目。 */
+export interface OverlayCollisionItem {
+  readonly kind: OverlayCollisionKind;
+  readonly lineRefs: readonly string[];
+  readonly nodeIds: readonly string[];
+  readonly target: string;
+  readonly symbolName?: string;
+  readonly reason: string;
+}
+
+/**
+ * 窄结构化的工作树覆盖层端口：
+ * 通过 TypeScript 结构类型直接对齐 `WorkbenchGraphService`，保证并行开发期与集成后无缝绑定。
+ */
+export interface WorktreeOverlayServicePort {
+  projectWorktreeOverlay?(
+    input: {
+      workspaceRoot: string;
+      lineRef: string;
+      worktreePath?: string;
+      epicId?: string;
+      nodeId?: string;
+      moduleId?: string;
+      claimPaths?: readonly string[];
+      changedPaths?: readonly string[];
+    },
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+  detectOverlayCollisions?(
+    workspaceRoot: string,
+    filter?: { epicId?: string },
+  ): {
+    epicId?: string;
+    overlays: readonly unknown[];
+    collisions: readonly OverlayCollisionItem[];
+    detectedAt: string;
+  };
+  clearWorktreeOverlay?(workspaceRoot: string, lineRef: string): { cleared: number };
+  publishSharedContractNote?(input: {
+    workspaceRoot: string;
+    contractId: string;
+    moduleId: string;
+    summary: string;
+    paths?: readonly string[];
+    epicId?: string;
+    lineRef?: string;
+    version?: number;
+    authorRole?: string;
+  }): unknown;
+  reconcile?(
+    workspaceRoot: string,
+    opts?: { lineRef?: string; trigger?: string },
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+}
+
+/** 覆盖层冲突雷达事件：在边界变更、契约更新或工作树合入冲突时事件驱动触发（零轮询定时器）。 */
+export interface OverlayCollisionEvent {
+  readonly type: 'overlay_collision';
+  readonly epicId: string;
+  readonly trigger: 'boundary_changed' | 'contract_changed' | 'worktree_merge_conflict';
+  readonly affectedNodeIds: readonly string[];
+  readonly collisions: readonly OverlayCollisionItem[];
+  readonly detectedAt: string;
+}
+
 export type EpicLifecycleEvent =
   | { type: 'epic_created'; epicId: string; status: EpicRecord['status'] }
   | { type: 'epic_confirmed'; epicId: string }
@@ -44,7 +116,21 @@ export type EpicLifecycleEvent =
   | { type: 'node_dispatched'; epicId: string; nodeId: string; run: EpicNodeRun }
   | { type: 'node_settled'; epicId: string; nodeId: string; runId: string; outcome: EpicNodeRunOutcome }
   | { type: 'node_escalated'; epicId: string; nodeId: string; runId: string; summary?: string }
-  | { type: 'epic_completed'; epicId: string };
+  | { type: 'epic_completed'; epicId: string }
+  | OverlayCollisionEvent;
+
+/** `EpicDispatcher` 构造配置项。 */
+export interface EpicDispatcherOptions {
+  launcher?: WorkerLauncherPort | null;
+  maxConcurrency?: number;
+  isolationMode?: EpicIsolationMode;
+  captureTreeOid?: (workspaceRoot: string) => Promise<string | null>;
+  worktreeManager?: GitWorktreeManager;
+  /** 可选工作树覆盖层服务端口（默认由插件层自动注入 `workbenchGraph`）。 */
+  overlayService?: WorktreeOverlayServicePort | null;
+  /** 检测到覆盖层冲突或合入冲突时触发的回调（异常会被隔离）。 */
+  onOverlayCollision?: (event: OverlayCollisionEvent) => void | Promise<void>;
+}
 
 export type EpicIsolationMode = 'overlap_gate' | 'worktree';
 
@@ -180,7 +266,16 @@ export class EpicDispatcher {
   private readonly isolationMode: EpicIsolationMode;
   private readonly captureTreeOid: (workspaceRoot: string) => Promise<string | null>;
   private readonly worktreeManager: GitWorktreeManager;
+  private overlayService: WorktreeOverlayServicePort | null;
+  private readonly onOverlayCollision: ((event: OverlayCollisionEvent) => void | Promise<void>) | null;
   private readonly overlapGates = new Map<string, OverlapGateRecord[]>();
+  private readonly overlayCollisionsByEpic = new Map<string, OverlayCollisionEvent[]>();
+  private readonly lastCollisionFingerprintByEpic = new Map<string, string>();
+  // 未解决的 worktree 合入冲突独立受保护存储，直至对应节点通过或 Epic 结束才清理，绝不被其他 Epic 的历史淘汰挤出。
+  private readonly activeMergeConflictsByEpic = new Map<string, Map<string, OverlayCollisionEvent>>();
+  // 全局保留的覆盖层碰撞历史上限与单 Epic 保留条数上限，避免长时间驻留进程内存无限增长。
+  private static readonly MAX_EVENTS_PER_EPIC = 50;
+  private static readonly MAX_GLOBAL_COLLISION_EVENTS = 200;
   // 进程内原子认领集合（key: `${epicId}\0${nodeId}`），在首个 await 前占位避免并发重复派发。
   private readonly claimedNodeKeys = new Set<string>();
   // 记录通过 worktree 模式派发的 runId 对应的主仓根、工作树路径与 ID，供结算期自动合并/清理。
@@ -188,19 +283,187 @@ export class EpicDispatcher {
 
   constructor(
     private readonly epics: EpicDagService,
-    opts: {
-      launcher?: WorkerLauncherPort | null;
-      maxConcurrency?: number;
-      isolationMode?: EpicIsolationMode;
-      captureTreeOid?: (workspaceRoot: string) => Promise<string | null>;
-      worktreeManager?: GitWorktreeManager;
-    } = {},
+    opts: EpicDispatcherOptions = {},
   ) {
     this.launcher = opts.launcher ?? null;
     this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? 2);
     this.isolationMode = opts.isolationMode ?? 'overlap_gate';
     this.captureTreeOid = opts.captureTreeOid ?? captureWorktreeTreeOid;
     this.worktreeManager = opts.worktreeManager ?? new GitWorktreeManager();
+    this.overlayService = opts.overlayService ?? null;
+    this.onOverlayCollision = opts.onOverlayCollision ?? null;
+  }
+
+  /** 动态挂载或替换工作树覆盖层服务端口。 */
+  setOverlayService(overlayService: WorktreeOverlayServicePort | null): void {
+    this.overlayService = overlayService;
+  }
+
+  /** 读取当前已绑定的工作树覆盖层服务端口。 */
+  getOverlayService(): WorktreeOverlayServicePort | null {
+    return this.overlayService;
+  }
+
+  private static collisionFingerprint(event: OverlayCollisionEvent): string {
+    const items = event.collisions
+      .map(c => `${c.kind}:${c.target}:${c.symbolName ?? ''}:${c.lineRefs.join(',')}:${c.nodeIds.join(',')}`)
+      .sort()
+      .join('|');
+    return `${event.trigger}\0${items}`;
+  }
+
+  private recordAndEmitOverlayCollision(event: OverlayCollisionEvent): void {
+    if (event.trigger === 'worktree_merge_conflict') {
+      const nodeKey = event.affectedNodeIds[0] ?? event.collisions[0]?.nodeIds[0] ?? 'epic';
+      let bucket = this.activeMergeConflictsByEpic.get(event.epicId);
+      if (!bucket) {
+        bucket = new Map<string, OverlayCollisionEvent>();
+        this.activeMergeConflictsByEpic.set(event.epicId, bucket);
+      }
+      bucket.set(nodeKey, event);
+    } else {
+      const fp = EpicDispatcher.collisionFingerprint(event);
+      const prevFp = this.lastCollisionFingerprintByEpic.get(event.epicId);
+      const prev = this.overlayCollisionsByEpic.get(event.epicId) ?? [];
+      if (prevFp === fp && prev.length > 0) {
+        // 连续相同报告指纹直接合并更新时间戳，避免重复占满历史缓冲。
+        const updated = [...prev.slice(0, -1), event];
+        this.overlayCollisionsByEpic.set(event.epicId, updated);
+      } else {
+        this.lastCollisionFingerprintByEpic.set(event.epicId, fp);
+        this.overlayCollisionsByEpic.set(
+          event.epicId,
+          [...prev, event].slice(-EpicDispatcher.MAX_EVENTS_PER_EPIC),
+        );
+      }
+
+      // 维护非 merge 历史事件全局总上限（LRU/FIFO 剔除最旧 Epic 条目）。
+      let totalCount = 0;
+      for (const list of this.overlayCollisionsByEpic.values()) {
+        totalCount += list.length;
+      }
+      while (totalCount > EpicDispatcher.MAX_GLOBAL_COLLISION_EVENTS) {
+        const oldestEpicKey = this.overlayCollisionsByEpic.keys().next().value;
+        if (oldestEpicKey === undefined) break;
+        const list = this.overlayCollisionsByEpic.get(oldestEpicKey);
+        if (!list || list.length <= 1) {
+          this.overlayCollisionsByEpic.delete(oldestEpicKey);
+          this.lastCollisionFingerprintByEpic.delete(oldestEpicKey);
+          totalCount -= list?.length ?? 0;
+        } else {
+          list.shift();
+          totalCount -= 1;
+        }
+      }
+    }
+
+    this.emitEvent(event);
+    if (this.onOverlayCollision) {
+      try {
+        Promise.resolve(this.onOverlayCollision(event)).catch(() => undefined);
+      } catch {
+        // 冲突回调异常不得阻断调度主流程。
+      }
+    }
+  }
+
+  /**
+   * 事件驱动执行一次覆盖层冲突雷达检测（严禁轮询定时器）：
+   * 仅当存在真实跨工作树冲突时记录并派发 `OverlayCollisionEvent`，否则返回 `null`。
+   */
+  checkOverlayCollisions(
+    epicId: string,
+    workspaceRoot: string,
+    opts: { trigger?: OverlayCollisionEvent['trigger'] } = {},
+  ): OverlayCollisionEvent | null {
+    if (!this.overlayService || typeof this.overlayService.detectOverlayCollisions !== 'function') {
+      return null;
+    }
+    const report = this.overlayService.detectOverlayCollisions(workspaceRoot, { epicId });
+    if (!report || !Array.isArray(report.collisions) || report.collisions.length === 0) {
+      return null;
+    }
+
+    const affectedSet = new Set<string>();
+    for (const collision of report.collisions) {
+      for (const nid of collision.nodeIds ?? []) {
+        if (nid) affectedSet.add(nid);
+      }
+    }
+    if (affectedSet.size === 0) {
+      const epic = this.epics.getEpic(epicId);
+      const lineRefSet = new Set(report.collisions.flatMap(c => c.lineRefs ?? []));
+      for (const node of epic?.nodes ?? []) {
+        const nodeLines = new Set<string>([
+          ...(node.lineRef ? [node.lineRef] : []),
+          ...(node.attempts ?? []).map(a => a.lineRef).filter((lr): lr is string => Boolean(lr)),
+        ]);
+        for (const lr of lineRefSet) {
+          if (nodeLines.has(lr)) {
+            affectedSet.add(node.id);
+            break;
+          }
+        }
+      }
+    }
+
+    const event: OverlayCollisionEvent = {
+      type: 'overlay_collision',
+      epicId,
+      trigger: opts.trigger ?? 'boundary_changed',
+      affectedNodeIds: [...affectedSet],
+      collisions: [...report.collisions],
+      detectedAt: report.detectedAt || new Date().toISOString(),
+    };
+    this.recordAndEmitOverlayCollision(event);
+    return event;
+  }
+
+  /** 按 Epic 当前节点状态清理已结算节点的合入冲突受保护记录，并返回仍活跃的合入冲突列表。 */
+  private collectActiveMergeConflicts(epicId?: string): OverlayCollisionEvent[] {
+    const targetEpicIds = epicId !== undefined ? [epicId] : [...this.activeMergeConflictsByEpic.keys()];
+    const active: OverlayCollisionEvent[] = [];
+    for (const eid of targetEpicIds) {
+      const bucket = this.activeMergeConflictsByEpic.get(eid);
+      if (!bucket) continue;
+      const epic = this.epics.getEpic(eid);
+      if (!epic || epic.status === 'done' || epic.status === 'cancelled') {
+        this.activeMergeConflictsByEpic.delete(eid);
+        continue;
+      }
+      for (const [nodeKey, ev] of bucket.entries()) {
+        const affected = ev.affectedNodeIds.length > 0 ? ev.affectedNodeIds : ev.collisions.flatMap(c => c.nodeIds);
+        const stillUnsettled = affected.length === 0
+          ? false
+          : affected.some(nid => {
+              const node = epic.nodes.find(n => n.id === nid);
+              return Boolean(node && (node.status === 'blocked' || node.status === 'active'));
+            });
+        if (!stillUnsettled) {
+          bucket.delete(nodeKey);
+        } else {
+          active.push(ev);
+        }
+      }
+      if (bucket.size === 0) {
+        this.activeMergeConflictsByEpic.delete(eid);
+      }
+    }
+    return active;
+  }
+
+  /** 查询已记录的覆盖层冲突事件历史与受保护合入冲突（可按 Epic 过滤）。 */
+  listOverlayCollisions(epicId?: string): readonly OverlayCollisionEvent[] {
+    const activeMerge = this.collectActiveMergeConflicts(epicId);
+    if (epicId !== undefined) {
+      return [...(this.overlayCollisionsByEpic.get(epicId) ?? []), ...activeMerge];
+    }
+    const all: OverlayCollisionEvent[] = [];
+    for (const events of this.overlayCollisionsByEpic.values()) {
+      all.push(...events);
+    }
+    all.push(...activeMerge);
+    return all;
   }
 
   getWorktreeManager(): GitWorktreeManager {
@@ -393,6 +656,7 @@ export class EpicDispatcher {
     }
 
     const launched: DispatchRunnableResult['launched'] = [];
+    const checkedCollisionRoots = new Set<string>();
     let worktreeFailureReason: string | undefined;
 
     for (const item of reserved) {
@@ -489,9 +753,37 @@ export class EpicDispatcher {
           nodeId: node.id,
           run: started.run,
         });
+
+        // Worktree 隔离模式下，若注入了覆盖层服务，则在派发后立即投影工作树覆盖层并在循环收尾时扫描冲突。
+        if (
+          allocatedWorktreeId
+          && allocatedWorktreePath
+          && lineRef
+          && typeof this.overlayService?.projectWorktreeOverlay === 'function'
+        ) {
+          checkedCollisionRoots.add(baseWorkspaceRoot);
+          await this.overlayService
+            .projectWorktreeOverlay(
+              {
+                workspaceRoot: baseWorkspaceRoot,
+                lineRef,
+                worktreePath: allocatedWorktreePath,
+                epicId: epic.id,
+                nodeId: node.id,
+                ...(node.moduleId ? { moduleId: node.moduleId } : {}),
+                ...(node.claimPaths ? { claimPaths: node.claimPaths } : {}),
+              },
+              opts.signal,
+            )
+            .catch(() => undefined);
+        }
       } finally {
         this.claimedNodeKeys.delete(claimKey);
       }
+    }
+
+    for (const collisionRoot of checkedCollisionRoots) {
+      this.checkOverlayCollisions(epic.id, collisionRoot, { trigger: 'boundary_changed' });
     }
 
     return {
@@ -612,17 +904,50 @@ export class EpicDispatcher {
 
     let mergeSummaryNote: string | undefined;
     let effectiveOutcome: EpicNodeRunOutcome = input.outcome;
+    let pendingMergeCollision: OverlayCollisionEvent | null = null;
     if (binding) {
+      const worktreeLineRef = `wb/${binding.worktreeId}`;
       if (input.outcome === 'passed') {
         if (existsSync(binding.worktreePath)) {
           const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
           if (mergeRes.status === 'merged') {
             await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
             this.worktreeBindingsByRun.delete(runId);
+            // 合入成功后清理对应 `wb/` 覆盖层并触发行级对账，避免残留已合入分支的覆盖状态。
+            try {
+              this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
+            } catch {
+              // 覆盖层清理异常不回滚已合入的主干提交。
+            }
+            if (typeof this.overlayService?.reconcile === 'function') {
+              await this.overlayService
+                .reconcile(binding.repoRoot, { lineRef: worktreeLineRef, trigger: 'line_merged' }, input.signal)
+                .catch(() => undefined);
+            }
           } else {
             // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
             effectiveOutcome = 'escalated';
             mergeSummaryNote = `worktree merge ${mergeRes.status}: ${mergeRes.reason ?? mergeRes.conflictingPaths?.join(', ') ?? 'conflict'}`;
+            if (mergeRes.status === 'conflict' || (mergeRes.conflictingPaths && mergeRes.conflictingPaths.length > 0)) {
+              const conflictTargets =
+                mergeRes.conflictingPaths && mergeRes.conflictingPaths.length > 0
+                  ? mergeRes.conflictingPaths
+                  : [worktreeLineRef];
+              pendingMergeCollision = {
+                type: 'overlay_collision',
+                epicId,
+                trigger: 'worktree_merge_conflict',
+                affectedNodeIds: [nodeId],
+                collisions: conflictTargets.map(target => ({
+                  kind: 'boundary_file_conflict' as const,
+                  lineRefs: [worktreeLineRef],
+                  nodeIds: [nodeId],
+                  target,
+                  reason: mergeRes.reason ?? `worktree merge conflict on ${target}`,
+                })),
+                detectedAt: new Date().toISOString(),
+              };
+            }
           }
         } else {
           // 工作树目录缺失时必须核验对应分支是否已合入或已不存在，严禁静默标记为 done。
@@ -634,11 +959,21 @@ export class EpicDispatcher {
               : '工作树缺失且分支尚未合入主干';
           } else {
             this.worktreeBindingsByRun.delete(runId);
+            try {
+              this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
+            } catch {
+              // 忽略缺失工作树分支已合入时的覆盖层清理异常。
+            }
           }
         }
       } else if (input.outcome === 'cancelled') {
         await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
         this.worktreeBindingsByRun.delete(runId);
+        try {
+          this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
+        } catch {
+          // 忽略节点取消时的覆盖层清理异常。
+        }
       }
     }
 
@@ -673,9 +1008,27 @@ export class EpicDispatcher {
       });
     }
 
+    if (pendingMergeCollision) {
+      this.recordAndEmitOverlayCollision(pendingMergeCollision);
+    } else if (effectiveOutcome === 'passed' || effectiveOutcome === 'cancelled') {
+      const bucket = this.activeMergeConflictsByEpic.get(epicId);
+      if (bucket) {
+        bucket.delete(nodeId);
+        if (bucket.size === 0) {
+          this.activeMergeConflictsByEpic.delete(epicId);
+        }
+      }
+    }
+
     let dispatchedNext: DispatchRunnableResult | null = null;
-    if (updated.status === 'done') {
-      this.emitEvent({ type: 'epic_completed', epicId });
+    if (updated.status === 'done' || updated.status === 'cancelled') {
+      // Epic 完成后回收进程内碰撞历史与受保护合入冲突，避免长期驻留内存堆积。
+      this.overlayCollisionsByEpic.delete(epicId);
+      this.lastCollisionFingerprintByEpic.delete(epicId);
+      this.activeMergeConflictsByEpic.delete(epicId);
+      if (updated.status === 'done') {
+        this.emitEvent({ type: 'epic_completed', epicId });
+      }
     } else if (effectiveOutcome === 'passed' && updated.status === 'active' && updated.mode === 'execute') {
       const dispatchRoot = binding?.repoRoot ?? input.workspaceRoot;
       dispatchedNext = await this.dispatchRunnable(epicId, {

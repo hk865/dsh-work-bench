@@ -251,6 +251,100 @@ export interface SemanticLinkCheckResult {
   verification: SemanticVerificationState;
 }
 
+/** 单个 Worktree 叠加层触达的导出符号信息。 */
+export interface WorktreeOverlaySymbolTouch {
+  filePath: string;
+  symbolName: string;
+  kind?: string;
+  isExported: boolean;
+  callersCount?: number;
+}
+
+/** 投影 Worktree 叠加层时的输入参数。 */
+export interface WorktreeOverlayInput {
+  workspaceRoot: string;
+  lineRef: string;
+  worktreePath?: string;
+  epicId?: string;
+  nodeId?: string;
+  moduleId?: string;
+  claimPaths?: readonly string[];
+  changedPaths?: readonly string[];
+}
+
+/** 持久化在 `workbench_knowledge_files` 中的单个 Worktree 叠加层快照。 */
+export interface WorktreeOverlayRecord {
+  repoKey: string;
+  lineRef: string;
+  worktreePath: string;
+  epicId?: string;
+  nodeId?: string;
+  moduleId?: string;
+  claimPaths: readonly string[];
+  changedPaths: readonly string[];
+  deletedPaths?: readonly string[];
+  touchedSymbols: readonly WorktreeOverlaySymbolTouch[];
+  crossModuleImports: readonly {
+    fromFile: string;
+    toFile: string;
+    fromModule: string | null;
+    toModule: string | null;
+  }[];
+  updatedAt: string;
+}
+
+/** 跨 Worktree 碰撞雷达可检出的三类确定性冲突类型。 */
+export type OverlayCollisionKind =
+  | 'exported_symbol_conflict'
+  | 'boundary_file_conflict'
+  | 'undeclared_cross_module_edge';
+
+/** 碰撞雷达检出的单条冲突项。 */
+export interface OverlayCollisionItem {
+  kind: OverlayCollisionKind;
+  lineRefs: readonly string[];
+  nodeIds: readonly string[];
+  target: string;
+  symbolName?: string;
+  reason: string;
+}
+
+/** 一次确定性叠加层碰撞扫描报告。 */
+export interface OverlayCollisionReport {
+  epicId?: string;
+  overlays: readonly WorktreeOverlayRecord[];
+  collisions: readonly OverlayCollisionItem[];
+  /** 当工作区尚未加载或未对账到经过 PathBoundary 校验的正式目录快照时标记为 true。 */
+  catalogIncomplete?: boolean;
+  detectedAt: string;
+}
+
+/** 发布或更新跨 Worktree 共享契约笔记的输入参数。 */
+export interface SharedContractNoteInput {
+  workspaceRoot: string;
+  contractId: string;
+  moduleId: string;
+  summary: string;
+  paths?: readonly string[];
+  epicId?: string;
+  lineRef?: string;
+  version?: number;
+  authorRole?: string;
+}
+
+/** 持久化在 `workbench_knowledge_files`（`kind = 'shared_contract'`）的共享契约记录。 */
+export interface SharedContractNoteRecord {
+  contractId: string;
+  epicId?: string;
+  lineRef: string;
+  moduleId: string;
+  summary: string;
+  paths: readonly string[];
+  version: number;
+  authorRole?: string;
+  updatedAt: string;
+}
+
 export interface WorkbenchGraphServiceOptions {
   store: WorkbenchSqlStore;
   resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
@@ -349,6 +443,7 @@ export interface GraphServiceHost {
   upsertCleanKnowledgeRow(realRoot: string, lineRef: string, relPath: string, kind: 'architecture' | 'module' | 'note', blobSha: string, meta: Record<string, unknown>, entityId: string | null, decodedNote?: NoteFileV1 | null): void;
   scanKnowledgeFiles(realRoot: string, opts?: { includeNotes?: boolean }, signal?: AbortSignal): Promise<KnowledgeScanResult>;
   loadCatalogFromSqlCache(repoKey: string, lineRef: string): LoadedArchitectureCatalog | null;
+  getVerifiedCatalogSnapshot(repoKey: string): LoadedArchitectureCatalog | null;
   listIndexedNotes(repoKey: string, lineRef: string): IndexedNoteSummary[];
   listStaleRows(repoKey: string, lineRef: string): Array<{ path: string; kind: string; verifyReason: VerifyReason }>;
   reconcile(workspaceRoot: string, opts?: { lineRef?: string; trigger?: ReconcileTrigger }, signal?: AbortSignal): Promise<ReconcileReport>;

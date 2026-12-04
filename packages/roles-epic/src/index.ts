@@ -19,6 +19,8 @@ import {
   type EpicIsolationMode,
   type EpicLifecycleEvent,
   type OverlapGateRecord,
+  type OverlayCollisionEvent,
+  type WorktreeOverlayServicePort,
 } from './dispatcher.js';
 import type { GitWorktreeManager } from './worktree-manager.js';
 import {
@@ -26,6 +28,7 @@ import {
   EpicDagService,
   type ClaimOverlapWarning,
   type CreateEpicInput,
+  type EpicContract,
   type EpicDagNode,
   type EpicNodeDisposition,
   type EpicNodeStatus,
@@ -108,6 +111,17 @@ export interface RolesEpicService {
     disposition: EpicNodeDisposition,
     options?: { reason?: string; replacedByTaskId?: string | null },
   ): EpicRecord;
+  upsertEpicContract(
+    epicId: string,
+    contract: Omit<EpicContract, 'version' | 'updatedAt'> & { version?: number },
+    opts?: { updatedBy?: string; workspaceRoot?: string; lineRef?: string },
+  ): EpicRecord;
+  checkOverlayCollisions(
+    epicId: string,
+    workspaceRoot: string,
+    opts?: { trigger?: OverlayCollisionEvent['trigger'] },
+  ): OverlayCollisionEvent | null;
+  listOverlayCollisions(epicId?: string): readonly OverlayCollisionEvent[];
   getRunnableNodes(epicId: string): EpicDagNode[];
   getReadyNodes(epicId: string): EpicDagNode[];
   getEpic(epicId: string): EpicRecord | null;
@@ -164,6 +178,23 @@ interface AgentCreatedPayload {
 
 export const MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288;
 
+const SHARED_CONTRACTS_SLICE = 'shared_contracts' as unknown as ContextSliceKind;
+
+/**
+ * 解析角色预设实际订阅的只读上下文切片列表：
+ * - Reviewer 或声明 `hideKnowledgeDir: true` 的预设严格返回空数组，绝不接收 `shared_contracts` 或 `.workbench/` 切片；
+ * - 其余非 Reviewer 角色自动补充 `shared_contracts` 切片，并共同受 12 KiB 注水预算约束。
+ */
+export function resolveRoleContextSlices(preset: WorkbenchRolePreset): readonly ContextSliceKind[] {
+  if (preset.hideKnowledgeDir || preset.roleKind === 'reviewer' || preset.defaultContextSlices.length === 0) {
+    return [];
+  }
+  if ((preset.defaultContextSlices as readonly string[]).includes('shared_contracts')) {
+    return preset.defaultContextSlices;
+  }
+  return [...preset.defaultContextSlices, SHARED_CONTRACTS_SLICE];
+}
+
 interface RenderedSliceBlock {
   readonly slice: ContextSliceKind;
   readonly res: ContextSliceProjection;
@@ -217,13 +248,14 @@ export async function buildRoleContextText(
   provider: RoleContextProvider,
   preset: WorkbenchRolePreset,
 ): Promise<string> {
-  if (preset.hideKnowledgeDir || preset.defaultContextSlices.length === 0) {
+  const effectiveSlices = resolveRoleContextSlices(preset);
+  if (effectiveSlices.length === 0) {
     return '';
   }
 
   // 第一轮：按总上限探明各订阅切片的真实需求，unavailable/restricted/empty 切片自然退出、零预算浪费。
   const active: RenderedSliceBlock[] = [];
-  for (const slice of preset.defaultContextSlices) {
+  for (const slice of effectiveSlices) {
     const res = await provider.project({ slice, maxBytes: MAX_ROLE_CONTEXT_TOTAL_BYTES });
     const rendered = renderSliceBlock(slice, res);
     if (rendered) {
@@ -302,7 +334,7 @@ export async function buildRoleContextText(
 export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   const ctxLike = ctx as unknown as StructuralContextLike;
   const workbenchGraph = ctxLike.get?.('workbenchGraph') as
-    | { getSqlStore?: () => WorkbenchSqlStore }
+    | (WorktreeOverlayServicePort & { getSqlStore?: () => WorkbenchSqlStore })
     | undefined;
 
   let closeSql: () => void = () => undefined;
@@ -321,6 +353,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     launcher: createDshWorkerLauncher(ctxLike),
     maxConcurrency: config.maxConcurrency ?? 2,
     isolationMode: config.isolationMode ?? 'overlap_gate',
+    ...(workbenchGraph ? { overlayService: workbenchGraph } : {}),
   });
   const defaultPlanOnly = config.defaultPlanOnly ?? true;
 
@@ -363,6 +396,36 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
       dispatcher.emitEvent({ type: 'epic_revised', epicId: updated.id, revision: updated.revision ?? 1 });
       return updated;
     },
+    upsertEpicContract: (epicId, contract, opts) => {
+      const updated = epicService.upsertEpicContract(epicId, contract, opts);
+      const effectiveRoot = opts?.workspaceRoot ?? config.defaultWorkspaceRoot;
+      if (effectiveRoot) {
+        const overlaySvc = dispatcher.getOverlayService();
+        const saved = updated.contracts.find(c => c.id === contract.id.trim());
+        if (saved && typeof overlaySvc?.publishSharedContractNote === 'function') {
+          try {
+            overlaySvc.publishSharedContractNote({
+              workspaceRoot: effectiveRoot,
+              contractId: saved.id,
+              moduleId: saved.moduleId,
+              summary: saved.summary,
+              ...(saved.paths ? { paths: saved.paths } : {}),
+              epicId: updated.id,
+              ...(opts?.lineRef ?? updated.lineRef ? { lineRef: opts?.lineRef ?? updated.lineRef } : {}),
+              ...(saved.version !== undefined ? { version: saved.version } : {}),
+              ...(saved.updatedBy ? { authorRole: saved.updatedBy } : {}),
+            });
+          } catch {
+            // 共享契约投影失败不阻断本地 contracts_json 持久化。
+          }
+        }
+        dispatcher.checkOverlayCollisions(updated.id, effectiveRoot, { trigger: 'contract_changed' });
+      }
+      return updated;
+    },
+    checkOverlayCollisions: (epicId, workspaceRoot, opts) =>
+      dispatcher.checkOverlayCollisions(epicId, workspaceRoot, opts),
+    listOverlayCollisions: epicId => dispatcher.listOverlayCollisions(epicId),
     getRunnableNodes: epicId => epicService.getRunnableNodes(epicId),
     getReadyNodes: epicId => epicService.getReadyNodes(epicId),
     getEpic: epicId => epicService.getEpic(epicId),
@@ -385,13 +448,24 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     worktreeManager: dispatcher.getWorktreeManager(),
   };
 
-  // 若 sessionController 在 roles-epic 之后异步就绪，则自动补挂默认 Worker 派发器。
+  // 若 sessionController 或 workbenchGraph 在 roles-epic 之后异步就绪，则自动补挂默认派发器与覆盖层端口。
   (ctx as unknown as { inject?: (deps: string[], callback: (child: Context) => void) => void }).inject?.(
     ['sessionController'],
     childCtx => {
       const launcher = createDshWorkerLauncher(childCtx as unknown as StructuralContextLike);
       if (launcher) {
         dispatcher.setLauncher(launcher);
+      }
+    },
+  );
+  (ctx as unknown as { inject?: (deps: string[], callback: (child: Context) => void) => void }).inject?.(
+    ['workbenchGraph'],
+    childCtx => {
+      const graph = (childCtx as unknown as StructuralContextLike).get?.('workbenchGraph') as
+        | WorktreeOverlayServicePort
+        | undefined;
+      if (graph && !dispatcher.getOverlayService()) {
+        dispatcher.setOverlayService(graph);
       }
     },
   );
@@ -446,6 +520,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
             resolveStrictAgentWorkspaceRoot(ctxLike, (exec.agent ?? agent) as AgentLikeForRoles)
             ?? config.defaultWorkspaceRoot
             ?? process.cwd(),
+          { ctx: ctxLike },
         );
         for (const tool of advisorTools) {
           const disposeTool = agent.ctx.tools.register(tool);
@@ -484,8 +559,9 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
         syncDisposers.push(disposeAgentProvider);
       }
 
-      // 仅对非 Reviewer（`defaultContextSlices.length > 0` 且 `!hideKnowledgeDir`）挂接尾部动态只读上下文投影。
-      if (!preset.hideKnowledgeDir && preset.defaultContextSlices.length > 0) {
+      // 仅对非 Reviewer（`effectiveSlices.length > 0` 且 `!hideKnowledgeDir`）挂接尾部动态只读上下文投影（含 `shared_contracts`）。
+      const effectiveSlices = resolveRoleContextSlices(preset);
+      if (!preset.hideKnowledgeDir && effectiveSlices.length > 0) {
         const ctxHandle = agent.ctx.systemPrompt?.context?.({
           name: 'dsh-workbench-role-context',
           order: preset.order,
@@ -501,7 +577,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
                 repoKey: repoKeyFor(realRoot),
                 workspaceRoot: realRoot,
                 ...(agent.session?.id ? { sessionId: agent.session.id } : {}),
-                allowedSlices: preset.defaultContextSlices,
+                allowedSlices: effectiveSlices,
               });
               return await buildRoleContextText(provider, preset);
             } catch {

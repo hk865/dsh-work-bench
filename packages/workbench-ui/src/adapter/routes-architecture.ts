@@ -13,7 +13,16 @@ import type { QueryJobRef } from '../contracts/query-job.js';
 import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
 import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
 import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
-import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
+import {
+  projectCatalogToAdopted,
+  projectFileGraphToObserved,
+  buildArchitectureFindResult,
+  buildArchitectureWorkScope,
+  projectSemanticLinkVerification,
+  projectSemanticLinkToDto,
+  projectSemanticFlowToDto,
+  readWorktreeOverlaySnapshot,
+} from './project-architecture.js';
 import { projectActivityForEpic } from './project-activity.js';
 import { projectDecisionQueue } from './project-decisions.js';
 import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
@@ -93,7 +102,30 @@ export async function handleArchitectureRoute(
       case 'architecture/work-scope': {
         const epics = ctx.listEpicsForWorkspace(ws);
         const loaded = await ctx.loadCatalogSafe(ws);
-        return okReady(buildArchitectureWorkScope(scope, epics, loaded));
+        const overlaySnapshot = await readWorktreeOverlaySnapshot(ctx.workbenchGraph, ws.root);
+        return okReady(
+          buildArchitectureWorkScope(scope, epics, loaded, {
+            overlays: overlaySnapshot.overlays,
+            collisions: overlaySnapshot.collisions,
+            overlayAvailability: overlaySnapshot.availability,
+          }),
+        );
+      }
+
+      case 'architecture/overlays': {
+        // 只读查询当前工作区的活跃 Worktree Overlays 与碰撞检测报告；底层能力缺失时诚实返回 unavailable。
+        const epicId = asStr(input.epicId) || asStr(input.goalId) || asStr(asRec(input.goalRef).goalId) || undefined;
+        const overlaySnapshot = await readWorktreeOverlaySnapshot(
+          ctx.workbenchGraph,
+          ws.root,
+          epicId ? { epicId } : undefined,
+        );
+        return okReady({
+          availability: overlaySnapshot.availability,
+          overlays: overlaySnapshot.overlays,
+          collisions: overlaySnapshot.collisions,
+          detectedAt: overlaySnapshot.detectedAt,
+        });
       }
 
       case 'architecture/change-scope': {

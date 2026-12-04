@@ -3,10 +3,13 @@ import Schema from '@deepseek-ai/schemastery';
 import { PathBoundary } from './path-boundary.js';
 import {
   CodeAnalysisService,
+  type ExternalSymbolCacheStats,
   type ExternalSymbolReferenceSite,
   type ExternalSymbolSummary,
   type FileExternalSymbolsResult,
+  type FileGraphCacheStats,
   type FreshnessMode,
+  type IncrementalFileGraphOptions,
 } from './service.js';
 import {
   createCodeAnalysisTools,
@@ -268,11 +271,14 @@ export {
   type CodeAnalysisServiceOptions,
   type CodeLanguage,
   type CompactSymbolHit,
+  type ExternalSymbolCacheStats,
   type FileAccessEvent,
+  type FileGraphCacheStats,
   type FileGraphOptions,
   type FileGraphResult,
   type FreshnessMode,
   type GitBlobInfo,
+  type IncrementalFileGraphOptions,
   type SymbolOperation,
   type SymbolQueryOptions,
   type SymbolQueryResult,

@@ -31,6 +31,15 @@ import { runGetStaleSummary, runLintKnowledge } from './lint-ops.js';
 import { hasDecodeError, parseMetaJson, repoKeyFor } from './note-helpers.js';
 import { runArchiveNote, runRecordNote, runVerifyNote } from './note-ops.js';
 import { runFind, runLook } from './query-ops.js';
+import {
+  runClearWorktreeOverlay,
+  runDetectOverlayCollisions,
+  runListSharedContractNotes,
+  runListSharedContractsForProjection,
+  runListWorktreeOverlays,
+  runProjectWorktreeOverlay,
+  runPublishSharedContractNote,
+} from './overlay-ops.js';
 import { ReconcileScheduler, type KnowledgeProbeFn } from './reconcile-scheduler.js';
 import { runReconcile } from './reconcile-ops.js';
 import { runCheckSemanticLinks, runListSemanticFlows, runListSemanticLinks } from './semantic-links-ops.js';
@@ -40,9 +49,11 @@ import type { WorkbenchSqlStore } from './schema.js';
 import type {
   ArchiveNoteResult, BootstrapArchitectureOptions, BootstrapArchitectureResult, CompareArchitectureResult,
   DeepenArchitectureOptions, DeepenArchitectureResult, GraphFindResult, GraphLookResult, GraphServiceHost,
-  LoadedArchitectureCatalog, ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult,
-  SemanticFlowRecord, SemanticLinkCheckResult, SemanticLinkRecord, VerifyNoteResult, VerifyState,
-  WorkbenchGraphServiceOptions,
+  LoadedArchitectureCatalog, OverlayCollisionItem, OverlayCollisionKind, OverlayCollisionReport,
+  ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult, SemanticFlowRecord,
+  SemanticLinkCheckResult, SemanticLinkRecord, SharedContractNoteInput, SharedContractNoteRecord,
+  VerifyNoteResult, VerifyState, WorkbenchGraphServiceOptions, WorktreeOverlayInput, WorktreeOverlayRecord,
+  WorktreeOverlaySymbolTouch,
 } from './service-types.js';
 
 export {
@@ -68,6 +79,9 @@ export {
   type KnowledgeScanResult,
   type LoadedArchitectureCatalog,
   type NoteRoutingCard,
+  type OverlayCollisionItem,
+  type OverlayCollisionKind,
+  type OverlayCollisionReport,
   type PendingVerifyReason,
   type ReconcileReport,
   type ReconcileTrigger,
@@ -80,10 +94,15 @@ export {
   type SemanticLinkEndpointInfo,
   type SemanticLinkRecord,
   type SemanticVerificationState,
+  type SharedContractNoteInput,
+  type SharedContractNoteRecord,
   type VerifyNoteResult,
   type VerifyReason,
   type VerifyState,
   type WorkbenchGraphServiceOptions,
+  type WorktreeOverlayInput,
+  type WorktreeOverlayRecord,
+  type WorktreeOverlaySymbolTouch,
 } from './service-types.js';
 
 export class WorkbenchGraphService {
@@ -96,6 +115,8 @@ export class WorkbenchGraphService {
   private readonly scheduler: ReconcileScheduler;
   private readonly knowledgeSources = new Map<string, KnowledgeMemorySource>();
   private readonly knowledgeAnchorsByScope = new Map<string, WorkspaceAnchor>();
+  // 进程内缓存经 PathBoundary 校验过的正式目录快照，供同步碰撞雷达直接复用而绝不裸读磁盘。
+  private readonly verifiedCatalogCache = new Map<string, LoadedArchitectureCatalog>();
   private readonly noteLocks = new Map<string, Promise<void>>();
   private readonly runReconcileBound = (
     workspaceRoot: string,
@@ -232,6 +253,8 @@ export class WorkbenchGraphService {
         }
         return out;
       },
+      listSharedContractsForProjection: (repoKey, lineRef, query): readonly SharedContractNoteRecord[] =>
+        runListSharedContractsForProjection(this.asHost(), repoKey, lineRef, query),
       listKnowledgeSources: () => this.listKnowledgeSources(),
     };
     return createWorkbenchContextProvider(backend, binding);
@@ -361,6 +384,7 @@ export class WorkbenchGraphService {
         runUpsertCleanKnowledgeRow(this.asHost(), realRoot, lineRef, relPath, kind, blobSha, meta, entityId, decodedNote),
       scanKnowledgeFiles: (realRoot, opts, signal) => this.scanKnowledgeFiles(realRoot, opts, signal),
       loadCatalogFromSqlCache: (repoKey, lineRef) => runLoadCatalogFromSqlCache(this.asHost(), repoKey, lineRef),
+      getVerifiedCatalogSnapshot: repoKey => this.verifiedCatalogCache.get(repoKey) ?? null,
       listIndexedNotes: (repoKey, lineRef) => runListIndexedNotes(this.asHost(), repoKey, lineRef),
       listStaleRows: (repoKey, lineRef) => runListStaleRows(this.asHost(), repoKey, lineRef),
       reconcile: (workspaceRoot, opts, signal) => this.reconcile(workspaceRoot, opts, signal),
@@ -372,16 +396,74 @@ export class WorkbenchGraphService {
   }
 
   async reconcile(workspaceRoot: string, opts: { lineRef?: string; trigger?: ReconcileTrigger } = {}, signal?: AbortSignal): Promise<ReconcileReport> {
-    return runReconcile(this.asHost(), workspaceRoot, opts, signal);
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const trigger: ReconcileTrigger = opts.trigger ?? 'manual';
+
+    // 合入工作树分支线（line_merged）时先清理对应 Worktree 叠加层行，磁盘对账查询本身已严格排除虚拟行避免竞态复活。
+    if (trigger === 'line_merged' && opts.lineRef) {
+      runClearWorktreeOverlay(this.asHost(), realRoot, opts.lineRef);
+    }
+
+    const report = await runReconcile(this.asHost(), workspaceRoot, opts, signal);
+    this.verifiedCatalogCache.delete(repoKey);
+    return report;
+  }
+
+  /** 将指定 Worktree 的增量代码图与导出符号变更为 `kind = 'overlay'` 投影至 SQLite（零 LLM Token）。 */
+  async projectWorktreeOverlay(input: WorktreeOverlayInput, signal?: AbortSignal): Promise<WorktreeOverlayRecord> {
+    return runProjectWorktreeOverlay(this.asHost(), input, signal);
+  }
+
+  /** 列出工作区下活跃的 Worktree 叠加层记录。 */
+  listWorktreeOverlays(workspaceRoot: string, filter?: { epicId?: string }): readonly WorktreeOverlayRecord[] {
+    return runListWorktreeOverlays(this.asHost(), workspaceRoot, filter);
+  }
+
+  /** 清理指定 `lineRef` 对应的 Worktree 叠加层记录。 */
+  clearWorktreeOverlay(workspaceRoot: string, lineRef: string): { cleared: number } {
+    return runClearWorktreeOverlay(this.asHost(), workspaceRoot, lineRef);
+  }
+
+  /** 确定性检测活跃 Worktree 叠加层之间的导出符号、边界文件与未声明跨模块边冲突。 */
+  detectOverlayCollisions(workspaceRoot: string, filter?: { epicId?: string }): OverlayCollisionReport {
+    return runDetectOverlayCollisions(this.asHost(), workspaceRoot, filter);
+  }
+
+  /** 发布或更新跨 Worktree 共享契约笔记（仅对非 Reviewer 角色可见）。 */
+  publishSharedContractNote(input: SharedContractNoteInput): SharedContractNoteRecord {
+    return runPublishSharedContractNote(this.asHost(), input);
+  }
+
+  /** 列出工作区下持久化的共享契约笔记。 */
+  listSharedContractNotes(workspaceRoot: string, filter?: { epicId?: string; lineRef?: string }): readonly SharedContractNoteRecord[] {
+    return runListSharedContractNotes(this.asHost(), workspaceRoot, filter);
   }
   async loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog> {
-    return runLoadArchitecture(this.asHost(), workspaceRoot, signal);
+    const res = await runLoadArchitecture(this.asHost(), workspaceRoot, signal);
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    if (res.status === 'missing') {
+      this.verifiedCatalogCache.delete(repoKey);
+    } else {
+      this.verifiedCatalogCache.delete(repoKey);
+      this.verifiedCatalogCache.set(repoKey, res);
+      if (this.verifiedCatalogCache.size > 32) {
+        const oldestKey = this.verifiedCatalogCache.keys().next().value;
+        if (oldestKey !== undefined) this.verifiedCatalogCache.delete(oldestKey);
+      }
+    }
+    return res;
   }
   async writeArchitecture(workspaceRoot: string, arch: ArchitectureFileV1, opts: { lineRef?: string } = {}): Promise<{ path: string; blobSha: string }> {
-    return runWriteArchitecture(this.asHost(), workspaceRoot, arch, opts);
+    const res = await runWriteArchitecture(this.asHost(), workspaceRoot, arch, opts);
+    this.verifiedCatalogCache.delete(repoKeyFor(await realpath(resolve(workspaceRoot))));
+    return res;
   }
   async writeModule(workspaceRoot: string, mod: ModuleFileV1, opts: { lineRef?: string } = {}): Promise<{ path: string; blobSha: string }> {
-    return runWriteModule(this.asHost(), workspaceRoot, mod, opts);
+    const res = await runWriteModule(this.asHost(), workspaceRoot, mod, opts);
+    this.verifiedCatalogCache.delete(repoKeyFor(await realpath(resolve(workspaceRoot))));
+    return res;
   }
   async recordNote(workspaceRoot: string, input: RecordNoteInput, opts: { lineRef?: string } = {}): Promise<RecordNoteResult> {
     return runRecordNote(this.asHost(), workspaceRoot, input, opts);

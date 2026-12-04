@@ -116,6 +116,12 @@ export interface EpicContract {
   moduleId: string;
   summary: string;
   paths?: string[];
+  /** 契约递增版本号（由 `upsertEpicContract` 自动维护）。 */
+  version?: number;
+  /** 契约最近更新时间戳（ISO 8601）。 */
+  updatedAt?: string;
+  /** 契约最近更新者（如 `advisor` / `coordinator`）。 */
+  updatedBy?: string;
 }
 
 export interface CreateEpicInput {
@@ -747,6 +753,71 @@ export class EpicDagService {
         );
 
       return updated;
+    });
+  }
+
+  /**
+   * 新增或更新指定 Epic 的模块接口契约（严格复用 `workbench_epics.contracts_json` 列，零新增表）：
+   * 自动递增契约 `version` 并写入 `updatedAt` / `updatedBy`。
+   */
+  upsertEpicContract(
+    epicId: string,
+    contract: Omit<EpicContract, 'version' | 'updatedAt'> & { version?: number },
+    opts?: { updatedBy?: string },
+  ): EpicRecord {
+    const id = contract.id?.trim();
+    const moduleId = contract.moduleId?.trim();
+    const summary = contract.summary?.trim();
+    if (!id) throw new Error('Contract id must be a non-empty string');
+    if (!moduleId) throw new Error(`Contract "${id}" must have a non-empty moduleId`);
+    if (!summary) throw new Error(`Contract "${id}" must have a non-empty summary`);
+
+    const paths = normalizePathsList(contract.paths);
+    const updatedBy = opts?.updatedBy?.trim() || contract.updatedBy?.trim() || undefined;
+
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) throw new Error(`Epic not found: ${epicId}`);
+      if (existing.status === 'cancelled') {
+        throw new Error(`Cannot update contract on cancelled epic "${epicId}"`);
+      }
+
+      const idx = existing.contracts.findIndex(c => c.id === id);
+      const prev = idx >= 0 ? existing.contracts[idx] : undefined;
+      // 已有无版本号契约视为基线 v1，首次更新递增至 v2；全新契约从 v1 起步。
+      const prevVersion = prev ? (prev.version ?? 1) : 0;
+      const nextVersion =
+        typeof contract.version === 'number' && Number.isFinite(contract.version) && contract.version > prevVersion
+          ? Math.floor(contract.version)
+          : prevVersion + 1;
+      const now = new Date().toISOString();
+
+      const nextContract: EpicContract = {
+        id,
+        moduleId,
+        summary,
+        ...(paths ? { paths } : {}),
+        version: nextVersion,
+        updatedAt: now,
+        ...(updatedBy !== undefined ? { updatedBy } : {}),
+      };
+
+      const nextContracts = [...existing.contracts];
+      if (idx >= 0) {
+        nextContracts[idx] = nextContract;
+      } else {
+        nextContracts.push(nextContract);
+      }
+
+      this.store.db
+        .prepare('UPDATE workbench_epics SET contracts_json = ?, updated_at = ? WHERE id = ?')
+        .run(JSON.stringify(nextContracts), now, epicId);
+
+      return {
+        ...existing,
+        contracts: nextContracts,
+        updatedAt: now,
+      };
     });
   }
 

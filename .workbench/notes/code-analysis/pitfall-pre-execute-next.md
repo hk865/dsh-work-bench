@@ -9,7 +9,7 @@
     "packages/quality-gate/src/index.ts"
   ],
   "basisHashes": {
-    "packages/code-analysis/src/index.ts": "0fc78ab338f782aaa9fbbfd25eff13fe34d8dc1f",
+    "packages/code-analysis/src/index.ts": "0ad4326ce4a94bf84fafcc144ac20a4b3d8e621d",
     "packages/quality-gate/src/index.ts": "fc35445c0dfbd6a9b5006b44dd9d885d10184aef"
   },
   "conclusion": "在 tools/pre-execute waterfall 中任意缓存预热分支漏调 next() 会静默吞掉返回值 undefined，并阻断下游 quality-gate PR 拦截。",
@@ -17,7 +17,7 @@
   "kind": "pitfall",
   "topic": "Cordis tools/pre-execute 监听必须全分支显式调用 next()",
   "trustState": "verified",
-  "updatedAt": "2026-12-04T13:18:34.785Z",
+  "updatedAt": "2026-12-04T17:50:58.934Z",
   "updatedBy": "scribe"
 }
 ---
