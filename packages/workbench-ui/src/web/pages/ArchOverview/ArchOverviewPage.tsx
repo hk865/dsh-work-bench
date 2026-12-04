@@ -100,7 +100,13 @@ export function ArchOverviewPage() {
     const words = s.q.trim();
     if (words === '') { setNeedle(''); return undefined; }
     const timer = setTimeout(() => setNeedle(words), SEARCH_PAUSE_MS);
-    return () => clearTimeout(timer);
+    const openArchFile = useCallback((filePath: string) => {
+    if (!ctx || !nav) return;
+    const hit = Object.values(ctx.map.repo.byId).find((node) => node.kind === 'file' && node.path === filePath);
+    if (hit) nav.show(hit.id)();
+  }, [ctx, nav]);
+
+  return () => clearTimeout(timer);
   }, [s.q]);
   /* the selected file or module reads its note */
   const nextAnchor = ready ? anchorOf(ready.map, s.asel) : null;
@@ -218,6 +224,12 @@ export function ArchOverviewPage() {
       go: () => set((p) => ({ semOn: !p.semOn, semPick: null, semPair: null, semFlow: null, semHover: null, semError: '', semBusy: null })) },
     { label: '图例', on: s.legend, title: undefined, go: () => set((p) => ({ legend: !p.legend })) },
   ];
+  const openArchFile = useCallback((filePath: string) => {
+    if (!ctx || !nav) return;
+    const hit = Object.values(ctx.map.repo.byId).find((node) => node.kind === 'file' && node.path === filePath);
+    if (hit) nav.show(hit.id)();
+  }, [ctx, nav]);
+
   return (
     <div className={'kit ov' + (theme === 'light' ? ' t-light' : '')} data-page="architecture">
       <PageBar variant="ov" back={mainHref} title="完整架构图" sub={goalText}>
@@ -237,7 +249,7 @@ export function ArchOverviewPage() {
         <ArchCanvas view={view} blank={blank} explore={explore} commits={commits} unhover={() => set({ hover: null })} unhoverE={() => set({ hoverE: null })}
           onView={(v) => set((p) => (v === 'sem' ? { view: 'sem', hover: null, hoverE: null, asel: p.asel && ready?.map.repo.dirById[p.asel] ? null : p.asel }
             : { view: 'dir', hover: null, hoverE: null }))} />
-        <ArchSide view={view} commit={commit} mainHref={mainHref} semReload={semReload} pick={sidePickOf(s)} />
+        <ArchSide view={view} commit={commit} mainHref={mainHref} semReload={semReload} scope={reads.scope?.scope ?? null} onOpenFile={openArchFile} pick={sidePickOf(s)} />
       </div>
     </div>
   );

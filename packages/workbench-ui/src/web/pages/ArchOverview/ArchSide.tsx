@@ -7,11 +7,13 @@
  */
 import { Fragment, type ReactNode } from 'react';
 import { Link } from 'react-router';
+import type { CoreScope } from '../../../contracts/host-http.js';
 import { Button } from '../../components/Button/index.js';
 import { ConfirmCard, type ConfirmFocus } from '../../components/ConfirmCard/index.js';
 import { Icon } from '../../components/Icon/index.js';
 import { MapSide } from '../../components/MapFrame/index.js';
 import { MapSearchResults } from '../../components/MapSearch/index.js';
+import { FileExternalSymbolsPart } from '../../components/NodeDetail/FileExternalSymbols.js';
 import type { DetailView } from './facts.js';
 import type { SemDetail, SemPanel, SemRow } from './semantic.js';
 import type { ArchView } from './view.js';
@@ -21,6 +23,8 @@ export type CommitBox = {
 };
 export type SideProps = {
   view: ArchView | null; commit: CommitBox | null; mainHref: string; semReload(): void;
+  scope?: CoreScope | null | undefined;
+  onOpenFile?: ((path: string) => void) | undefined;
   /** The person's last move the side shows (`MapSide`): a new one opens a folded side. */
   pick: string | null;
 };
@@ -97,7 +101,11 @@ function SemPanelView({ p, reload }: { p: SemPanel; reload(): void }) {
   );
 }
 
-function NodeDetailView({ d, mainHref }: { d: DetailView; mainHref: string }) {
+function NodeDetailView({
+  d, mainHref, scope, onOpenFile,
+}: {
+  d: DetailView; mainHref: string; scope?: CoreScope | null | undefined; onOpenFile?: ((path: string) => void) | undefined;
+}) {
   return (
     <section className="detail is-page" aria-label="节点详情">
       <div className="d-head">
@@ -131,6 +139,7 @@ function NodeDetailView({ d, mainHref }: { d: DetailView; mainHref: string }) {
           </Fragment>
         ))}</div></dd>
       </dl>
+      {d.filePath ? <FileExternalSymbolsPart scope={scope ?? null} filePath={d.filePath} onOpenFile={onOpenFile} /> : null}
       <div className="d-acts">{acts(d.acts, false)}<Link className="btn-text" to={mainHref}>在工作台里看</Link></div>
       {d.deepenState ? <p className="d-state">{d.deepenState}</p> : null}
       {d.deepenFailed ? <p className="d-state"><span className="tx-failed">{d.deepenFailed}</span></p> : null}
@@ -141,7 +150,7 @@ function NodeDetailView({ d, mainHref }: { d: DetailView; mainHref: string }) {
 /** The side's width before a drag, 13px px: 360, or 280 in a pane of 896 or less (`MapSide` writes it; the CSS clamps). */
 const sideOf = (pane: number) => (pane <= 896 ? 280 : 360);
 
-export function ArchSide({ view: v, commit, mainHref, semReload, pick }: SideProps) {
+export function ArchSide({ view: v, commit, mainHref, semReload, scope, onOpenFile, pick }: SideProps) {
   const semDet = v?.sem.detail ?? null; const det = v?.det ?? null;
   const intro = v?.intro ?? { name: '', count: '', lines: [] };
   return (
@@ -159,7 +168,7 @@ export function ArchSide({ view: v, commit, mainHref, semReload, pick }: SidePro
       <MapSearchResults rows={(v?.qlist ?? []).map((h, i) => ({ key: String(i), sq: h.sq, name: h.name, path: h.path, onGo: h.go }))} more={v?.qMore ?? ''} />
       {semDet ? <SemDetailView d={semDet} reload={semReload} /> : null}
       {v?.sem.panel ? <SemPanelView p={v.sem.panel} reload={semReload} /> : null}
-      {det ? <NodeDetailView d={det} mainHref={mainHref} /> : null}
+      {det ? <NodeDetailView d={det} mainHref={mainHref} scope={scope} onOpenFile={onOpenFile} /> : null}
       {!det && !semDet ? (
         <div className="ov-intro">
           <p className="ov-intro-t">{intro.name}</p>

@@ -770,5 +770,19 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     });
     expect(summaryDetail.value!.notes.status).toBe('available');
     expect(summaryDetail.value!.notes.items.length).toBeGreaterThanOrEqual(1);
+
+    // 4. 验证 files/external-symbols 返回被外部引用的导出符号（computeScore 被 src/api/handler.ts 引用）
+    const extSym = await callPost<{
+      status: string;
+      totalExports: number;
+      importerCount: number;
+      symbols: Array<{ name: string; refCount: number; referencedBy: Array<{ path: string; line: number }> }>;
+    }>('files/external-symbols', { path: 'src/core/engine.ts' });
+    expect(extSym.status).toBe('ready');
+    expect(extSym.value!.status).toBe('ready');
+    expect(extSym.value!.importerCount).toBeGreaterThanOrEqual(1);
+    const computeSym = extSym.value!.symbols.find((s) => s.name === 'computeScore');
+    expect(computeSym).toBeTruthy();
+    expect(computeSym!.referencedBy.some((r) => r.path === 'src/api/handler.ts')).toBe(true);
   });
 });

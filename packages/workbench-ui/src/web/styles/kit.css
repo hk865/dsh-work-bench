@@ -486,6 +486,18 @@ button.lg-row:hover { color: var(--text); }
 .d-part > summary .num { color: var(--text-3); font-variant-numeric: tabular-nums; }
 .d-part:not([open]) > summary .ico { transform: rotate(-90deg); }
 .d-part[open] > summary { margin-bottom: 0.5rem; }
+.ext-sym-wrap { display: flex; flex-direction: column; gap: 0.375rem; }
+.ext-sym-note { margin: 0; font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); }
+.ext-sym-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.375rem; }
+.ext-sym-item { display: flex; flex-direction: column; gap: 0.125rem; padding: 0.375rem 0.5rem; border-radius: 0.375rem; background: var(--hover); }
+.ext-sym-top { display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
+.ext-sym-kind { flex: none; font-size: 0.6875rem; line-height: 1rem; padding: 0 0.25rem; border-radius: 0.1875rem; background: var(--side); color: var(--text-3); font-family: var(--font-mono); }
+.ext-sym-name { min-width: 0; font-size: 0.75rem; font-weight: 500; color: var(--text-strong); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ext-sym-meta { margin-left: auto; flex: none; font-size: 0.6875rem; color: var(--text-3); font-family: var(--font-mono); }
+.ext-sym-sig { font-size: 0.6875rem; line-height: 1rem; color: var(--text-3); font-family: var(--font-mono); }
+.ext-sym-refs { display: flex; flex-wrap: wrap; gap: 0.25rem 0.5rem; margin-top: 0.125rem; }
+.ext-sym-ref { font-size: 0.6875rem; line-height: 1rem; color: var(--text-2); font-family: var(--font-mono); padding: 0; }
+.ext-sym-ref.is-link:hover { color: var(--text-strong); text-decoration: underline; }
 .d-pinned { font-size: 0.75rem; color: var(--text-3); flex: none; }
 .d-head .btn { margin-left: auto; }
 .d-state { font-size: 0.75rem; line-height: 1.125rem; color: var(--text-3); margin-top: -0.375rem; }

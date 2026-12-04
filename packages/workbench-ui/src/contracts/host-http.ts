@@ -310,6 +310,7 @@ export type CoreRouteSuffix =
   | 'files/save'
   | 'files/compare'
   | 'files/uncommitted'
+  | 'files/external-symbols'
   | 'commands/start'
   | 'commands/read'
   | 'commands/stop'

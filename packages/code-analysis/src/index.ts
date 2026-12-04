@@ -1,7 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import { PathBoundary } from './path-boundary.js';
-import { CodeAnalysisService, type FreshnessMode } from './service.js';
+import {
+  CodeAnalysisService,
+  type ExternalSymbolReferenceSite,
+  type ExternalSymbolSummary,
+  type FileExternalSymbolsResult,
+  type FreshnessMode,
+} from './service.js';
 import {
   createCodeAnalysisTools,
   type DshAgentLike,
@@ -217,6 +223,11 @@ export {
   type WorkingSetCodeIndexOptions,
 } from './workspace/working-set-index.js';
 export { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
+export type {
+  ExternalSymbolReferenceSite,
+  ExternalSymbolSummary,
+  FileExternalSymbolsResult,
+};
 export type { ProjectFileGraphNodeV1, ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
 export type {
   DuplicateCandidateV1,

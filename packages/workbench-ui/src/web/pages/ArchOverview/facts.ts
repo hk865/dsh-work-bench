@@ -162,7 +162,9 @@ export type DetailGroup = { k: string; items: DetailItem[]; spans: Array<{ sq: s
 export type DetailView = {
   isEdge: boolean; sq: string | null; name: string; tx: string; word: string; why: string;
   crumbs: Array<{ name: string; current: boolean; go(): void }>; agent: string; sem: string; rel: DetailGroup[];
-  acts: Array<{ label: string; off: boolean; go(): void }>; deepenState: string | null; deepenFailed: string | null; close(): void;
+  acts: Array<{ label: string; off: boolean; go(): void }>; deepenState: string | null; deepenFailed: string | null;
+  filePath?: string | null | undefined;
+  close(): void;
 };
 
 const grp = (k: string, o: Partial<DetailGroup> = {}): DetailGroup => ({ k, items: [], spans: [], files: [], text: null, ...o });
@@ -228,7 +230,9 @@ export function nodeDetail(c: Ctx, nav: Nav, id: string, lid: string, deepen: { 
     tx: isGroup ? 'tx-plain' : 'tx-' + n.st, word: isGroup ? countLine(c, n) : n.st === 'none' ? changeText(c, n, false) : words(c)[n.st] ?? '',
     why: !isGroup && n.tasks.length ? '：' + joined([n.tasks.length + ' 个任务计划改它', changeText(c, n, false)]) : '',
     crumbs, agent: ownerOf(c, id), sem: semOf(c, n), rel, acts,
-    deepenState: row && row.deepening ? '正在再深一层。' : null, deepenFailed: error !== '' ? error : null, close: close(nav) };
+    deepenState: row && row.deepening ? '正在再深一层。' : null, deepenFailed: error !== '' ? error : null,
+    filePath: n.kind === 'file' ? n.path : null,
+    close: close(nav) };
 }
 
 /** A folder of the comparison overlay (WorkGraph · 按文件夹观测). */

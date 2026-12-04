@@ -1064,4 +1064,81 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       await rm(tmpRepo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('listFileExternalSymbols 仅返回被外部文件实际引用的公开导出符号并过滤内部与未引用项', async () => {
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-m1-extsym-'));
+    const svc = new CodeAnalysisService({ resolveCodeIndexStore: () => undefined });
+    try {
+      await runGit(tmpRepo, ['init']);
+      await runGit(tmpRepo, ['config', 'user.name', 'Test User']);
+      await runGit(tmpRepo, ['config', 'user.email', 'test@example.com']);
+      await mkdir(join(tmpRepo, 'src/core'), { recursive: true });
+      await mkdir(join(tmpRepo, 'src/api'), { recursive: true });
+      await writeFile(join(tmpRepo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'NodeNext' } }), 'utf8');
+
+      await writeFile(
+        join(tmpRepo, 'src/core/math.ts'),
+        [
+          'function privateHelper(n: number): number {',
+          '  return n + 1;',
+          '}',
+          'export function usedAdd(a: number, b: number): number {',
+          '  return privateHelper(a) + b;',
+          '}',
+          'export function unusedExport(x: number): number {',
+          '  return x * 2;',
+          '}',
+          'export const USED_FACTOR = 10;',
+          'export interface MathConfig {',
+          '  precision: number;',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(tmpRepo, 'src/api/routeA.ts'),
+        [
+          "import { usedAdd, type MathConfig } from '../core/math.js';",
+          'export function handleA(cfg: MathConfig) {',
+          '  return usedAdd(cfg.precision, 2);',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(tmpRepo, 'src/api/routeB.ts'),
+        [
+          "import * as mathMod from '../core/math.js';",
+          'export function handleB() {',
+          '  return mathMod.usedAdd(1, 2) + mathMod.USED_FACTOR;',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      await runGit(tmpRepo, ['add', '.']);
+      await runGit(tmpRepo, ['commit', '-m', 'extsym fixtures']);
+
+      const res = await svc.listFileExternalSymbols(tmpRepo, 'src/core/math.ts');
+      expect(res.status).toBe('ready');
+      expect(res.language).toBe('typescript');
+      expect(res.importerCount).toBe(2);
+      expect(res.totalExports).toBe(4);
+      expect(res.unreferencedExportCount).toBe(1);
+
+      const names = res.symbols.map(s => s.name);
+      expect(names).toEqual(['usedAdd', 'USED_FACTOR', 'MathConfig']);
+      expect(names).not.toContain('unusedExport');
+      expect(names).not.toContain('privateHelper');
+
+      const addSym = res.symbols.find(s => s.name === 'usedAdd');
+      expect(addSym?.startLine).toBe(4);
+      expect(addSym?.endLine).toBe(6);
+      expect(addSym?.refCount).toBe(2);
+      expect(addSym?.referencedBy.some(r => r.path === 'src/api/routeA.ts')).toBe(true);
+      expect(addSym?.referencedBy.some(r => r.path === 'src/api/routeB.ts' && r.line === 3)).toBe(true);
+    } finally {
+      await svc.close();
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

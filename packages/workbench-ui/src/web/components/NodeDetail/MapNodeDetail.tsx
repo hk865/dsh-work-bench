@@ -9,6 +9,7 @@ import { crumbsOf, type MapTree } from '../../maps/tree.js';
 import { auxChangedRowsOf, auxFileListOf, auxTaskDetailOf, type GoalsTaskNode } from '../../view-model/aux-panel.js';
 import type { MapLook, MapPin } from '../MapThumb/map-card.js';
 import { detailFileOf, NodeDetail, type NodeDetailAct, type NodeDetailProps } from './NodeDetail.js';
+import { FileExternalSymbolsBody, useFileExternalSymbols } from './FileExternalSymbols.js';
 import { archTreeDetail, taskTreeDetail, withReadDetail, type DetailBase, type DetailOn } from './node-views.js';
 import { useNodeDetail } from './read.js';
 
@@ -68,11 +69,14 @@ export function MapNodeDetail(p: MapNodeDetailProps) {
   const n = tree?.byId.get(p.id);
   const reads = p.kind === 'task' && p.map?.selected === true && n?.kind === 'task' && p.goal !== null;
   const read = useNodeDetail(p.page, p.scope, p.goal?.id ?? null, reads ? p.goal?.graph : null, reads ? p.id : null, n?.st ?? '');
+  const path = ((n?.source as { path?: string } | undefined)?.path ?? '').trim();
+  const isArchFile = p.kind === 'arch' && n?.kind === 'file' && path !== '';
+  const extSymQ = useFileExternalSymbols(isArchFile ? p.scope : null, isArchFile ? path : null);
   if (tree === null || tree === undefined || n === undefined) return null;
   const look = p.goal?.look ?? { st: 'pending', word: '状态未读' };
   const on: DetailOn = {
     select: p.on.select, relOver: p.on.relOver,
-    file: (path) => detailFileOf(path, files.listing, files.changed.has(path), { file: p.on.openFile, dir: p.on.openDir, diff: p.on.openDiff }),
+    file: (filePath) => detailFileOf(filePath, files.listing, files.changed.has(filePath), { file: p.on.openFile, dir: p.on.openDir, diff: p.on.openDiff }),
   };
   let base = p.kind === 'task' ? taskTreeDetail(tree, p.id, look, on) : archTreeDetail(tree, p.tasks, p.id, on);
   if (base === null) return null;
@@ -85,8 +89,7 @@ export function MapNodeDetail(p: MapNodeDetailProps) {
   const map = p.map;
   const pinned = map !== null && map.pins.some((x) => x.kind === p.kind && x.id === p.id);
   const acts: NodeDetailAct[] = [...(p.lead?.(base) ?? [])];
-  const path = (n.source as { path?: string }).path ?? '';
-  if (p.kind === 'arch' && n.kind === 'file' && files.listing?.files.has(path)) acts.push({ label: '打开文件', onGo: () => p.on.openFile(path) });
+  if (isArchFile && files.listing?.files.has(path)) acts.push({ label: '打开文件', onGo: () => p.on.openFile(path) });
   if (map !== null) {
     if (group && p.id !== map.root) acts.push({ label: '进入这一层', onGo: () => p.on.enter(p.kind, p.id) });
     acts.push({ label: '新标签打开', onGo: () => p.on.tab(p.kind, p.id, n.name) });
@@ -97,6 +100,22 @@ export function MapNodeDetail(p: MapNodeDetailProps) {
     const sq = m.kids.length > 0 ? (p.kind === 'task' ? taskSquare(m, 'collapsed', look.st) : archSquare(m, 'collapsed')) : sqClassOf(m.st);
     return { name: m.name, sq: 'sq z8 ' + sq, onGo: () => p.on.select(p.kind, x.id) };
   });
-  return <NodeDetail {...det} acts={acts} pins={pins} pinned={pinned} page={map === null} onClose={map === null ? undefined : p.on.close} fold={p.fold}
+  const extSections = isArchFile
+    ? [
+        {
+          title: '被外部引用的符号',
+          count: extSymQ.data?.symbols.length ?? 0,
+          body: (
+            <FileExternalSymbolsBody
+              data={extSymQ.data}
+              loading={extSymQ.isLoading}
+              error={extSymQ.error}
+              onOpenFile={p.on.openFile}
+            />
+          ),
+        },
+      ]
+    : undefined;
+  return <NodeDetail {...det} sections={extSections} acts={acts} pins={pins} pinned={pinned} page={map === null} onClose={map === null ? undefined : p.on.close} fold={p.fold}
     goalText={n.kind === 'goal' ? p.goal?.objective : undefined} />;
 }

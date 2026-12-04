@@ -2395,6 +2395,37 @@ export class WorkbenchHostAdapter {
         return okReady(result);
       }
 
+      case 'files/external-symbols': {
+        const relPath = asStr(input.path).trim();
+        if (!relPath) {
+          return okReady({
+            status: 'not_found',
+            path: '',
+            language: 'unknown',
+            totalExports: 0,
+            importerCount: 0,
+            unreferencedExportCount: 0,
+            symbols: [],
+          });
+        }
+        if (!this.codeAnalysis) {
+          return okReady({
+            status: 'unsupported',
+            path: relPath,
+            language: 'unknown',
+            totalExports: 0,
+            importerCount: 0,
+            unreferencedExportCount: 0,
+            symbols: [],
+          });
+        }
+        const cached = await this.getOrCaptureFileGraph(ws);
+        const result = await this.codeAnalysis.listFileExternalSymbols(ws.root, relPath, {
+          ...(cached ? { fileGraph: cached.graph } : {}),
+        });
+        return okReady(result);
+      }
+
       case 'commands/read': {
         const cmdId = asStr(input.commandId);
         const found = cmdId ? this.commands.get(cmdId) : [...this.commands.values()].at(-1);

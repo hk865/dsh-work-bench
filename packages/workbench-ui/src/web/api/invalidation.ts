@@ -24,7 +24,7 @@ const TABLE: ReadonlyArray<readonly [routes: readonly string[], kinds: readonly 
     'architecture/proposal-batch-files', 'architecture/semantic-links', 'architecture/semantic-flows', 'notes/list',
     'knowledge/status', 'knowledge/problems', 'knowledge/recovery-items'], ['architecture', 'project', 'other']],
   [['architecture/change-scope', 'architecture/work-scope'], ['architecture', 'tasks', 'executions', 'sessions', 'other']],
-  [['files/list', 'files/read', 'files/uncommitted'], ['executions', 'tasks', 'other']],
+  [['files/list', 'files/read', 'files/uncommitted', 'files/external-symbols'], ['architecture', 'executions', 'tasks', 'other']],
   [['messages/body'], ['messages']],
   [['messages/read', 'messages/view'], ['messages', 'sessions', 'queries']],
   [['queries/read', 'queries/answer'], ['queries']],
