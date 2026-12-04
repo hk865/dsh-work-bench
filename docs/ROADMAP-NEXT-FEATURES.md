@@ -1,0 +1,174 @@
+# `dsh-workbench` 下一阶段演进路线图与 Swarm 协作设计（Next-Phase Roadmap）
+
+> 基线分支：`main`（commit `9991b1b`）  
+> 核心约束：**SQLite 严格维持 6 张表（`schema v3`）**；**严禁修改 `refs/` 目录源码**；**所有新增 TypeScript 代码与测试使用中文注释**；**所有 Node/pnpm 验证命令使用 Node 24（含 `node:sqlite`）**。
+
+---
+
+## 0. 全局架构原则：确定性代码层 vs LLM Agent 层
+
+经过 M1–M5 的落地与三路审查回归验证，`dsh-workbench` 确立如下分层红线，后续 4 个特性分支均严格遵守：
+
+| 层次 | 承担主体 | 负责能力 | 禁止事项 |
+| :--- | :--- | :--- | :--- |
+| **确定性基础设施层** | TypeScript 服务 + Git / SQLite / Tree Probe | 零 Token 状态观测（`captureWorktreeTreeOid`、隔离临时对象库 diff-tree）、文件/导入拓扑图捕获、符号与声明签名提取、Worktree 隔离与冲突保护、严格 6 表存储、测试/构建/不变量门禁、Reviewer `.workbench/` 盲审隔离 | **严禁**编写脆弱的 shell 命令文本语法解析器；**严禁**在确定性层臆断语义是否失效 |
+| **模型推理层（Agent）** | Secretary / Advisor / Scribe / Worker / Reviewer | 语义笔记失效与改写判定、架构分层（1→2 层子模块与职责摘要）、跨 Worktree 接口变更的协同决策与定向纠偏、Eval 轨迹向可复用 Skill 规程的提炼 | **严禁**无节制全仓扫描与轮询唤醒；仅以紧凑事实卡/批次输入驱动按需介入 |
+
+### 既有 SQLite Schema（6 张逻辑表，红线不可突破）
+1. `workbench_knowledge_files` — `UNIQUE (repo_key, line_ref, path)`（多分支/多 worktree 叠加层复用 `line_ref`，**不增表**）
+2. `workbench_notes_fts` — FTS5（`trigram` 分词）
+3. `workbench_arch_snapshots` — 架构与 Formal Diff 快照
+4. `workbench_epics` — Epic DAG、阶段与契约（含 `contracts_json`）
+5. `workbench_gate_runs` — 门禁验证链与权威 `evidence_json`（含 `unknownCallReview`）
+6. `workbench_code_files` — 静态符号/导入导出事实缓存
+
+---
+
+## 1. 特性分支规划与开发顺序
+
+按依赖关系建议依次或契约先行并行推进以下 4 条 `<type>/<topic>` 分支：
+
+1. `feat/worktree-arch-overlay` — **1 Base + N Worktree 架构叠加层与事件驱动语义协作**
+2. `feat/scribe-semantic-invalidation` — **符号指纹 + 1-hop 传播与 Scribe 语义失效批处理**
+3. `feat/dsh-host-e2e` — **真实 DSH Host（`dsh` CLI + `cordis.patch.yml`）端到端集成测试**
+4. `feat/memory-knowledge-integration` — **`KnowledgeMemorySource` 记忆融合、周期反思与 Eval-to-Skill 闭环**
+
+---
+
+## 2. Branch 1：`feat/worktree-arch-overlay`
+
+### 2.1 目标与核心问题
+多 Worker 在各自独立的 `git worktree`（`wb/<id>`）内并发修改代码时：
+- **禁止**让多个并发写 Worker 共享同一个物理工作区（否则会破坏编译、单测、Git 暂存与回滚原子性）。
+- **必须**解决信息孤岛冲突：A Worker 在 Worktree-A 修改公共导出签名或架构边界时，B Worker 在 Worktree-B 如何零轮询地感知并避免无用功或语义冲突。
+
+### 2.2 架构设计：1 Base + N Overlays + 共享契约笔记
+1. **数据落点（零新表）**：
+   - **Base 层**：主工作线（`line_ref = 'HEAD'` 或主分支名）保存在 `workbench_knowledge_files` 与 `.workbench/architecture.json` + `.workbench/modules/*.json`。
+   - **Overlay 层**：每个活跃 Worktree（`lineRef = 'wb/<epicPrefix>-<nodeId>'`）的增量符号变化、临时接口变更与状态摘要通过既有 `line_ref` 维度写入 `workbench_knowledge_files`（或进程内只读叠加投影），**不直接污染主工作线 `.workbench/` 文件**；在 `handleNodeOutcome` 合并主干后随 `reconcile(..., { trigger: 'line_merged' })` 清理 Overlay 视图并将沉淀笔记归入主线。
+2. **零 Token 跨 Worktree 碰撞雷达**：
+   - 基于 `CodeAnalysisService.captureFileGraph` 与 `listFileExternalSymbols`，对比各活跃 Worktree 的已改文件路径、修改到的被外部引用导出符号（exported symbols）及 `claimPaths` 归属模块。
+   - **确定性雷达事件**（不消耗模型 Token）：当检测到两个并发 Worktree 修改同一导出符号、同一接口边界文件或存在未声明跨模块边时，触发 `OverlayCollisionEvent`。
+3. **两类知识分层与事件驱动 Advisor 唤醒**：
+   - **共享契约笔记（Contract Notes，实时共享）**：`kind: 'contract'` / `note_record` 挂在 `workbench_epics.contracts_json` 或当前 Epic `line_ref`，通过 `RoleContextProvider` 实时投影到同一 Epic 下所有并发 Worker（不含 Reviewer），实现**代码物理隔离 + 语义契约共享**。
+   - **沉淀/经验笔记（结算入主线）**：节点完成并合入主分支后随目标代码一同进入主线 `.workbench/notes/`。
+   - **事件驱动 Advisor 介入（严禁轮询）**：仅在碰撞雷达触发 `boundary_changed` / `contract_changed` / `worktree_merge_conflict` 时唤醒 Advisor，并由 Advisor 调用既有 `interveneSafepoint` 对受影响的同级 Worker 定向注入 steer 指令。
+
+### 2.3 核心接口与涉及文件
+- `packages/workbench-graph/src/`：
+  - 新增 `overlay-ops.ts`（或扩展 `architecture-ops.ts`、`context-projection.ts`）：`projectWorktreeOverlay`、`detectOverlayCollisions`、`publishSharedContractNote`。
+  - `service.ts`：暴露 Overlay 查询与清理方法；扩展 `ContextSlice` 支持 `shared_contracts`（仅非 Reviewer 角色切片）。
+- `packages/roles-epic/src/`：
+  - `dispatcher.ts`：在 `dispatchRunnable` 与 `handleNodeOutcome` 间挂接 Worktree 碰撞雷达检查与 `OverlayCollisionEvent` 广播，连接冲突时触发 Advisor 边界协调。
+  - `epic-service.ts`：维护 `workbench_epics.contracts_json` 读写与版本递进。
+- `packages/workbench-ui/src/`：
+  - `adapter/project-architecture.ts`、`adapter/routes-architecture.ts`：在 `/workbench/architecture` 与 `goals/overlap-gates` 返回活跃 Worktree Overlay 叠加高亮与碰撞提示。
+
+### 2.4 并行 Swarm Worker 切片建议
+- **Worker-A（Graph Overlay + 共享契约投影）**：负责 `packages/workbench-graph/src/overlay-ops.ts`、`context-projection.ts`、`service.ts` 及对应单测。
+- **Worker-B（Dispatcher 碰撞雷达与合并调度联动）**：负责 `packages/roles-epic/src/dispatcher.ts`、`epic-service.ts`、`worktree-manager.ts` 扩展及测试（遵循与 Worker-A 事先锁定的接口签名）。
+- **Worker-C（UI Adapter Overlay 视图聚合）**：负责 `packages/workbench-ui/src/adapter/project-architecture.ts`、`routes-architecture.ts`、`routes-goals-tasks.ts`。
+- **Reviewer / Verifier（只读隔离审查与全量回归）**：核查 6 表红线、Reviewer 隔离零泄露与并发碰撞复现用例。
+
+### 2.5 验收标准
+- 两个并发 Worktree 修改同一外部被引用导出符号时，确定性碰撞雷达 **100% 检出**并触发一次 `OverlayCollisionEvent`（非定时轮询）；Advisor 经 `interveneSafepoint` 仅向受影响 Worker 发送纠偏消息。
+- 合并完成后，`wb/<id>` 的 Overlay 临时键被清理且无残留污染 `main` `.workbench/`；Reviewer 访问 `RoleContextProvider` / `graph_look` 依旧被完全阻断。
+
+---
+
+## 3. Branch 2：`feat/scribe-semantic-invalidation`
+
+### 3.1 目标与核心问题
+当前 M2 知识漂移检测（`reconcile-ops.ts`）以整文件 `blobSha` 对比作为唯一依据：
+- 修改源码中一个注释或函数体内部两行不涉及导出签名的实现，也会将引用该文件的笔记全部标记为 `needs_verification`（假阳性漂移）。
+- 哪些笔记真正语义过期、哪些需要改写结论或归档，无法通过正则硬编码可靠判断，必须由 **Scribe Agent** 基于紧凑证据作出裁定。
+
+### 3.2 架构设计：符号指纹预筛 + 1-hop 传播 + Scribe 紧凑批裁定
+1. **第一阶段（确定性预筛 — 零 LLM Token）**：
+   - **符号/声明指纹（Symbol Digest）**：利用 `CodeAnalysisService.querySymbols` / `listFileExternalSymbols` 对笔记 `anchor` 与 `basisPaths` 提取声明级摘要（符号名、kind、一行签名、起止行哈希/AST 结构指纹）缓存入 `workbench_code_files.facts_json` 或笔记 `meta_json`。
+   - 若文件 `blobSha` 变化但相关声明签名集合完全一致，降级记录为轻量 `impl_only_changed`（可选静默刷新基线或低优先级），避免误报阻塞。
+   - **1-hop Import 传播**：当被依赖文件（exporter）的导出符号签名发生破坏性变更时，沿 `ProjectFileGraphV1` 仅向前/向后传播 **1 跳** 找出潜在受波及的相邻模块笔记作为**疑似漂移候选（Suspect Notes）**。
+2. **第二阶段（LLM 语义判定 — Scribe 批处理）**：
+   - **触发时机**：节点结算（`node_settled`）、工作区空闲窗口（`reconcileOnIdle`）或 Pre-PR 门禁前置核验。
+   - **紧凑上下文拼装**：按单次 `<= 16 KiB` 预算组装 `{ changedDiffSummary, symbolSignatureDelta, suspectNotes[] }` 批次，交由 Scribe Agent（使用既有 `note_record`、`graph_maintain(verify_note | archive_note)` 工具）逐条判定：
+     - 结论仍成立 → `verify_note` 刷新基线；
+     - 契约/行为变化 → `note_record` 改写并建立 `supersedes` 链路；
+     - 符号或职责已消亡 → `archive_note`。
+
+### 3.3 核心接口与涉及文件
+- `packages/code-analysis/src/`：`symbol-query.ts` / `external-symbols.ts` 补充导出声明指纹生成函数 `computeSymbolSignatureMap`。
+- `packages/workbench-graph/src/`: `reconcile-ops.ts`、`note-helpers.ts`、`lint-ops.ts` 升级漂移判定与 1-hop 疑似筛选，新增 `buildScribeInvalidationBatch(workspaceRoot, opts)`。
+- `packages/roles-epic/src/`: `role-skills.ts`（更新 Scribe 规程引导批处理判定）与 `dispatcher.ts`（在 `node_settled` 时按需触发紧凑批裁定请求）。
+
+### 3.4 并行 Swarm Worker 切片建议
+- **Worker-A（CodeAnalysis 符号指纹计算）**：`packages/code-analysis/src/` 添加 TS/Python 声明级签名稳定哈希与单测。
+- **Worker-B（Graph 1-hop 传播与疑似批次组装）**：`packages/workbench-graph/src/reconcile-ops.ts`、`lint-ops.ts`、`note-helpers.ts`。
+- **Worker-C（Scribe 工具/上下文与 Dispatcher 结算触发）**：`packages/roles-epic/src/` + `packages/workbench-ui/src/adapter/project-decisions.ts` 展示疑似批次来源。
+
+### 3.5 验收标准
+- 仅修改内部实现或注释（未改变导出签名）时，对应 `note` 不再错误升级为强阻塞失效。
+- 修改导出函数参数或重命名导出符号时，确定性预筛精确命中本文件笔记与 1-hop 直接依赖方笔记，生成的 Scribe 裁定批次体积严格 `<= 16 KiB`。
+
+---
+
+## 4. Branch 3：`feat/dsh-host-e2e`
+
+### 4.1 目标与核心问题
+目前 `dsh-workbench` 的 5 包单测主要通过真实 `Cordis Context` 配合轻量端口验证；尚缺针对真实 **DSH Host 二进制 / CLI + `cordis.patch.yml` Bundle 加载流程** 的端到端集成测试，需要真实验证：
+- Bundle 发现与 patch 叠加顺序（`$DSH_HOME`、`package.json#dsh.bundle.patch`）。
+- 真实 `@deepseek-ai/dsh-tools` 注册、`tools/pre-execute` waterfall 链路、`tools.guard`、`SkillRegistry.registerProvider` 与 Reviewer 盲审隔离。
+- 真实 `webServer.register({ kind: 'prefix', path: '/workbench', auth: 'anonymous' })`、`webserver/entry-url` 广播、以及真实浏览器打开路由与回环/Peer 鉴权。
+
+### 4.2 架构设计
+- 新建 `packages/dsh-host-e2e`（私有测试包，或独立 Vitest E2E 套件 `tests/e2e/dsh-host.e2e.test.ts`），严禁修改 `refs/deepseek-harness`。
+- 启动参数严格采用 `DSH_HOME=<tmpdir>` 环境变量隔离（遵守 DSH `.env` 禁止 `DSH_*` 约定），必要时根据宿主机环境启用 `landlock` 沙箱探测并在可控标志下（或 `DSH_PERMISSION_MODE`）运行完整生命周期验证。
+- 若 DSH WebServer 使用真实 HTTP loopback socket 测试：覆盖 `GET /workbench/`、`/workbench/api/real/core/bootstrap`、SSE `/workbench/api/real/core/changes`、POST `architecture/overview` 与非回环 IP 拒绝（403）。
+
+### 4.3 并行 Swarm Worker 切片建议
+- **Worker-A（Harness Boot + Patch 验证用例）**：搭建隔离 `$DSH_HOME` + `cordis.patch.yml` 启动脚手架与工具/Skill 隔离 E2E 用例。
+- **Worker-B（WebServer HTTP/SSE + Pre-PR Gate 真实链路 E2E 用例）**：覆盖 `/workbench` 挂载、`tools/pre-execute` waterfall、K3 + unknown review 阻断与 SQLite 6 表校验。
+
+### 4.4 验收标准
+- 在无需手工介入且不修改 `refs/` 的前提下，一条 `pnpm test:e2e`（或对应 vitest 命令）即可完成真实 DSH Bundle 启动、插件加载、工具拦截、Web 前缀服务与干净退出（无僵尸子进程或残留临时目录）。
+
+---
+
+## 5. Branch 4：`feat/memory-knowledge-integration`
+
+### 5.1 目标与核心问题
+`workbench-graph/src/context-projection.ts` 已预留 `KnowledgeMemorySource` 接口与 `registerMemorySource` 扩展点，M5-D 已实现 `trace-exporter.ts` 的 `exportEpicEvalBundle` 与 `EvalSkillCandidate` 结构化提取。本阶段将打通“跨会话记忆检索 + 周期反思 + Eval-to-Skill 进化闭环”：
+
+### 5.2 架构设计
+1. **`KnowledgeMemorySource` 外部记忆/向量融合**：
+   - 基于既有 `workbench_notes_fts`（FTS5 trigram）构建内置 `FtsKnowledgeMemorySource`，同时支持注入可选外部向量检索适配器（RRF 混合重排 `score` 融合），通过 `RoleContextProvider` 注入到 Secretary/Advisor/Scribe/Worker（**Reviewer 严格屏蔽**）。
+2. **周期反思摘要生成**：
+   - 在 Epic 完成（`epic_completed`）或里程碑节点结算后，由 Scribe/Advisor 将零散验证失败、重叠冲突与契约调整归纳为带 `kind: 'reflection'` 的结构化 `.workbench/notes/` 笔记（受既有 6 表索引覆盖，不新增表）。
+3. **Eval-to-Skill 自动候选 -> 人工审核写入 `.workbench/skills/`**：
+   - 从 `exportEpicEvalBundle` 产出的 `skillCandidates` 经 `/workbench/decide` 生成“Skill 沉淀建议卡”；人拍板确认后写入 `<workspaceRoot>/.workbench/skills/<slug>.md`（符合 `loadWorkspaceSkillOverrides` 的渐进披露格式，下一轮自动以 `rank: 180` 生效，且对 Reviewer 隔离）。
+
+### 5.3 核心文件与 Swarm 切片
+- **Worker-A（混合记忆检索与 `KnowledgeMemorySource` 实现）**：`packages/workbench-graph/src/context-projection.ts`、`memory-source.ts`。
+- **Worker-B（Eval-to-Skill 候选落地与决策写入）**：`packages/workbench-ui/src/trace-exporter.ts`、`adapter/project-decisions.ts`、`adapter/routes-requests-decisions.ts` + Skill 写入边界校验。
+- **Worker-C（UI Decide/Done 面板展示 Skill 候选采纳闭环）**：`packages/workbench-ui/src/web/` 对应视图模型与组件测试。
+
+### 5.4 验收标准
+- `RoleContextProvider` 可融合 FTS 与外部记忆源结果，严格受限于切片预算且对 Reviewer 返回空；
+- 用户在 Decide 批准一条 Eval Skill 候选后，`.workbench/skills/` 落盘合规 Skill 文件并可被非 Reviewer Worker 通过 `registerWorkbenchSkillProvider` 以 `rank: 180` 发现，同时对 Reviewer 不可见。
+
+---
+
+## 6. 日常 `/swarm` 协作纪律与基线检查命令
+
+### Swarm 协作启动约定
+1. **单写分支、契约先行**：每条特性分支启动 `/swarm` 时，Coordinator 先向各 Worker 明确各自专属目录与冻结接口类型（避免多 Worker 编辑同一核心文件造成合并冲突）。
+2. **写作者隔离**：同时编辑代码/运行的 Worker 务必使用 `workspace: "share"`；仅做调研和最终审查的只读 Reviewer / Verifier 使用默认 `inherit`。
+3. **收敛门禁**：合并全部 Worker 改动前，必须在主工作区执行完整 4 连验证：
+
+```bash
+export PATH="/home/hyh001/.nvm/versions/node/v24.22.3/bin:$PATH"
+pnpm -r build && pnpm -r typecheck
+for pkg in code-analysis workbench-graph quality-gate roles-epic workbench-ui; do
+  pnpm --dir "packages/$pkg" test
+done
+git diff --check
+```
