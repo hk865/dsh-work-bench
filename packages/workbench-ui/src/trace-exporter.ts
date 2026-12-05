@@ -116,6 +116,57 @@ export interface ExportEpicEvalDeps {
   getRunSteps?: (runId: string, workspaceRoot?: string, sessionId?: string) => RunStepV1[];
 }
 
+export interface SkillCandidateEvidenceInput {
+  readonly epicId: string;
+  readonly multiAttemptNodeIds: readonly string[];
+  readonly autoReworkCapHitCount: number;
+  readonly unknownCallCount: number;
+  readonly activeOrAttemptedNodeIds: readonly string[];
+  readonly overlapGateNodeIds: readonly string[];
+  readonly overlapGateCount: number;
+  readonly redact?: boolean;
+}
+
+/** 从双轨统计或轻量 Epic 状态提取可人工审批落盘的 Eval-to-Skill 候选列表（供导出器与 Decide 队列共用）。 */
+export function extractSkillCandidatesFromEvidence(input: SkillCandidateEvidenceInput): EvalSkillCandidate[] {
+  const shortEpic = input.epicId.slice(0, 8);
+  const candidates: EvalSkillCandidate[] = [];
+  if (input.multiAttemptNodeIds.length > 0 || input.autoReworkCapHitCount > 0) {
+    candidates.push({
+      id: `cand-rework-${shortEpic}`,
+      kind: 'rework_pattern',
+      roleKind: 'worker',
+      title: '先核对前置单测契约与符号引用再落盘修改',
+      reason: `发现 ${input.multiAttemptNodeIds.length} 个任务节点经历多次尝试或验证打回（触发返工封顶 ${input.autoReworkCapHitCount} 次）。`,
+      suggestedRule: '在编辑跨模块导出符号或测试文件前，先通过 `code_symbols` 与最近一次验证链失败输出核对全部引用方。',
+      evidenceNodeIds: [...input.multiAttemptNodeIds],
+    });
+  }
+  if (input.unknownCallCount > 0) {
+    candidates.push({
+      id: `cand-unknown-${shortEpic}`,
+      kind: 'unknown_side_effect',
+      roleKind: 'worker',
+      title: '收敛未知副作用的外部 Shell 调用范围',
+      reason: `任务运行过程中触发 ${input.unknownCallCount} 次 K3 未知副作用人工复核。`,
+      suggestedRule: '优先使用结构化文件工具并在结束回合前显式验证受影响文件，避免悬空或模糊工作区副作用。',
+      evidenceNodeIds: [...input.activeOrAttemptedNodeIds],
+    });
+  }
+  if (input.overlapGateCount > 0) {
+    candidates.push({
+      id: `cand-overlap-${shortEpic}`,
+      kind: 'concurrency_overlap',
+      roleKind: 'advisor',
+      title: '同模块并发节点拆分或启用独立 worktree 隔离',
+      reason: `调度期间产生 ${input.overlapGateCount} 次同模块/同路径声明冲突阻塞。`,
+      suggestedRule: '拆解 Epic DAG 时为共享同一模块的任务显式标注 `dependsOn` 或启用 `worktree` 隔离模式。',
+      evidenceNodeIds: [...new Set(input.overlapGateNodeIds)],
+    });
+  }
+  return redactUnknown(candidates, input.redact !== false);
+}
+
 export interface ExportEpicEvalInput {
   epicId: string;
   workspaceRoot: string;
@@ -439,41 +490,19 @@ export async function exportEpicEvalBundle(
     totalDeletedLines,
   };
 
-  const skillCandidates: EvalSkillCandidate[] = [];
-  const multiAttemptNodes = [...new Set(attempts.filter(a => a.attempt > 1 || a.verificationRounds.some(r => r.verdict !== 'pass')).map(a => a.nodeId))];
-  if (multiAttemptNodes.length > 0 || autoReworkCapHitCount > 0) {
-    skillCandidates.push({
-      id: `cand-rework-${epic.id.slice(0, 8)}`,
-      kind: 'rework_pattern',
-      roleKind: 'worker',
-      title: '先核对前置单测契约与符号引用再落盘修改',
-      reason: `发现 ${multiAttemptNodes.length} 个任务节点经历多次尝试或验证打回（触发返工封顶 ${autoReworkCapHitCount} 次）。`,
-      suggestedRule: '在编辑跨模块导出符号或测试文件前，先通过 `code_symbols` 与最近一次验证链失败输出核对全部引用方。',
-      evidenceNodeIds: multiAttemptNodes,
-    });
-  }
-  if (unknownCallCount > 0) {
-    skillCandidates.push({
-      id: `cand-unknown-${epic.id.slice(0, 8)}`,
-      kind: 'unknown_side_effect',
-      roleKind: 'worker',
-      title: '收敛未知副作用的外部 Shell 调用范围',
-      reason: `任务运行过程中触发 ${unknownCallCount} 次 K3 未知副作用人工复核。`,
-      suggestedRule: '优先使用结构化文件工具并在结束回合前显式验证受影响文件，避免悬空或模糊工作区副作用。',
-      evidenceNodeIds: epic.nodes.filter(n => (n.attempts ?? []).length > 0).map(n => n.id),
-    });
-  }
-  if (overlapGates.length > 0) {
-    skillCandidates.push({
-      id: `cand-overlap-${epic.id.slice(0, 8)}`,
-      kind: 'concurrency_overlap',
-      roleKind: 'advisor',
-      title: '同模块并发节点拆分或启用独立 worktree 隔离',
-      reason: `调度期间产生 ${overlapGates.length} 次同模块/同路径声明冲突阻塞。`,
-      suggestedRule: '拆解 Epic DAG 时为共享同一模块的任务显式标注 `dependsOn` 或启用 `worktree` 隔离模式。',
-      evidenceNodeIds: [...new Set(overlapGates.map(g => g.candidateNodeId))],
-    });
-  }
+  const multiAttemptNodes = [
+    ...new Set(attempts.filter(a => a.attempt > 1 || a.verificationRounds.some(r => r.verdict !== 'pass')).map(a => a.nodeId)),
+  ];
+  const skillCandidates = extractSkillCandidatesFromEvidence({
+    epicId: epic.id,
+    multiAttemptNodeIds: multiAttemptNodes,
+    autoReworkCapHitCount,
+    unknownCallCount,
+    activeOrAttemptedNodeIds: epic.nodes.filter(n => (n.attempts ?? []).length > 0).map(n => n.id),
+    overlapGateNodeIds: overlapGates.map(g => g.candidateNodeId),
+    overlapGateCount: overlapGates.length,
+    redact,
+  });
 
   const safeWorkspaceRoot = redact
     ? (path.basename(path.resolve(input.workspaceRoot)) || '<workspace>')
@@ -498,7 +527,7 @@ export async function exportEpicEvalBundle(
     accessTrace,
     architectureDiff: redactUnknown(architectureDiff, redact),
     timeline,
-    skillCandidates: redactUnknown(skillCandidates, redact),
+    skillCandidates,
   };
 }
 

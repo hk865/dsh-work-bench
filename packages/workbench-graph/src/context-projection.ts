@@ -19,6 +19,8 @@ export interface KnowledgeMemoryItem {
   readonly summary: string;
   readonly path?: string;
   readonly anomaly?: boolean;
+  /** 可选检索相关性或 RRF 融合得分（仅用于内部排序与展示，非绝对语义阈值）。 */
+  readonly score?: number;
 }
 
 export interface KnowledgeMemoryQueryRequest {
