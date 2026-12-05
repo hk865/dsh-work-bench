@@ -566,8 +566,64 @@ function pinsOf(card: DecisionCardV1): Array<{ ref: unknown; revision: number }>
   return Array.isArray(card.source.pins) ? card.source.pins as Array<{ ref: unknown; revision: number }> : [];
 }
 
-/** §2.7: requisition's `meta.expected` takes only the Goal and this Run pin; the
- * structural card also takes its one batch pin by the same aggregate type. */
+/** D01：知识库笔记复核卡的 `noteId`（NoteHead pin 优先，其次 `source.key` 的规范 JSON）。 */
+export function noteReviewNoteIdOf(card: DecisionCardV1): string {
+  const noteRef = pinsOf(card)
+    .map((pin) => asRecord(pin.ref))
+    .find((ref) => asText(ref.aggregateType) === 'NoteHead');
+  const fromPin = asText(noteRef?.noteId);
+  if (fromPin !== '') return fromPin;
+  /* adapter 的卡键是 `note-review:<noteId>`；平台规范键是 `{kind:'note_review',note}` 的 CANONICAL JSON。 */
+  const key = card.source.key;
+  if (key.startsWith('note-review:')) return key.slice('note-review:'.length);
+  try {
+    const parsed = JSON.parse(key) as unknown;
+    return asText(asRecord(asRecord(asRecord(parsed).note).ref).noteId);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * D01：复核卡标题里的笔记身份 —— 只用结构化 `noteId` 构造，绝不从自然语言 label 反切 noteId，
+ * 因此 `noteId` 含 `；依据文件变更` 等特殊字符也不会被截断。
+ */
+export function noteReviewIdentityOf(noteId: string): string {
+  return noteId === '' ? '知识库笔记' : '笔记「' + noteId + '」';
+}
+
+/**
+ * 从 adapter 投影的 `objects[0].label` 安全提取摘要：只接受严格以 `笔记「<noteId>」：` 开头的新格式，
+ * 并剔除 `；依据文件变更（…）` 尾巴；旧格式 `笔记依据文件变更（…）` 或与 noteId 耦合的 label
+ * 一律不给摘要（noteId 始终来自结构化来源，不依赖 label）。
+ */
+export function noteReviewSummaryFromLabel(label: string, noteId: string): string {
+  if (noteId === '') return '';
+  const prefix = `笔记「${noteId}」：`;
+  if (!label.startsWith(prefix)) return '';
+  const rest = label.slice(prefix.length);
+  const marker = '；依据文件变更（';
+  const at = rest.lastIndexOf(marker);
+  const summary = (at < 0 ? rest : rest.slice(0, at)).trim();
+  return summary.startsWith('笔记依据文件变更（') ? '' : summary;
+}
+
+/** D01：结构化构造复核卡标题；存在 NoteHead aggregate 对象时仅以其 label 为准，仅在缺失该对象时回退解析文件标签。 */
+export function noteReviewTitleOf(card: DecisionCardV1): string {
+  const noteId = noteReviewNoteIdOf(card);
+  const objects = Array.isArray(card.objects) ? card.objects.map((entry) => asRecord(entry)) : [];
+  const noteObj = objects.find(
+    (entry) => asText(entry.kind) === 'aggregate' && asText(asRecord(asRecord(entry.pin).ref).aggregateType) === 'NoteHead',
+  );
+  const label = objects.length > 0 ? asText(objects[0]!.label) : '';
+  const summary = noteObj !== undefined
+    ? asText(noteObj.label).trim()
+    : noteReviewSummaryFromLabel(label, noteId);
+  return '注记复核：' + noteReviewIdentityOf(noteId) + (summary === '' ? '' : '：' + summary);
+}
+
+/** §2.7: requisition's `meta.expected` takes only the Goal and this Run pin;
+ * the structural card also takes its one batch pin by the same aggregate type. */
 export function pinsFor(card: DecisionCardV1,
   kind: 'Goal' | 'Run' | 'ArchitectureProposalBatch' | 'PlanProposal' | 'PlanRevision'): Array<{ ref: unknown; revision: number }> {
   return pinsOf(card).filter((pin) => asText(asRecord(pin.ref).aggregateType) === kind);
@@ -1783,6 +1839,10 @@ export function adaptDecide(source: DecideSource, ui: DecideUi): DecideData {
       ? asText(asRecord(card.objects[0]).label)
       : '';
     const isUnknownReview = card.cardKey.startsWith('unknown-review:');
+    /* D01：知识库笔记复核卡用笔记自身的身份与依据，不再只有同一个“注记复核”。 */
+    const isNoteReview = card.source.kind === 'note_review';
+    const noteId = isNoteReview ? noteReviewNoteIdOf(card) : '';
+    const noteReviewTitle = isNoteReview ? noteReviewTitleOf(card) : '';
     const label = conflict
       ? (ordered.length >= 2 ? conflictTitleOf(goalOf(ordered[1]), goalOf(ordered[0])) : '并发声明路径重叠')
       : isUnknownReview ? '复核未知副作用'
@@ -1794,12 +1854,14 @@ export function adaptDecide(source: DecideSource, ui: DecideUi): DecideData {
               : rerun !== '' ? '请求重跑：' + rerun
                 : firstFile !== undefined ? '改架构：' + firstFile.word + ' ' + firstFile.path
                   + (proposalFiles!.length > 1 ? ' 等 ' + String(proposalFiles!.length) + ' 个文件' : '')
+                  : isNoteReview ? noteReviewTitle
                   : KIND_WORD[card.source.kind] ?? '需要你决定';
     /* 3a-3, wave-2 B7: why it wants you, from what the card carries (the files both Goals change, the stop's failure, a
        release's reason, a rerun request's reason) */
     const why = conflict && files.length > 0
       ? '都要改 ' + files[0]!.path + (files.length > 1 ? ' 等 ' + String(files.length) + ' 个文件' : '')
       : isUnknownReview ? firstObjLabel
+      : isNoteReview ? firstObjLabel
       : cause !== null ? failureWhyOf(taskRow) : release?.reason ?? rerunLineOf(card, '原因：');
     if (cause?.code === 'change_pending') pendingOn.set(card.cardKey, asText(asRecord(pinsFor(card, 'PlanProposal')[0]?.ref).proposalId));
     if (cause !== null) causeCode.set(card.cardKey, asText(cause.code));
@@ -1811,7 +1873,10 @@ export function adaptDecide(source: DecideSource, ui: DecideUi): DecideData {
       : taskRow !== null ? (stateOfTask(taskRow) ?? 'cancelled') : stateOfGoal(goalId ?? '');
     const answerWord = card.answer === null ? '' : selectionWord(card.answer.decision.selection,
       card.options.map((option) => ({ id: option.id, label: option.label })));
-    const path = (ordinal === null ? '目标' : '目标 ' + String(ordinal)) + ' / ' + (taskName === '' ? nameOf(goalId) : taskName);
+    /* D01：project 主体的笔记复核卡没有 Goal，路径写知识库与笔记文件（或 noteId），不再退化成「目标 / 」。 */
+    const path = isNoteReview && ordinal === null
+      ? '知识库 / ' + (files[0]?.path ?? (noteId === '' ? '注记' : '笔记「' + noteId + '」'))
+      : (ordinal === null ? '目标' : '目标 ' + String(ordinal)) + ' / ' + (taskName === '' ? nameOf(goalId) : taskName);
     const time = timeOf(level === 'done'
       ? card.answer?.respondedAt ?? card.openedAt : card.openedAt);
     const view = makeView({

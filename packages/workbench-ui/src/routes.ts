@@ -44,6 +44,18 @@ const LEGACY_REDIRECTS: ReadonlyMap<string, string> = new Map([
   ['Phone.dc.html', 'main'],
 ]);
 
+/** 工作台的内联 SVG favicon：与 `src/web/index.html` 中 data URI 解码后的图形完全一致。 */
+export const WORKBENCH_FAVICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#111111"/><rect x="7" y="9" width="18" height="3" rx="1.5" fill="#ffffff"/><rect x="7" y="15" width="12" height="3" rx="1.5" fill="#ffffff"/><rect x="7" y="21" width="18" height="3" rx="1.5" fill="#ffffff"/></svg>';
+
+/** 浏览器默认探测的图标路径（站点根，不在 `/workbench` 前缀内）。 */
+const ROOT_FAVICON_PATH = '/favicon.ico';
+
+/** 发送 favicon：GET/HEAD 共用的 200 响应，只短缓存一小时。 */
+function sendFaviconResponse(res: ServerResponse): void {
+  sendBufferResponse(res, 200, 'image/svg+xml', WORKBENCH_FAVICON_SVG, 'public, max-age=3600');
+}
+
 /** 解析编译后或源码态下的前端 Vite 构建目录（`dist/client`）。 */
 export function resolveDefaultPublicDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -310,6 +322,12 @@ export async function handleWorkbenchHttpRequest(
     return true;
   }
 
+  // 浏览器对入口页同目录 favicon 的探测：回同一枚内联 SVG，不再落进“未知工作台路径”
+  if (tail === 'favicon.ico') {
+    sendFaviconResponse(res);
+    return true;
+  }
+
   if (tail.startsWith('assets/')) {
     const allowlist = await runtime.loadAssetAllowlist();
     const asset = await readAllowedWebAsset(runtime.publicDir, tail, allowlist);
@@ -417,9 +435,24 @@ export async function startStandaloneWorkbenchServer(
       return;
     }
     void handleWorkbenchHttpRequest(req, res, runtime).then((handled) => {
-      if (!handled && !res.writableEnded) {
-        sendJsonResponse(res, 404, { status: 'rejected', code: 'not_found', reason: '路径不在 /workbench 前缀内' });
+      if (handled || res.writableEnded) return;
+      // 站点根 /favicon.ico 不在工作台前缀内，但浏览器每次加载都会探测；同样回内联 SVG，避免日志里反复出现 404。
+      // 若用户把 `routePrefix` 配成 '/favicon.ico'，该路径会先被 handleWorkbenchHttpRequest 当作工作台入口处理
+      // （返回入口 HTML），这里不会覆盖用户显式配置；其余自定义前缀下站点根 favicon 仍由本分支兜底。
+      if (normalizePathname(req.url, req.headers.host).pathname === ROOT_FAVICON_PATH) {
+        const method = (req.method || 'GET').toUpperCase();
+        if (method === 'GET' || method === 'HEAD') {
+          sendFaviconResponse(res);
+        } else {
+          sendJsonResponse(res, 405, { status: 'rejected', code: 'invalid', reason: '静态资源仅支持 GET' });
+        }
+        return;
       }
+      sendJsonResponse(res, 404, {
+        status: 'rejected',
+        code: 'not_found',
+        reason: `路径不在 ${runtime.routePrefix.replace(/\/+$/, '') || '/workbench'} 前缀内`,
+      });
     });
   });
 

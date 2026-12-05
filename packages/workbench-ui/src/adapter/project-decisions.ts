@@ -21,6 +21,7 @@ import type {
   KnowledgeDriftReport,
   LoadedArchitectureCatalog,
   ModuleFileV1,
+  NoteFileV1,
   SemanticFlowRecord,
   SemanticLinkRecord,
 } from '@dsh-workbench/workbench-graph';
@@ -111,6 +112,87 @@ import {
 } from './shared.js';
 
 /**
+ * 路由层按 noteId 读取到的笔记文件与经过安全路径校验的存储时间。
+ * `fileMtimeAt` / `fileCreatedAt` 来自 `lstat`，用于旧笔记缺少 `updatedAt` 时的稳定回退，
+ * 避免复核卡的 `openedAt` 退化成每次轮询都会变化的请求时刻。
+ */
+export interface NoteReviewSourceRead {
+  note: NoteFileV1;
+  /** 文件系统不提供有效 mtime 时省略。 */
+  fileMtimeAt?: string;
+  fileCreatedAt: string | null;
+}
+
+/**
+ * 知识库笔记复核卡需要的稳定展示元数据：由路由层按 noteId 读取笔记文件后透传。
+ * 所有时间字段都是真实存储事实，缺失时才由调用方回退到当前时间；不保留永远填不上的字段。
+ */
+export interface NoteReviewMeta {
+  noteId: string;
+  path: string;
+  kind: string;
+  topic: string;
+  conclusion: string;
+  /** `NoteFileV1.updatedAt`：笔记头部记录的最近写入/核验时间。 */
+  updatedAt?: string;
+  /** 安全路径校验后笔记文件的 `lstat().mtime`（ISO）；旧笔记缺 `updatedAt` 时的第一回退。 */
+  fileMtimeAt?: string;
+  /** 安全路径校验后笔记文件的 `lstat().birthtime`（ISO）；文件系统不提供时为 `null`。 */
+  fileCreatedAt?: string | null;
+}
+
+/** 复核卡标题里的笔记摘要：取 conclusion 首行并截断，缺摘要时退回 topic / 文件名。 */
+export function noteReviewSummaryOf(meta: NoteReviewMeta | null, notePath: string): string {
+  const firstLine = (text: string): string => (text.split('\n')[0] ?? '').trim();
+  const shorten = (text: string): string => (text.length > 24 ? text.slice(0, 24) + '…' : text);
+  const conclusion = shorten(firstLine(meta?.conclusion ?? ''));
+  if (conclusion !== '') return conclusion;
+  const topic = shorten(firstLine(meta?.topic ?? ''));
+  if (topic !== '') return topic;
+  return notePath.split('/').at(-1) ?? notePath;
+}
+
+/**
+ * 复核卡的稳定开启时间：优先笔记头的 `updatedAt`，其次安全校验后的文件 mtime / birthtime，
+ * 全部缺失才回退当前时间。时间戳必须是笔记自身的存储事实，不能用“这次读队列”的墙上时间（否则每次轮询都跳变）。
+ */
+export function noteReviewOpenedAtOf(meta: NoteReviewMeta | null, fallbackIso: string): string {
+  const pick = [meta?.updatedAt, meta?.fileMtimeAt, meta?.fileCreatedAt]
+    .find((value) => typeof value === 'string' && value.trim() !== '');
+  return pick ?? fallbackIso;
+}
+
+/**
+ * 按漂移报告里的 noteId 读取笔记文件元数据（updatedAt / conclusion / topic / 文件存储时间），供复核卡透传。
+ * 只读 `.workbench/notes/**` 内已由报告给出的路径；路径与符号链接边界由路由层安全读取实现校验；
+ * 读失败按“无元数据”处理，不阻断队列。
+ */
+export async function loadNoteReviewMeta(
+  lintReport: KnowledgeDriftReport | null,
+  readSource: (relPath: string) => Promise<NoteReviewSourceRead | null>,
+): Promise<Map<string, NoteReviewMeta>> {
+  const meta = new Map<string, NoteReviewMeta>();
+  const seen = new Set<string>();
+  for (const issue of lintReport?.p1Drift.changedBasisNotes ?? []) {
+    if (seen.has(issue.noteId)) continue;
+    seen.add(issue.noteId);
+    const source = await readSource(issue.path);
+    const file = source?.note ?? null;
+    meta.set(issue.noteId, {
+      noteId: issue.noteId,
+      path: issue.path,
+      kind: file?.kind ?? issue.kind,
+      topic: file?.topic ?? '',
+      conclusion: file?.conclusion ?? '',
+      ...(file?.updatedAt === undefined ? {} : { updatedAt: file.updatedAt }),
+      ...(source?.fileMtimeAt === undefined ? {} : { fileMtimeAt: source.fileMtimeAt }),
+      ...(source?.fileCreatedAt === undefined ? {} : { fileCreatedAt: source.fileCreatedAt }),
+    });
+  }
+  return meta;
+}
+
+/**
  * 构建真实待决策卡队列与知识通知列表（涵盖草案确认、声明重叠、Gate 失败与知识漂移笔记）。
  */
 export function projectDecisionQueue(params: {
@@ -118,6 +200,8 @@ export function projectDecisionQueue(params: {
   epics: readonly EpicRecord[];
   gateRunsByEpic: ReadonlyMap<string, readonly GateRunRecord[]>;
   lintReport: KnowledgeDriftReport | null;
+  /** 知识库笔记复核卡的稳定元数据（按 noteId）；缺省时回退当前时间。 */
+  noteMeta?: ReadonlyMap<string, NoteReviewMeta>;
   rolesEpic?: RolesEpicService;
   unknownReviews?: readonly UnknownCallReviewRecord[];
   evalSkillCandidates?: readonly EpicSkillCandidateEntry[];
@@ -140,7 +224,7 @@ export function projectDecisionQueue(params: {
   displayToken: string | null;
   capabilities: Array<{ source: string; availability: 'available' }>;
 } {
-  const { scope, epics, gateRunsByEpic, lintReport, rolesEpic, unknownReviews = [], evalSkillCandidates = [], answeredCards, seenThrough } = params;
+  const { scope, epics, gateRunsByEpic, lintReport, noteMeta, rolesEpic, unknownReviews = [], evalSkillCandidates = [], answeredCards, seenThrough } = params;
   const waitingAnswer: Array<Record<string, unknown>> = [];
   const history: Array<Record<string, unknown>> = [];
   const notices: Array<Record<string, unknown>> = [];
@@ -395,6 +479,10 @@ export function projectDecisionQueue(params: {
         ref: { aggregateType: 'NoteHead' as const, projectId: scope.projectId, noteId: issue.noteId },
         revision: 1,
       };
+      /* D01：卡的开启时间与可见身份都来自笔记自身（updatedAt / 文件存储时间 / conclusion），
+         不再用每次读队列都会变的 nowIso，也不再让三张卡只剩同一个“注记复核”。 */
+      const meta = noteMeta?.get(issue.noteId) ?? null;
+      const summary = noteReviewSummaryOf(meta, issue.path);
       buildCard({
         cardKey: `note-stale:${issue.noteId}`,
         source: {
@@ -404,14 +492,19 @@ export function projectDecisionQueue(params: {
           pins: [notePin],
         },
         subject: projectSubject,
-        openedAt: nowIso,
+        openedAt: noteReviewOpenedAtOf(meta, nowIso),
         objects: [
           {
             kind: 'file',
             workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
             path: issue.path,
             digest: null,
-            label: `笔记依据文件变更（${issue.changedPaths.join(', ')}）`,
+            label: `笔记「${issue.noteId}」：${summary}；依据文件变更（${issue.changedPaths.join(', ')}）`,
+          },
+          {
+            kind: 'aggregate',
+            pin: notePin,
+            label: summary,
           },
         ],
         options: [

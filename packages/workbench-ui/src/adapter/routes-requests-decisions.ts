@@ -15,7 +15,7 @@ import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-s
 import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
 import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
 import { projectActivityForEpic } from './project-activity.js';
-import { projectDecisionQueue } from './project-decisions.js';
+import { loadNoteReviewMeta, projectDecisionQueue } from './project-decisions.js';
 import {
   candidateSlugOf,
   deriveWorkspaceSkillCandidates,
@@ -125,6 +125,7 @@ export async function handleRequestsDecisionsRoute(
           epics,
           gateRunsByEpic: gateMap,
           lintReport,
+          noteMeta: await loadNoteReviewMeta(lintReport, (relPath) => ctx.readNoteReviewSourceSafe(ws.root, relPath)),
           rolesEpic: ctx.rolesEpic,
           unknownReviews: ctx.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [],
           answeredCards: ctx.answeredCards,
@@ -424,6 +425,7 @@ export async function handleRequestsDecisionsRoute(
           epics,
           gateRunsByEpic: gateMap,
           lintReport,
+          noteMeta: await loadNoteReviewMeta(lintReport, (relPath) => ctx.readNoteReviewSourceSafe(ws.root, relPath)),
           rolesEpic: ctx.rolesEpic,
           unknownReviews,
           evalSkillCandidates,
