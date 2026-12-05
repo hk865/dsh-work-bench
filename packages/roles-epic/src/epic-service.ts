@@ -50,6 +50,8 @@ export interface EpicNodeRun {
   startedAt: string;
   finishedAt: string | null;
   status: 'running' | EpicNodeRunOutcome;
+  /** 显式标记纯启动失败审计记录；不得用 sessionId 是否为空推断 attempt 是否真实执行。 */
+  isLaunchFailureAudit?: true;
   summary?: string;
 }
 
@@ -757,29 +759,34 @@ export class EpicDagService {
   }
 
   /**
-   * 仅当 Epic 尚未记录 `baseCommitOid` 时写入阶段/目标基准提交 OID（复用 `workbench_epics.dag_json`，零新增表，支持重启恢复）。
+   * 在 SQLite 事务内仅当 Epic 尚未记录 `baseCommitOid` 时写入阶段/目标基准提交 OID，
+   * 并直接返回数据库中的最终权威 OID（复用 `workbench_epics.dag_json`，零新增表，支持重启恢复）。
    */
-  setBaseCommitOidIfUnset(epicId: string, baseCommitOid: string): EpicRecord | null {
+  setBaseCommitOidIfUnset(epicId: string, baseCommitOid: string): string | null {
     const trimmed = baseCommitOid.trim();
-    if (!trimmed) return null;
     return this.store.atomic(() => {
-      const existing = this.getEpic(epicId);
-      if (!existing) return null;
-      if (existing.baseCommitOid?.trim()) return existing;
+      if (!trimmed) {
+        return this.getEpic(epicId)?.baseCommitOid?.trim() || null;
+      }
+
+      // 第一条语句直接尝试条件写，避免外部 store.atomic() 使用延迟 SAVEPOINT 时
+      // 先 SELECT 建立旧快照、再 UPDATE 触发 SQLITE_BUSY_SNAPSHOT。JSON1 仅 patch
+      // 现有 dag_json 的 baseCommitOid 字段；历史数组格式无损升级为 v2 envelope。
       const now = new Date().toISOString();
-      const updated: EpicRecord = {
-        ...existing,
-        baseCommitOid: trimmed,
-        updatedAt: now,
-      };
       this.store.db
         .prepare(
           `UPDATE workbench_epics
-           SET dag_json = ?, updated_at = ?
-           WHERE id = ?`,
+           SET dag_json = CASE
+                 WHEN json_type(dag_json) = 'array'
+                   THEN json_object('version', 2, 'nodes', json(dag_json), 'baseCommitOid', ?)
+                 ELSE json_set(dag_json, '$.baseCommitOid', ?)
+               END,
+               updated_at = ?
+           WHERE id = ?
+             AND COALESCE(trim(json_extract(dag_json, '$.baseCommitOid')), '') = ''`,
         )
-        .run(serializeDagPayload(updated), now, epicId);
-      return updated;
+        .run(trimmed, trimmed, now, epicId);
+      return this.getEpic(epicId)?.baseCommitOid?.trim() || null;
     });
   }
 
@@ -1073,7 +1080,58 @@ export class EpicDagService {
   }
 
   /**
-   * 结算节点当次执行尝试：回写门禁/架构快照结论并自动更新节点状态（通过 -> done，升级人工 -> blocked）。
+   * 追加一条已结束的启动失败诊断，不改写节点状态、sessionId、workspaceRoot 或既有活跃 attempt。
+   * 诊断复用 attempts JSON（零新增表），用于重启后审计工作树残留与清理失败。
+   */
+  recordNodeLaunchFailure(
+    epicId: string,
+    nodeId: string,
+    diagnostic: {
+      repoRoot: string;
+      worktreeId: string;
+      worktreePath: string;
+      summary: string;
+    },
+  ): EpicNodeRun {
+    return this.store.atomic(() => {
+      const existing = this.getEpic(epicId);
+      if (!existing) throw new Error(`Epic not found: ${epicId}`);
+      const now = new Date().toISOString();
+      let createdRun: EpicNodeRun | null = null;
+      const updatedNodes = existing.nodes.map(node => {
+        if (node.id !== nodeId) return node;
+        const prevAttempts = node.attempts ?? [];
+        createdRun = {
+          runId: `run_${randomUUID().slice(0, 12)}`,
+          attempt: prevAttempts.length + 1,
+          sessionId: null,
+          lineRef: `wb/${diagnostic.worktreeId}`,
+          repoRoot: diagnostic.repoRoot,
+          worktreeId: diagnostic.worktreeId,
+          worktreePath: diagnostic.worktreePath,
+          commitOid: existing.baseCommitOid ?? null,
+          gateRunId: null,
+          startedAt: now,
+          finishedAt: now,
+          status: 'failed',
+          isLaunchFailureAudit: true,
+          summary: diagnostic.summary,
+        };
+        return { ...node, attempts: [...prevAttempts, createdRun] };
+      });
+      if (!createdRun) throw new Error(`Node "${nodeId}" not found in epic "${epicId}"`);
+      const updated: EpicRecord = { ...existing, nodes: updatedNodes, updatedAt: now };
+      this.store.db
+        .prepare('UPDATE workbench_epics SET dag_json = ?, updated_at = ? WHERE id = ?')
+        .run(serializeDagPayload(updated), now, epicId);
+      return createdRun;
+    });
+  }
+
+  /**
+   * 结算节点当次执行尝试：先回写该 attempt 的门禁/架构快照结论；仅在没有其他真实执行 attempt
+   * 仍在运行时，才按编号最大的实际执行 attempt 结局更新父节点，避免旧结算覆盖运行中的新 attempt，
+   * 同时确保乱序结束后最后一个运行中的 attempt 能释放父节点。启动失败审计记录不参与执行状态判定。
    */
   recordNodeAttemptFinish(
     epicId: string,
@@ -1117,10 +1175,28 @@ export class EpicDagService {
             ...(input.summary !== undefined ? { summary: input.summary } : {}),
           };
         });
+        // 仅按显式标记排除启动失败审计；真实执行即使 sessionId 为 null 也必须参与收尾判定。
+        const executionAttempts = attempts.filter(run => run.isLaunchFailureAudit !== true);
+        const hasOtherRunningAttempt = executionAttempts.some(
+          run => run.runId !== runId && run.status === 'running',
+        );
+        const latestExecutionAttempt = executionAttempts.reduce<EpicNodeRun | undefined>(
+          (latest, run) => !latest || run.attempt > latest.attempt ? run : latest,
+          undefined,
+        );
+        const latestOutcome = latestExecutionAttempt?.status;
         return {
           ...node,
-          status: nextStatusForOutcome[input.outcome],
-          ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
+          ...(hasOtherRunningAttempt
+            ? { status: 'active' as const }
+            : latestOutcome !== undefined && latestOutcome !== 'running'
+              ? {
+                  status: nextStatusForOutcome[latestOutcome],
+                  ...(latestExecutionAttempt?.archSnapshotId !== undefined
+                    ? { archSnapshotId: latestExecutionAttempt.archSnapshotId }
+                    : {}),
+                }
+              : {}),
           attempts,
         };
       });

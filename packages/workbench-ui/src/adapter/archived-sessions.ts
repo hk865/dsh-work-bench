@@ -4,16 +4,26 @@
  * 否则只读扫描 `<DSH_HOME>/sessions/<id>/{session.v4.jsonl,meta.json}` 的头部元信息），
  * 并严格按 `ArchivedLinePageV1.withoutArchivedAt` 语义诚实区分无归档源 `unavailable` 与精确 `exact` 计数。
  *
- * 安全红线：严禁读取 `~/.dsh` 凭据/配置文件；跳过全部符号链接；单文件仅读取头部 `<= 8 KiB`。
+ * 安全红线：严禁读取 `~/.dsh` 凭据/配置文件；拒绝全部符号链接；单文件正文上限 `<= 8 KiB`（最多多读 1 字节判定超限）。
  */
-import { existsSync } from 'node:fs';
-import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
+import {
+  ArchivedSessionReadError,
+  MAX_ARCHIVED_HEADER_BYTES,
+  closeArchivedDirectory,
+  openArchivedChildDirectory,
+  readArchivedDirectoryEntries,
+  readFirstJsonLineFromDirectory,
+  readSmallJsonFromDirectory,
+  withArchivedDirectoryRoot,
+  type ArchivedDirectoryFd,
+  type ArchivedSessionReadErrorCode,
+} from './archived-session-read.js';
 import * as path from 'node:path';
 import type { SessionRef } from '../contracts/core/identity.js';
 import type { LineRowV1 } from '../contracts/work-line.js';
 import { cursorFromIso } from './shared.js';
 
-const MAX_HEADER_BYTES = 8 * 1024;
 const MAX_SCAN_DIRS = 500;
 
 export interface ArchivedSessionEntry {
@@ -33,11 +43,20 @@ export type ArchivedSessionsQueryResult =
       readonly withoutArchivedAtCount: number;
       readonly incomplete?: boolean;
       readonly incompleteReason?: string;
+      /** 无法判定的目标文件数；只用于解释 incomplete，不增加 withoutArchivedAtCount。 */
+      readonly unreadableFileCount?: number;
+      readonly readDiagnostics?: readonly ArchivedSessionReadDiagnostic[];
     }
   | {
       readonly status: 'unavailable';
       readonly reason: string;
     };
+
+export interface ArchivedSessionReadDiagnostic {
+  readonly path: string;
+  readonly code: ArchivedSessionReadErrorCode;
+  readonly message: string;
+}
 
 export interface ArchivedSessionsSource {
   listArchivedSessions(workspaceRoot: string): Promise<ArchivedSessionsQueryResult>;
@@ -120,52 +139,34 @@ function parseEntryFromRecord(raw: unknown): ArchivedSessionEntry | null {
   };
 }
 
-async function readFirstJsonLineSafe(filePath: string): Promise<unknown | null> {
-  try {
-    const st = await lstat(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    const fh = await open(filePath, 'r');
-    try {
-      const buf = Buffer.alloc(MAX_HEADER_BYTES);
-      const { bytesRead } = await fh.read(buf, 0, MAX_HEADER_BYTES, 0);
-      if (bytesRead <= 0) return null;
-      const text = buf.subarray(0, bytesRead).toString('utf8');
-      const nl = text.indexOf('\n');
-      const line = (nl >= 0 ? text.slice(0, nl) : text).trim();
-      return line ? JSON.parse(line) : null;
-    } finally {
-      await fh.close();
-    }
-  } catch {
-    return null;
-  }
-}
-
-async function readSmallJsonFileSafe(filePath: string): Promise<unknown | null> {
-  try {
-    const st = await lstat(filePath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HEADER_BYTES) return null;
-    const raw = await readFile(filePath, 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+function hasUsableArchivedAt(entry: ArchivedSessionEntry): boolean {
+  return Boolean(entry.archivedAt && Number.isFinite(Date.parse(entry.archivedAt)));
 }
 
 function classifyArchivedResult(
   rawEntries: readonly ArchivedSessionEntry[],
   realWorkspaceRoot: string,
-  opts: { incomplete?: boolean; incompleteReason?: string } = {},
+  opts: {
+    incomplete?: boolean;
+    incompleteReason?: string;
+    unreadableFileCount?: number;
+    readDiagnostics?: readonly ArchivedSessionReadDiagnostic[];
+  } = {},
 ): ArchivedSessionsQueryResult {
   const dedup = new Map<string, ArchivedSessionEntry>();
   for (const entry of rawEntries) {
     if (!isSameOrInsideWorkspace(entry.cwd, realWorkspaceRoot)) continue;
-    dedup.set(entry.sessionId, entry);
+    const existing = dedup.get(entry.sessionId);
+    if (!existing || (!hasUsableArchivedAt(existing) && hasUsableArchivedAt(entry))) {
+      dedup.set(entry.sessionId, entry);
+    }
   }
   const sessions: ArchivedSessionEntry[] = [];
+  // 只统计当前 workspace 去重后、结构有效但确实缺少可用 archivedAt 的会话。
+  // 读取失败可能属于任意 workspace，绝不能冒充 withoutArchivedAt 的下界。
   let withoutArchivedAtCount = 0;
   for (const entry of dedup.values()) {
-    if (entry.archivedAt && Number.isFinite(Date.parse(entry.archivedAt))) {
+    if (hasUsableArchivedAt(entry)) {
       sessions.push(entry);
     } else {
       withoutArchivedAtCount += 1;
@@ -181,14 +182,21 @@ function classifyArchivedResult(
     status: 'ready',
     sessions,
     withoutArchivedAtCount,
-    ...(opts.incomplete ? { incomplete: true, ...(opts.incompleteReason ? { incompleteReason: opts.incompleteReason } : {}) } : {}),
+    ...(opts.incomplete || opts.unreadableFileCount || opts.readDiagnostics?.length
+      ? {
+          incomplete: true,
+          ...(opts.incompleteReason ? { incompleteReason: opts.incompleteReason } : {}),
+          ...(opts.unreadableFileCount ? { unreadableFileCount: opts.unreadableFileCount } : {}),
+          ...(opts.readDiagnostics?.length ? { readDiagnostics: opts.readDiagnostics } : {}),
+        }
+      : {}),
   };
 }
 
 /**
  * 构建真实 DSH 历史归档会话读取源：
  * - 若宿主挂载了 `sessions.listArchived` / `sessions.list`，优先读取真实宿主归档索引；
- * - 否则在给定 `dshHome` 且存在 `sessions/` 子目录时，以单文件 `<= 8 KiB` + 禁符号链接边界扫描历史会话头。
+ * - 否则在给定 `dshHome` 且存在 `sessions/` 子目录时，以单文件正文 `<= 8 KiB` + 禁符号链接边界扫描历史会话头。
  */
 export function createDshArchivedSessionsSource(opts: {
   hostSessions?: unknown;
@@ -197,7 +205,9 @@ export function createDshArchivedSessionsSource(opts: {
 } = {}): ArchivedSessionsSource {
   const host = opts.hostSessions as HostSessionsLike | undefined;
   const dshHome = opts.dshHome?.trim() || '';
-  const maxScanDirs = typeof opts.maxScanDirs === 'number' && opts.maxScanDirs > 0 ? Math.trunc(opts.maxScanDirs) : MAX_SCAN_DIRS;
+  const maxScanDirs = typeof opts.maxScanDirs === 'number' && opts.maxScanDirs > 0
+    ? Math.max(1, Math.trunc(opts.maxScanDirs))
+    : MAX_SCAN_DIRS;
 
   return {
     async listArchivedSessions(workspaceRoot: string): Promise<ArchivedSessionsQueryResult> {
@@ -238,62 +248,126 @@ export function createDshArchivedSessionsSource(opts: {
       }
 
       const sessionsDir = path.join(path.resolve(dshHome), 'sessions');
-      if (!existsSync(sessionsDir)) {
+      const collected: ArchivedSessionEntry[] = [];
+      const readDiagnostics: ArchivedSessionReadDiagnostic[] = [];
+      const recordDiagnostic = (
+        diagnosticPath: string,
+        code: ArchivedSessionReadErrorCode,
+        message: string,
+      ): void => {
+        readDiagnostics.push({ path: diagnosticPath, code, message });
+      };
+      let unreadableFileCount = 0;
+      let invalidEntryCount = 0;
+      let unreadableDirectoryCount = 0;
+      let scannedDirs = 0;
+
+      try {
+        // 从文件系统根到 dshHome/sessions 的整条 fd 链在扫描期间始终存活；
+        // 子目录枚举与目标文件读取全部复用该链，不重新按绝对路径打开中间目录。
+        return await withArchivedDirectoryRoot(sessionsDir, async sessionsDirectory => {
+          const queue: Array<{ path: string; directory: ArchivedDirectoryFd }> = [
+            { path: sessionsDir, directory: sessionsDirectory },
+          ];
+          const openedDirectories: ArchivedDirectoryFd[] = [];
+          try {
+            while (queue.length > 0 && scannedDirs < maxScanDirs) {
+              const current = queue.shift()!;
+              scannedDirs += 1;
+              let entries;
+              try {
+                entries = await readArchivedDirectoryEntries(current.directory);
+              } catch (error) {
+                unreadableDirectoryCount += 1;
+                recordDiagnostic(
+                  current.path,
+                  error instanceof ArchivedSessionReadError ? error.code : 'directory_read_failed',
+                  error instanceof Error ? error.message : String(error),
+                );
+                continue;
+              }
+              for (const ent of entries) {
+                const full = path.join(current.path, ent.name);
+                if (ent.isSymbolicLink()) {
+                  invalidEntryCount += 1;
+                  recordDiagnostic(full, 'symlink_blocked', '归档目录条目是符号链接，已拒绝遍历或读取');
+                  continue;
+                }
+                const isSessionLog = ent.name === 'session.v4.jsonl';
+                const isMeta = ent.name === 'meta.json';
+                // 保留文件名先于目录判断：同名目录/FIFO 等必须是显式文件异常，
+                // 不能被当作普通子目录遍历后静默返回 exact。
+                if ((isSessionLog || isMeta) && !ent.isFile()) {
+                  unreadableFileCount += 1;
+                  recordDiagnostic(full, 'not_regular_file', '归档目标不是普通文件');
+                  continue;
+                }
+                if (ent.isDirectory()) {
+                  try {
+                    const child = await openArchivedChildDirectory(current.directory, ent.name);
+                    openedDirectories.push(child);
+                    queue.push({ path: full, directory: child });
+                  } catch (error) {
+                    unreadableDirectoryCount += 1;
+                    recordDiagnostic(
+                      full,
+                      error instanceof ArchivedSessionReadError ? error.code : 'directory_read_failed',
+                      error instanceof Error ? error.message : String(error),
+                    );
+                  }
+                  continue;
+                }
+                if (!isSessionLog && !isMeta) continue;
+                let raw: unknown;
+                try {
+                  raw = isSessionLog
+                    ? await readFirstJsonLineFromDirectory(current.directory, ent.name, MAX_ARCHIVED_HEADER_BYTES)
+                    : await readSmallJsonFromDirectory(current.directory, ent.name, MAX_ARCHIVED_HEADER_BYTES);
+                } catch (error) {
+                  unreadableFileCount += 1;
+                  recordDiagnostic(
+                    full,
+                    error instanceof ArchivedSessionReadError ? error.code : 'read_failed',
+                    error instanceof Error ? error.message : String(error),
+                  );
+                  continue;
+                }
+                const parsed = parseEntryFromRecord(raw);
+                if (parsed) {
+                  collected.push(parsed);
+                } else {
+                  // 任何合法 JSON 只要无法识别为归档会话（包括缺 lifecycle/archived 字段）
+                  // 都是不可判定条目，必须显式降级为 incomplete，不能静默跳过后返回 exact。
+                  unreadableFileCount += 1;
+                  recordDiagnostic(full, 'invalid_structure', '归档 JSON 缺少有效的归档会话识别字段');
+                }
+              }
+            }
+
+            const truncated = queue.length > 0;
+            const reasons: string[] = [];
+            if (truncated) reasons.push(`历史会话目录超过单次扫描上限 (${maxScanDirs})`);
+            if (unreadableFileCount > 0) reasons.push(`${unreadableFileCount} 个归档文件空白、读取失败、损坏、超限或结构非法`);
+            if (invalidEntryCount > 0) reasons.push(`${invalidEntryCount} 个归档目录条目为符号链接`);
+            if (unreadableDirectoryCount > 0) reasons.push(`${unreadableDirectoryCount} 个会话目录无法读取`);
+            return classifyArchivedResult(collected, realRoot, {
+              incomplete: reasons.length > 0,
+              incompleteReason: reasons.length > 0 ? `${reasons.join('；')}，计数仅反映可判定部分` : undefined,
+              unreadableFileCount,
+              readDiagnostics,
+            });
+          } finally {
+            for (const directory of openedDirectories.reverse()) {
+              await closeArchivedDirectory(directory);
+            }
+          }
+        });
+      } catch (error) {
         return {
           status: 'unavailable',
-          reason: `DSH_HOME 会话目录不存在：${sessionsDir}`,
+          reason: error instanceof Error ? `无法安全打开 DSH sessions 目录: ${error.message}` : '无法安全打开 DSH sessions 目录',
         };
       }
-
-      let realSessionsDir: string;
-      try {
-        const st = await lstat(sessionsDir);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          return { status: 'unavailable', reason: 'DSH sessions 目录为非法符号链接或非目录' };
-        }
-        realSessionsDir = await realpath(sessionsDir);
-      } catch {
-        return { status: 'unavailable', reason: '无法打开 DSH sessions 目录' };
-      }
-
-      const collected: ArchivedSessionEntry[] = [];
-      let scannedDirs = 0;
-      const queue = [realSessionsDir];
-      while (queue.length > 0 && scannedDirs < maxScanDirs) {
-        const dir = queue.shift()!;
-        scannedDirs += 1;
-        let entries;
-        try {
-          entries = await readdir(dir, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const ent of entries) {
-          if (ent.isSymbolicLink()) continue;
-          const full = path.join(dir, ent.name);
-          if (ent.isDirectory()) {
-            queue.push(full);
-            continue;
-          }
-          if (!ent.isFile()) continue;
-          let raw: unknown | null = null;
-          if (ent.name === 'session.v4.jsonl') {
-            raw = await readFirstJsonLineSafe(full);
-          } else if (ent.name === 'meta.json') {
-            raw = await readSmallJsonFileSafe(full);
-          }
-          if (!raw) continue;
-          const parsed = parseEntryFromRecord(raw);
-          if (parsed) collected.push(parsed);
-        }
-      }
-
-      const truncated = queue.length > 0;
-      return classifyArchivedResult(
-        collected,
-        realRoot,
-        truncated ? { incomplete: true, incompleteReason: `历史会话目录超过单次扫描上限 (${maxScanDirs})，计数仅反映已扫描部分` } : {},
-      );
     },
   };
 }
