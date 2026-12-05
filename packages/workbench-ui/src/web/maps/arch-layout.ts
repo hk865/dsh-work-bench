@@ -6,7 +6,7 @@
  * Every number is the board's, so the page draws the same picture. `ArchMap` keeps the board's per-read caches.
  */
 import type { ArchRepoModel } from '../view-model/arch-overview.js';
-import { cycleText, levelEdges, repoFromData, type ArchNode, type ArchRepo, type LevelEdge, type LevelEdges } from './arch-repo.js';
+import { cycleText, levelEdges, repoFromData, type ArchNode, type ArchRepo, type EdgeKind, type LevelEdge, type LevelEdges } from './arch-repo.js';
 import { fmtCount } from '../view-model/text.js';
 
 export type SpecRow = { ids: string[]; box: string | null; band?: boolean; grid?: boolean };
@@ -32,22 +32,53 @@ export type GraphLayout = {
   boxes: Array<{ name: string | null; x: number; y: number; w: number; h: number }>; head: { x: number; y: number };
   w: number; h: number; paths: RoutedPath[]; labels: Record<string, LabelPos>; rects: Rect[]; dense: boolean;
   band: string[]; fwdCount: number; backCount: number; skeletonCount: number;
+  /** 这一层每条边的分层方向分类：只属于本布局，不写回共享的 `LevelEdges.list[i].kind`。 */
+  edgeKind: Record<string, EdgeKind>;
 };
 export type FileEdge = { from: string; to: string; t: boolean };
 export type FilesLayout = { mode: 'files'; key: string; order: string[]; edges: FileEdge[]; w: number };
 export type LevelLayout = GraphLayout | FilesLayout;
 export type ExtraRoute = { paths: RoutedPath[]; labels: Record<string, LabelPos> };
 
+/** 一条边在某个布局里的分层方向：优先读该布局自己的 `edgeKind`（每个宽度缓存各自独立），
+ *  兼容旧数据时再退回共享的 `e.kind`。 */
+export const edgeKindOf = (lay: GraphLayout, e: LevelEdge): EdgeKind => lay.edgeKind[e.id] ?? e.kind ?? 'none';
+
 const snap = (v: number) => Math.round(v - 0.5) + 0.5;
 const r1 = (v: number) => Math.round(v * 10) / 10;
+
+/** 布局缓存的规范宽度键：无有效宽度时沿用设计稿舞台（`'default'`），有效宽度时按 240px 下限取整。
+ *  `ArchMap.layout` 的按宽度缓存、`GraphLayout.key`（按需线 `extra` 以它做缓存）与 16px 档位共用这一口径。 */
+export const widthKeyOf = (canvasWidth?: number): string =>
+  typeof canvasWidth === 'number' && Number.isFinite(canvasWidth) && canvasWidth > 0
+    ? String(Math.max(240, Math.floor(canvasWidth))) : 'default';
 
 /** The count on a line: 未用 for a declared-only edge, the references, or nothing (no label) without a count (polish
  * 121-178 package 3: no 还没接通 on the map). */
 export const edgeText = (e: LevelEdge): string => (e.decl ? '未用' : e.noCount ? '' : fmtCount(e.n));
 
+/** 一个节点的设计宽度（13px 设计 px，见 `nodeSize`）。 */
+const NODE_W = 208;
+
 export function nodeSize(n: ArchNode, io: boolean): NodeSize {
   const k = n.kids.length; const rows = Math.min(3, Math.ceil(k / 12)); const more = k > 36;
-  return { w: 208, h: 10 + 38 + (io ? 18 : 0) + (rows ? 6 + rows * 20 : 0) + (more ? 18 : 0) + 10, rows, more };
+  return { w: NODE_W, h: 10 + 38 + (io ? 18 : 0) + (rows ? 6 + rows * 20 : 0) + (more ? 18 : 0) + 10, rows, more };
+}
+
+/**
+ * 一层一行在当前画布宽度下放得下的节点上限（钳位在 1–4）。
+ *
+ * 节点宽 208px；普通行间距 64px、`band`/`grid` 行间距 24px；舞台左右各留 24px，
+ * 有套框时左侧还要 28px + 64px 标题列、右侧 28px。行内总宽加上这些留白必须 ≤ `canvasWidth`，
+ * 首屏才不会横向溢出。未给有效的 `canvasWidth` 时沿用旧版固定 4 个，保证无参调用完全兼容。
+ */
+export function maxNodesPerRow(canvasWidth?: number, compactGap = false, hasBoxLabel = false): number {
+  if (typeof canvasWidth !== 'number' || !Number.isFinite(canvasWidth) || canvasWidth <= 0) return 4;
+  const gap = compactGap ? 24 : 64;
+  const reserve = hasBoxLabel ? 168 : 104;
+  let count = 4;
+  while (count > 1 && NODE_W * count + gap * (count - 1) > canvasWidth - reserve) count -= 1;
+  return count;
 }
 
 /** Longest-path layers from the dependents down. Cycles are broken where the fewest references run against the main
@@ -114,11 +145,12 @@ export function lpLayers(ids: string[], edges: ReadonlyArray<{ from: string; to:
   return lay;
 }
 
-/** One layer per row, at most four nodes per row (a wider layer continues on the next row). */
-export function layerRows(ids: string[], lay: Record<string, number>): string[][] {
+/** One layer per row, at most `maxPerRow` nodes per row (a wider layer continues on the next row). */
+export function layerRows(ids: string[], lay: Record<string, number>, maxPerRow = 4): string[][] {
+  const per = Math.max(1, Math.min(4, Math.floor(maxPerRow) || 4));
   const vals = ids.map((id) => lay[id]!).filter((v, ii, a) => a.indexOf(v) === ii).sort((a, b) => a - b);
   const rows: string[][] = [];
-  vals.forEach((v) => { const r = ids.filter((id) => lay[id] === v); for (let s = 0; s < r.length; s += 4) rows.push(r.slice(s, s + 4)); });
+  vals.forEach((v) => { const r = ids.filter((id) => lay[id] === v); for (let s = 0; s < r.length; s += per) rows.push(r.slice(s, s + per)); });
   return rows;
 }
 
@@ -377,60 +409,105 @@ export function roundPath(pts: Array<[number, number]>, r: number): string {
 
 /** A level: its nodes layered top → down by their references, non-code / support nodes in a quiet band below. Up to
  * 20 references are drawn; above that only the backbone, and a hovered or selected node's lines on demand. */
-export function graphLayout(R: ArchRepo, E: LevelEdges, L: ArchNode, view: 'sem' | 'dir'): GraphLayout {
+export function graphLayout(R: ArchRepo, E: LevelEdges, L: ArchNode, view: 'sem' | 'dir', canvasWidth?: number): GraphLayout {
   const WGID = 'src/core/work-graph';
   const isSys = L.id === 'SYS'; const dir = view === 'dir'; const wgSem = L.id === WGID && !dir;
   const kids = dir ? R.wgDirs : L.kids; const ids = kids.map((k) => k.id);
   const nodeOf = (id: string) => (R.byId[id] || R.dirById[id])!;
+  /* 舞台居中与每行上限都按 `.ov-canvas` 的可用宽度；无宽度的旧调用仍按设计稿的 1040px。 */
+  const targetW = canvasWidth !== undefined && Number.isFinite(canvasWidth) && canvasWidth > 0
+    ? Math.max(240, Math.floor(canvasWidth)) : 1040;
   const real = E.list.filter((e) => !e.decl);
+  /* 纯声明态兜底：还没有任何观测命中时 `real` 为空，退回同层的正式声明边，让依赖方向仍能分出上下层。 */
+  const sameLevel = (e: LevelEdge, levelIds: string[]) => e.from !== e.to && levelIds.indexOf(e.from) >= 0 && levelIds.indexOf(e.to) >= 0;
   const spec: SpecRow[] = []; let band: string[] = [];
   if (isSys) {
     /* the catalog does not group the top modules: they are one group, layered by their references; the directories no
        module declares are the support band (polish 121-178 package 3: no row is named after one project's layers) */
     const mods = ids.filter((id) => nodeOf(id).kind !== 'band');
     band = ids.filter((id) => nodeOf(id).kind === 'band');
-    const lp = lpLayers(mods, real.filter((e) => mods.indexOf(e.from) >= 0 && mods.indexOf(e.to) >= 0));
-    layerRows(mods, lp).forEach((r) => spec.push({ ids: r, box: null }));
+    const mainMax = maxNodesPerRow(canvasWidth, false, band.length > 0);
+    const realModEdges = real.filter((e) => sameLevel(e, mods));
+    const lp = lpLayers(mods, realModEdges.length > 0 ? realModEdges : E.list.filter((e) => sameLevel(e, mods)));
+    layerRows(mods, lp, mainMax).forEach((r) => spec.push({ ids: r, box: null }));
   } else {
     const linked: Record<string, boolean> = {}; real.forEach((e) => { linked[e.from] = true; linked[e.to] = true; });
-    const main = ids.filter((id) => linked[id] || nodeOf(id).code > 0);
-    if (!main.length) { for (let s = 0; s < ids.length; s += 4) spec.push({ ids: ids.slice(s, s + 4), box: null, grid: true }); }
-    else {
+    /* 同层纯声明端点：没有代码文件、也没有观测边的两个子模块只要有一条正式声明依赖，也应参与纵向分层，
+       而不是掉进同排 `grid`。`band` 端点是支撑节点，不拉进主链。 */
+    const declLinked: Record<string, boolean> = {};
+    E.list.forEach((e) => {
+      if (!e.decl || e.from === e.to) return;
+      if (ids.indexOf(e.from) < 0 || ids.indexOf(e.to) < 0) return;
+      if (nodeOf(e.from).kind === 'band' || nodeOf(e.to).kind === 'band') return;
+      declLinked[e.from] = true; declLinked[e.to] = true;
+    });
+    const main = ids.filter((id) => linked[id] || declLinked[id] || nodeOf(id).code > 0);
+    if (!main.length) {
+      const gridMax = maxNodesPerRow(canvasWidth, true, false);
+      for (let s = 0; s < ids.length; s += gridMax) spec.push({ ids: ids.slice(s, s + gridMax), box: null, grid: true });
+    } else {
       band = ids.filter((id) => main.indexOf(id) < 0);
-      const lp = lpLayers(main, real.filter((e) => main.indexOf(e.from) >= 0 && main.indexOf(e.to) >= 0));
-      /* WorkGraph uses the catalog's own layer name as the one box title. */
-      layerRows(main, lp).forEach((r) => spec.push({ ids: r, box: wgSem ? L.name : null }));
+      /* WorkGraph uses the catalog's own layer name as the one box title; 有套框时左侧多出 64px 标题列。 */
+      const mainMax = maxNodesPerRow(canvasWidth, false, band.length > 0 || wgSem);
+      const realModEdges = real.filter((e) => sameLevel(e, main));
+      const lp = lpLayers(main, realModEdges.length > 0 ? realModEdges : E.list.filter((e) => sameLevel(e, main)));
+      layerRows(main, lp, mainMax).forEach((r) => spec.push({ ids: r, box: wgSem ? L.name : null }));
     }
   }
-  for (let s = 0; s < band.length; s += 4) spec.push({ ids: band.slice(s, s + 4), box: isSys ? '支撑' : '不参与引用', band: true });
-  /* edge kinds: along the layering, or against it (closes an observed cycle) */
+  /* band/grid 行用更紧的 24px 间距；band 行总是带套框（支撑 / 不参与引用）。 */
+  const bandMax = maxNodesPerRow(canvasWidth, true, true);
+  for (let s = 0; s < band.length; s += bandMax) spec.push({ ids: band.slice(s, s + bandMax), box: isSys ? '支撑' : '不参与引用', band: true });
+  /* edge kinds: along the layering, or against it (closes an observed cycle). 分类存在本布局自己的 `edgeKind`
+     上，不再写回共享的 `E.list[i].kind`：不同宽度（不同缓存）各自持有自己的分层方向，无参调用也不会覆写
+     正在被有宽度布局消费的分类。 */
   const rowOf: Record<string, number> = {}; spec.forEach((r, ri) => r.ids.forEach((id) => { rowOf[id] = ri; }));
+  const edgeKind: Record<string, EdgeKind> = {};
   E.list.forEach((e) => {
     const a = rowOf[e.from]; const b = rowOf[e.to];
-    if (a === undefined || b === undefined) e.kind = 'none';
-    else if (b > a) e.kind = 'fwd';
+    if (a === undefined || b === undefined) edgeKind[e.id] = 'none';
+    else if (b > a) edgeKind[e.id] = 'fwd';
     /* The only observed edges are module dependencies; draw them at their own level instead of treating a same-row
        module edge as a cycle. */
-    else if (nodeOf(e.from).kind !== 'file' && nodeOf(e.to).kind !== 'file') e.kind = 'fwd';
-    else e.kind = 'back';
+    else if (nodeOf(e.from).kind !== 'file' && nodeOf(e.to).kind !== 'file') edgeKind[e.id] = 'fwd';
+    else edgeKind[e.id] = 'back';
   });
-  const fwd = E.list.filter((e) => e.kind === 'fwd'); const back = E.list.filter((e) => e.kind === 'back');
+  const fwd = E.list.filter((e) => edgeKind[e.id] === 'fwd'); const back = E.list.filter((e) => edgeKind[e.id] === 'back');
   const dense = fwd.length > 20;
-  /* a dense level draws its backbone: a reference already reachable through other groups is not drawn twice */
-  const skeleton = dense && !dir ? transitiveReduction(fwd) : [];
+  /* a dense level draws its backbone: a reference already reachable through other groups is not drawn twice.
+     传递约简只适用于 DAG：向上的模块间边也被标成 fwd（见上），把含双向互引的边集整包交给约简会把
+     循环图约成 0 条边。这里只对行号严格递增的向下子集做约简，同层/向上边原样保留作为循环代表边。 */
+  const downward = fwd.filter((e) => rowOf[e.to]! > rowOf[e.from]!);
+  const nonDownward = fwd.filter((e) => rowOf[e.to]! <= rowOf[e.from]!);
+  const skeleton = dense && !dir ? transitiveReduction(downward).concat(nonDownward) : [];
   const deflt = (dir ? back : []).concat(dense ? skeleton : fwd);
   const size: Record<string, NodeSize> = {}; ids.forEach((id) => { size[id] = nodeSize(nodeOf(id), dense && !spec[rowOf[id]!]!.band); });
-  const pos = placeX(spec, size, E.list.filter((e) => e.kind !== 'none'));
+  const pos = placeX(spec, size, E.list.filter((e) => edgeKind[e.id] !== 'none'));
   /* a project without modules (an adopted catalog that lists none) is the empty stage */
   const placed = Object.values(pos);
   let minX = placed.length ? Math.min(...placed.map((p) => p.x)) : 0; let maxX = placed.length ? Math.max(...placed.map((p) => p.x + p.w)) : 0;
-  /* a box carries its name in a 64px column on its left, so it needs little room above its first row */
-  const MINW = 1040; const MARG = 24; const LBL = spec.some((r) => r.box) ? 64 : 0;
-  const ox = Math.round(Math.max(MARG + 28 + LBL, (MINW - (maxX - minX)) / 2) - minX);
+  /* a box carries its name in a 64px column on its left, so it needs little room above its first row; the stage is
+     the canvas' own width, so a short row is centred inside it instead of past its right edge */
+  const MARG = 24; const LBL = spec.some((r) => r.box) ? 64 : 0;
+  const ox = Math.round(Math.max(MARG + 28 + LBL, (targetW - (maxX - minX)) / 2) - minX);
   Object.keys(pos).forEach((id) => { pos[id]!.x += ox; pos[id]!.cx += ox; });
   minX += ox; maxX += ox;
-  /* plan the default edges (lanes, ports, tracks per gap), then the rows' y from the tracks they need */
-  const plan = planEdges(spec, pos, deflt);
+  /* 左移越界保护：居中只看节点范围，`planEdges` 仍可能把回跳边路排在节点左侧，使套框/舞台左边界越过
+     `MARG` 甚至变成负数（窄画布单列 + 多条边时）。先按第一版计划预估左边界，越界就把整层右移再重算计划，
+     保证 `plan.bundles`/`gaps` 与 `pos`、`boxes` 的坐标一致，所有 x 不落到画布外。 */
+  const lanesOf = (p: EdgePlan): { lo: number; hi: number } => {
+    let lo = minX; let hi = maxX;
+    p.bundles.forEach((B) => { lo = Math.min(lo, B.x - 10); hi = Math.max(hi, B.x + 10); });
+    return { lo, hi };
+  };
+  let plan = planEdges(spec, pos, deflt);
+  const pre = lanesOf(plan);
+  const bx0Pre = Math.min(minX - 28, pre.lo - 12) - LBL;
+  if (bx0Pre < MARG) {
+    const dx = Math.ceil(MARG - bx0Pre);
+    Object.keys(pos).forEach((id) => { pos[id]!.x += dx; pos[id]!.cx += dx; });
+    minX += dx; maxX += dx;
+    plan = planEdges(spec, pos, deflt);
+  }
   const TOP = 52; const PADT = 14; const PADB = 14; const EZ = 14; const NZ = 28; const TP = 7;
   const MING = dense ? 72 : 56;
   const boxStart = (ri: number) => !!spec[ri]!.box && (ri === 0 || spec[ri - 1]!.box !== spec[ri]!.box);
@@ -454,8 +531,7 @@ export function graphLayout(R: ArchRepo, E: LevelEdges, L: ArchNode, view: 'sem'
   });
   Object.keys(pos).forEach((id) => { pos[id]!.y = rowY[pos[id]!.row]!; });
   /* boxes: consecutive rows of one cluster share one full-width box */
-  let lanesL = minX; let lanesR = maxX;
-  plan.bundles.forEach((B) => { lanesL = Math.min(lanesL, B.x - 10); lanesR = Math.max(lanesR, B.x + 10); });
+  const { lo: lanesL, hi: lanesR } = lanesOf(plan);
   const bx0 = Math.min(minX - 28, lanesL - 12) - LBL; const bx1 = Math.max(maxX + 28, lanesR + 12);
   const boxes: GraphLayout['boxes'] = [];
   spec.forEach((r, ri) => {
@@ -464,7 +540,9 @@ export function graphLayout(R: ArchRepo, E: LevelEdges, L: ArchNode, view: 'sem'
     const y0 = rowY[ri]! - PADT + 2; const y1 = rowY[rj]! + rowH[rj]! + PADB - 2;
     boxes.push({ name: r.box, x: bx0, y: y0, w: bx1 - bx0, h: y1 - y0 });
   });
-  const w = Math.max(MINW, Math.ceil(bx1 + MARG)); const h = Math.ceil(y + 28);
+  /* 舞台宽度至少是画布可用宽度；内容边界 `bx1` 已含 28px 右边距，若它落在目标宽度内就不再额外追加 MARG，
+     避免窄画布下单个 208px 节点把 300px 舞台无端撑大（旧实现会撑到 312/320px）。 */
+  const w = bx1 <= targetW ? targetW : Math.ceil(bx1 + MARG); const h = Math.ceil(y + 28);
   const geo: Geo = { pos, rowY, rowH, gapTop, gapH, EZ, NZ };
   const paths = routePaths(plan, geo);
   const rects: Rect[] = Object.keys(pos).map((id) => ({ x: pos[id]!.x, y: pos[id]!.y, w: pos[id]!.w, h: pos[id]!.h }))
@@ -472,8 +550,8 @@ export function graphLayout(R: ArchRepo, E: LevelEdges, L: ArchNode, view: 'sem'
   paths.forEach((p) => { p.text = edgeText(p.e); });
   const labels = placeLabels(paths, rects, []);
   const order: string[] = []; spec.forEach((r) => r.ids.forEach((id) => order.push(id)));
-  return { mode: 'graph', key: L.id + '|' + view, view, spec, order, pos, size, rowOf, geo, plan, boxes, head: { x: bx0 + 4, y: 14 }, w, h,
-    paths, labels, rects, dense, band, fwdCount: fwd.length, backCount: back.length, skeletonCount: skeleton.length };
+  return { mode: 'graph', key: L.id + '|' + view + '|' + widthKeyOf(canvasWidth), view, spec, order, pos, size, rowOf, geo, plan, boxes, head: { x: bx0 + 4, y: 14 }, w, h,
+    paths, labels, rects, dense, band, fwdCount: fwd.length, backCount: back.length, skeletonCount: skeleton.length, edgeKind };
 }
 
 /** Files of one group, ordered by their references inside it (a file comes before the files it references). */
@@ -523,14 +601,19 @@ export class ArchMap {
     return hit;
   }
 
-  /** The level's layout; a graph layout also sets each of the level's edges' `kind`. */
-  layout(lid: string, view: 'sem' | 'dir'): LevelLayout {
-    const key = lid + '|' + view;
+  /** The level's layout; a graph layout keeps its own per-layout edge kinds in `GraphLayout.edgeKind`.
+   *  `canvasWidth` 是 `.ov-canvas` 的可用宽度（设计 px）：只影响图布局的居中舞台宽度与每行上限；
+   *  缓存 key 用 `widthKeyOf` 与 `GraphLayout.key` 同一口径，无参调用沿用默认 1040px 舞台，旧调用 100% 兼容。
+   *  文件列表布局与宽度无关，用宽度无关键 `lid + '|files'`，不随宽度重复缓存；容量超 40 淘汰最早条目。 */
+  layout(lid: string, view: 'sem' | 'dir', canvasWidth?: number): LevelLayout {
+    const L = this.repo.byId[lid]!;
+    const files = view === 'sem' && L.kids.length > 0 && L.kids.every((k) => k.kind === 'file');
+    const key = files ? lid + '|files' : lid + '|' + view + '|' + widthKeyOf(canvasWidth);
     let hit = this.layoutAt.get(key);
     if (!hit) {
-      const L = this.repo.byId[lid]!;
-      hit = view === 'sem' && L.kids.length > 0 && L.kids.every((k) => k.kind === 'file')
-        ? filesLayout(this.repo, L) : graphLayout(this.repo, this.edges(lid, view), L, view);
+      hit = files ? filesLayout(this.repo, L) : graphLayout(this.repo, this.edges(lid, view), L, view, canvasWidth);
+      /* 缓存容量上限 40：插入前先淘汰最早键，稳定保持 `size <= 40`（`> 40` 会先长到 41 再淘汰）。 */
+      if (this.layoutAt.size >= 40) this.layoutAt.delete(this.layoutAt.keys().next().value!);
       this.layoutAt.set(key, hit);
     }
     return hit;
@@ -550,7 +633,7 @@ export class ArchMap {
     paths.forEach((p) => { p.text = textOf ? String(textOf(p.e)) : edgeText(p.e); });
     const taken = lay.rects.concat(Object.keys(lay.labels).map((k) => ({ x: lay.labels[k]!.x, y: lay.labels[k]!.y, w: lay.labels[k]!.w, h: 16 })));
     const res = { paths, labels: placeLabels(paths, taken, lay.paths) };
-    if (this.extraAt.size > 40) this.extraAt.delete(this.extraAt.keys().next().value!);
+    if (this.extraAt.size >= 40) this.extraAt.delete(this.extraAt.keys().next().value!);
     this.extraAt.set(key, res);
     return res;
   }

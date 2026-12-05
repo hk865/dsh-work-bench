@@ -343,7 +343,7 @@
 | `D07` | `index.html` 无 icon；`/workbench/favicon.ico` 与根 `/favicon.ico` 均 404 | **已修复（`gpt-6.2-sol` R5 APPROVED）**：HTML 内联 SVG `<link rel="icon">`；`/workbench/favicon.ico` 与独立服根 `/favicon.ico` 返回 200 `image/svg+xml`；真实浏览与交互 0 个 Console/Page/HTTP>=400（注：DSH Web Host 根 `/favicon.ico` 归属宿主外壳而非 `/workbench` 前缀插件） | 07b、08a、N0 |
 | `D08` | 归档三态无 UI 出口；读取失败静默；`counts.archived` 只算 Epic 投影；DSH-only 入口消失；`archivedSub` 死参；展开后 tip 不变 | UI 表达 exact/partial/unavailable 与失败重试；入口条件纳入会话源计数；去掉死参 | 05a–e |
 | `D09` | `role-lines/operations` 恒空 → “再深一层/停止探索/继续探索”永不出现；deepen `moduleId` 入参错位；回执恒成功；stop no-op；continue 重写 catalog | 真实 operation 投影；入参/回执/停止对齐；continue 不再覆盖 catalog | 02c |
-| `D10` | 观测边在 UI 永不渲染（file 端被丢弃）；overlay/collision 无 Web 展示；`catalogIncomplete` 被丢弃（伪零碰撞风险） | 或补渲染，或明确 API-only；暴露 catalogIncomplete | 02a/e |
+| `D10` | 观测边在 UI 永不渲染（file 端被丢弃）；overlay/collision 无 Web 展示；`catalogIncomplete` 被丢弃（伪零碰撞风险） | **已修复（`feat/arch-d10-layered-layout`）**：`projectFileGraphToObserved` 按最长合法路径前缀把 `file:` 依赖聚合成 `module:<from> -> module:<to>` 边（保留原有 `file:` 边；同模块内部边与并列平局跳过；`count` 累加真实文件引用次数），SYS 层因此呈现真实的非 `decl` 引用边与引用次数，不再全部标成 `未用`；纯声明态（无观测命中）回退用正式声明边纵向分层；图布局按 `.ov-canvas` 实测宽度自适应每行节点上限（1–4）与居中舞台（不再用 1040px 偏移把行推出右边界）；回归单测 `packages/workbench-ui/tests/arch-d10-layout.test.ts`。**仍开放**：overlay/collision 无 Web 展示；`catalogIncomplete` 仍被丢弃（伪零碰撞风险）。02b 中“UI 本就不画观测边”的旧断言随本修复失效，执行时以本行为准 | 02a/e |
 | `D11` | 正式采纳/修订/捕获无 handler；UI 无入口；架构写不校验 `writeAllowed` | 明确定义为未实现（404 负例），或补正式路径 | 02f、08b |
 | `D12` | Goals 冲突只有 2 个 adapter 选项，`CONFLICT_HOW` 三词无命中；Plan 无版本选择器 | 统一选项/按实际数据；删除版本选择假设 | 06a、03c |
 | `D13` | 同值 `?sem=` 不重开语义层；loading/empty/error 右栏空 `.ov-intro`；图例缺 `s-empty` 样本；`.s-empty` 无样式 | 同值可重开；空态不渲染空容器；图例/样式补齐 | 02a/b |
@@ -352,6 +352,8 @@
 | `D16` | 探索/架构回执丢弃真实结果（deepenedModules 等）；`architecture/overlays` 不在契约 union | 回执带真实结果；契约补路由或删除 | 02c/e |
 
 > **Stage 2A–2C 修复登记（2026-12，分支 `feat/ui-polish-and-e2e-matrix`）**：`D01`、`D05`、`D07` 已修复并补中文单测（`packages/workbench-ui/tests/decide-note-review.test.ts`、`ui-polish-fixes.test.ts`），经 `gpt-6.2-sol` R5 `APPROVED` 与 `2560×1440` 真实 Chrome 走查验证通过；`D02`–`D04`、`D06`、`D08`–`D16` 仍未修，本表继续保留其 open 记录。
+>
+> **D10 修复登记（2026-12，分支 `feat/arch-d10-layered-layout`）**：观测文件边按模块聚合（`adapter/project-architecture.ts`）、纯声明态纵向分层兜底与 `.ov-canvas` 宽度自适应每行上限/居中舞台（`web/maps/arch-layout.ts`、`web/pages/ArchOverview/ArchCanvas.tsx`/`ArchOverviewPage.tsx`/`view.ts`）已完成，并补中文单测 `packages/workbench-ui/tests/arch-d10-layout.test.ts`；overlay/collision 的 Web 展示与 `catalogIncomplete` 暴露仍为 open 项，不随本次修复关闭。
 
 ---
 

@@ -85,6 +85,16 @@ export function ArchOverviewPage() {
   const set = useCallback((p: Patch) => setS((prev) => ({ ...prev, ...(typeof p === 'function' ? p(prev) : p) })), []);
   const [needle, setNeedle] = useState('');
   const [anchor, setAnchor] = useState<string | null>(null);
+  /* `.ov-canvas` 的可用宽度（设计 px，SSR/未挂载前为 null = 默认舞台）；变化时重算布局。 */
+  const [canvasWidth, setCanvasWidth] = useState<number | null>(null);
+  /* 16px 档位防抖：分隔条拖动时不必每像素重算一次布局；宽度不变则不重渲染。
+     向下取整到 16px 档，档位宽度绝不超过量到的 `clientWidth`（四舍五入会多出最多 15px，触发横向滚动条，
+     滚动条再挤占宽度形成纵/横互相触发的抖动）；低于 240px 的极端窄画布保留真实宽度。 */
+  const onCanvasWidth = useCallback((width: number) => {
+    if (!Number.isFinite(width) || width <= 0) return;
+    const snapped = width < 240 ? Math.max(1, Math.floor(width)) : Math.max(240, Math.floor(width / 16) * 16);
+    setCanvasWidth((prev) => (prev === snapped ? prev : snapped));
+  }, []);
   const reads = useArchReads(goalId, { needle, workOnly: s.workOnly, anchor, semantic: s.semOn, semPick: semPickParam });
   const actions = useArchActions(reads.scope?.scope ?? null);
   const { theme } = useTheme();
@@ -152,8 +162,10 @@ export function ArchOverviewPage() {
       return next;
     }, { replace: true });
   }, [s.aroot, s.asel, params, setParams, ctx, set]);
-  const view: ArchView | null = useMemo(() => (ctx && nav ? buildView(ctx, s, { nav, sem: { set, check, reload: semReload, mainHref } }) : null),
-    [ctx, nav, s, set, check, semReload, mainHref]);
+  const view: ArchView | null = useMemo(() => (ctx && nav
+    ? buildView(ctx, s, { nav, sem: { set, check, reload: semReload, mainHref } }, canvasWidth ?? undefined)
+    : null),
+    [ctx, nav, s, set, check, semReload, mainHref, canvasWidth]);
 
   /* Enter while the search is still pausing: read now and open the first hit when it lands */
   const openFirst = () => {
@@ -241,6 +253,7 @@ export function ArchOverviewPage() {
       </PageBar>
       <div className="ov-body">
         <ArchCanvas view={view} blank={blank} explore={explore} commits={commits} unhover={() => set({ hover: null })} unhoverE={() => set({ hoverE: null })}
+          onWidth={onCanvasWidth}
           onView={(v) => set((p) => (v === 'sem' ? { view: 'sem', hover: null, hoverE: null, asel: p.asel && ready?.map.repo.dirById[p.asel] ? null : p.asel }
             : { view: 'dir', hover: null, hoverE: null }))} />
         <ArchSide view={view} commit={commit} mainHref={mainHref} semReload={semReload} scope={reads.scope?.scope ?? null} onOpenFile={openArchFile} pick={sidePickOf(s)} />

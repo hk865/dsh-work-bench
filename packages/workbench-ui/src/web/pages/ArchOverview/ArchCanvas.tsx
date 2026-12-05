@@ -20,6 +20,8 @@ export type CanvasProps = {
   explore: CaptionRow[];
   commits: CaptionRow[];
   onView(view: 'sem' | 'dir'): void;
+  /** `.ov-canvas` 的真实可用宽度（设计 px）变化时回报，页面据此重算布局；不给就不量。 */
+  onWidth?(width: number): void;
   unhover(): void;
   unhoverE(): void;
 };
@@ -118,7 +120,7 @@ function Files({ f, unhover }: { f: FilesView; unhover(): void }) {
   );
 }
 
-export function ArchCanvas({ view: v, blank, explore, commits, onView, unhover, unhoverE }: CanvasProps) {
+export function ArchCanvas({ view: v, blank, explore, commits, onView, onWidth, unhover, unhoverE }: CanvasProps) {
   const scale = useUiScale();
   const card = v?.card ?? null;
   /* the page's main, on its own and 放大; a pane beside the conversation leaves that to the conversation (one main) */
@@ -131,6 +133,24 @@ export function ArchCanvas({ view: v, blank, explore, commits, onView, unhover, 
      the node already current for the work (read on the first screen) is a new pick too */
   const nowKey = (now ?? '') + (v?.det ? ' picked' : '');
   useLayoutEffect(() => { keepNowInView(box.current); }, [nowKey]);
+  /* `.ov-canvas` 的真实可用宽度：ResizeObserver 监听大窗格/全屏展开/分隔条拖动等容器尺寸变化，
+     按字号比例换算回 13px 设计 px 后交给页面重算布局（未挂载或不支持 ResizeObserver 时页面用默认宽度）。
+     一律向下取整：四舍五入会把 767.76 变成 768，哪怕只多半个像素也可能触发横向滚动条并形成抖动。 */
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el === null || typeof ResizeObserver === 'undefined') return undefined;
+    const report = (cssWidth: number): void => {
+      const width = Math.floor(cssWidth / (scale || 1));
+      if (width > 0) onWidth?.(width);
+    };
+    report(el.clientWidth || 0);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      report(entry ? entry.contentRect.width : (el.clientWidth || 0));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [onWidth, scale]);
   return (
     <section className={'ov-canvas ' + pan.className} aria-label="分层架构图" role={beside ? undefined : 'main'} ref={box} {...pan.bind}>
       <ConnectionNote />
