@@ -13,6 +13,7 @@ import type { QualityGateService } from '@dsh-workbench/quality-gate';
 import type { RolesEpicService } from '@dsh-workbench/roles-epic';
 import type { WorkbenchGraphService } from '@dsh-workbench/workbench-graph';
 import { WorkbenchHostAdapter } from './adapter.js';
+import { createDshArchivedSessionsSource } from './adapter/archived-sessions.js';
 import {
   createAssetAllowlistLoader,
   handleWorkbenchHttpRequest,
@@ -83,6 +84,10 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
     workbenchGraph,
     rolesEpic,
     qualityGate,
+    archivedSessionsSource: createDshArchivedSessionsSource({
+      hostSessions: ctxLike.get?.('sessions'),
+      dshHome: process.env['DSH_HOME'],
+    }),
     changeFeed,
     persistUiState: config.persistUiState !== false,
   });
@@ -317,6 +322,8 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
 }
 
 export * from './adapter-helpers.js';
+export * from './adapter/archived-sessions.js';
+export * from './adapter/skill-candidates.js';
 export * from './adapter.js';
 export * from './routes.js';
 export * from './security.js';

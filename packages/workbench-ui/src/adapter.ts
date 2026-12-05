@@ -25,6 +25,7 @@ import {
 } from './adapter/shared.js';
 import type { AdapterRouteContext, SettingsState } from './adapter/route-context.js';
 import { handleArchitectureRoute } from './adapter/routes-architecture.js';
+import { type ArchivedSessionsSource } from './adapter/archived-sessions.js';
 import { handleExecutionsRoute } from './adapter/routes-executions.js';
 import { handleGoalsTasksRoute } from './adapter/routes-goals-tasks.js';
 import { handleRequestsDecisionsRoute } from './adapter/routes-requests-decisions.js';
@@ -54,6 +55,7 @@ export interface WorkbenchHostAdapterOptions {
   workbenchGraph?: WorkbenchGraphService;
   rolesEpic?: RolesEpicService;
   qualityGate?: QualityGateService;
+  archivedSessionsSource?: ArchivedSessionsSource;
   changeFeed?: WorkbenchChangeFeed;
   /** 是否把临时会话/通知游标缓存在 `.workbench/local/ui-state.json`（默认 false，测试全内存）。 */
   persistUiState?: boolean;
@@ -91,6 +93,7 @@ export class WorkbenchHostAdapter {
   private readonly workbenchGraph?: WorkbenchGraphService;
   private readonly rolesEpic?: RolesEpicService;
   private readonly qualityGate?: QualityGateService;
+  private readonly archivedSessionsSource?: ArchivedSessionsSource;
   private readonly changeFeed?: WorkbenchChangeFeed;
   private readonly persistUiState: boolean;
   private readonly runStepStore: RunStepStore;
@@ -100,6 +103,7 @@ export class WorkbenchHostAdapter {
     this.workbenchGraph = options.workbenchGraph;
     this.rolesEpic = options.rolesEpic;
     this.qualityGate = options.qualityGate;
+    this.archivedSessionsSource = options.archivedSessionsSource;
     this.changeFeed = options.changeFeed;
     this.persistUiState = options.persistUiState === true;
     this.runStepStore = new RunStepStore({
@@ -429,6 +433,7 @@ export class WorkbenchHostAdapter {
       workbenchGraph: this.workbenchGraph,
       rolesEpic: this.rolesEpic,
       qualityGate: this.qualityGate,
+      archivedSessionsSource: this.archivedSessionsSource,
       runStepStore: this.runStepStore,
       findWorkspace: (scope) => this.findWorkspace(scope),
       emitChange: (projectId, kinds) => this.emitChange(projectId, kinds),

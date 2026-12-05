@@ -539,7 +539,7 @@ const KIND_WORD: Record<string, string> = {
   member_creation: '成员创建', rework_request: '返工请求', handoff_approval: '交接确认',
   adviser_creation: '参谋创建', module_maintainer_assignment: '模块维护者指派',
   repair_approval: '修复确认', structural_proposal: '结构提案', role_capacity: '容量',
-  role_line_change: '工作线变更', node_review: '节点审核',
+  role_line_change: '工作线变更', node_review: '节点审核', skill_candidate: '技能沉淀建议',
 };
 
 const STATE_WORD: Record<string, string> = {
@@ -802,7 +802,7 @@ export function hasAnswerBox(card: DecisionCardV1): boolean {
  * its three choices as well. */
 const OPTION_REQUIRED_SOURCE_KINDS: readonly string[] = ['action_release', 'unknown_call_review', 'member_creation',
   'rework_request', 'handoff_approval', 'adviser_creation', 'module_maintainer_assignment', 'repair_approval',
-  'structural_proposal', 'role_capacity', 'role_line_change'];
+  'structural_proposal', 'role_capacity', 'role_line_change', 'skill_candidate'];
 
 /** Y11: whether the card's choices must be shown and, for a conflict card,
  * picked. The server's own set decides: a planning question that carries

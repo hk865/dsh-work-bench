@@ -7,6 +7,7 @@ import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
 import type { KnowledgeDriftReport, LoadedArchitectureCatalog, NoteFileV1, WorkbenchGraphService } from '@dsh-workbench/workbench-graph';
 import type { NoticeCategoryV1, NoticePositionV1 } from '../contracts/goal-decisions.js';
 import type { BootstrapResponse, ChangeKind, CoreScope } from '../contracts/host-http.js';
+import type { ArchivedSessionsSource } from './archived-sessions.js';
 import type { RunStepStore } from './run-step-store.js';
 import type {
   CachedFileGraph,
@@ -46,6 +47,7 @@ export interface AdapterRouteContext {
   readonly workbenchGraph?: WorkbenchGraphService;
   readonly rolesEpic?: RolesEpicService;
   readonly qualityGate?: QualityGateService;
+  readonly archivedSessionsSource?: ArchivedSessionsSource;
   readonly runStepStore: RunStepStore;
   findWorkspace(scope: CoreScope): WorkspaceRegistration | null;
   emitChange(projectId: string, kinds: readonly ChangeKind[]): void;

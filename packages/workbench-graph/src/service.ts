@@ -40,6 +40,14 @@ import {
   runProjectWorktreeOverlay,
   runPublishSharedContractNote,
 } from './overlay-ops.js';
+import {
+  BUILTIN_FTS_MEMORY_SOURCE_ID,
+  createFtsKnowledgeMemorySource,
+  createHybridRrfMemorySource,
+  type BuiltinFtsMemorySourceOptions,
+  type HybridRrfMemorySourceOptions,
+} from './memory-source.js';
+import { runRecordEpicReflection, type EpicReflectionInput } from './reflection-ops.js';
 import { ReconcileScheduler, type KnowledgeProbeFn } from './reconcile-scheduler.js';
 import { runReconcile } from './reconcile-ops.js';
 import {
@@ -195,6 +203,33 @@ export class WorkbenchGraphService {
 
   listKnowledgeSources(): readonly KnowledgeMemorySource[] {
     return [...this.knowledgeSources.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /** 注册基于已有 SQLite FTS5（`workbench_notes_fts`）的内置项目记忆只读源（严格排除 Reviewer）。 */
+  enableBuiltinFtsMemorySource(opts: BuiltinFtsMemorySourceOptions = {}): () => void {
+    const id = opts.id?.trim() || BUILTIN_FTS_MEMORY_SOURCE_ID;
+    const existing = this.knowledgeSources.get(id);
+    if (existing) {
+      return () => {
+        if (this.knowledgeSources.get(id) === existing) {
+          this.knowledgeSources.delete(id);
+        }
+      };
+    }
+    return this.registerKnowledgeSource(createFtsKnowledgeMemorySource(this.store, opts));
+  }
+
+  /** 将内置 FTS 记忆源与外部向量/语义检索适配器经 RRF 融合并注册到投影后端（严禁向 Reviewer 暴露）。 */
+  registerHybridMemorySources(
+    externalSources: readonly KnowledgeMemorySource[],
+    opts: HybridRrfMemorySourceOptions & { ftsOptions?: BuiltinFtsMemorySourceOptions } = {},
+  ): () => void {
+    const ftsSource = createFtsKnowledgeMemorySource(this.store, opts.ftsOptions);
+    const hybrid = createHybridRrfMemorySource([ftsSource, ...externalSources], opts);
+    if (this.knowledgeSources.has(hybrid.id)) {
+      this.knowledgeSources.delete(hybrid.id);
+    }
+    return this.registerKnowledgeSource(hybrid);
   }
 
   /** 为指定 Role 作用域创建与存储解耦的只读上下文投影器（供 M3 roles-epic 消费）。 */
@@ -501,6 +536,9 @@ export class WorkbenchGraphService {
   }
   async recordNote(workspaceRoot: string, input: RecordNoteInput, opts: { lineRef?: string } = {}): Promise<RecordNoteResult> {
     return runRecordNote(this.asHost(), workspaceRoot, input, opts);
+  }
+  async recordEpicReflection(workspaceRoot: string, input: EpicReflectionInput): Promise<RecordNoteResult> {
+    return runRecordEpicReflection(this.asHost(), (root, noteIn) => this.recordNote(root, noteIn), workspaceRoot, input);
   }
   async verifyNote(workspaceRoot: string, noteId: string, opts: { updatedBy?: string; lineRef?: string; expectedWriteRev?: number } = {}): Promise<VerifyNoteResult> {
     return runVerifyNote(this.asHost(), workspaceRoot, noteId, opts);

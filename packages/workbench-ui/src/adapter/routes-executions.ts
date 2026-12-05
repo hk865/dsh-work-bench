@@ -15,6 +15,7 @@ import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-s
 import type { ArchivedLinePageV1 } from '../contracts/work-line.js';
 import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
 import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
+import { projectArchivedSessionToLineRow } from './archived-sessions.js';
 import { projectActivityForEpic } from './project-activity.js';
 import { projectDecisionQueue } from './project-decisions.js';
 import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
@@ -112,6 +113,31 @@ export async function handleExecutionsRoute(
       case 'lines/archived': {
         const epics = ctx.listEpicsForWorkspace(ws);
         const { archivedRows } = projectWorkLinesList(scope, epics, ctx.pinnedSessions, ctx.rolesEpic);
+        const archivedRes = ctx.archivedSessionsSource
+          ? await ctx.archivedSessionsSource.listArchivedSessions(ws.root)
+          : null;
+
+        const mergedBySid = new Map<string, typeof archivedRows[number]>();
+        for (const r of archivedRows) {
+          const sid = (r.key as { sessionId?: string }).sessionId ?? '';
+          if (sid) mergedBySid.set(sid, r);
+        }
+        if (archivedRes?.status === 'ready') {
+          for (const sess of archivedRes.sessions) {
+            if (!mergedBySid.has(sess.sessionId)) {
+              mergedBySid.set(sess.sessionId, projectArchivedSessionToLineRow(scope.projectId, sess));
+            }
+          }
+        }
+        const combinedRows = [...mergedBySid.values()].sort((a, b) => {
+          const tA = Date.parse(a.lastActivityAt);
+          const tB = Date.parse(b.lastActivityAt);
+          if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) return tB - tA;
+          const sidA = (a.key as { sessionId?: string }).sessionId ?? '';
+          const sidB = (b.key as { sessionId?: string }).sessionId ?? '';
+          return sidA.localeCompare(sidB);
+        });
+
         const pageInput = asRec(input.page);
         // 每页条数默认 100，钳制在 1..200 之间
         const rawLimit =
@@ -123,18 +149,25 @@ export async function handleExecutionsRoute(
         const rawCursor = asStr(pageInput.cursor);
         const parsedOffset = /^\d+$/.test(rawCursor) ? Number.parseInt(rawCursor, 10) : 0;
         const offset = Number.isSafeInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
-        const rows = archivedRows.slice(offset, offset + limit);
+        const rows = combinedRows.slice(offset, offset + limit);
         const nextOffset = offset + rows.length;
-        const nextCursor = nextOffset < archivedRows.length ? String(nextOffset) : null;
-        // 外部历史会话归档索引尚未接入，按 ArchivedLinePageV1 契约返回 unavailable，不伪造 exact 0
+        const nextCursor = nextOffset < combinedRows.length ? String(nextOffset) : null;
         const archivedPage: ArchivedLinePageV1 = {
           rows,
           nextCursor,
           sourceCursor: cursorFromIso(new Date().toISOString()) as unknown as ArchivedLinePageV1['sourceCursor'],
-          withoutArchivedAt: {
-            status: 'unavailable',
-            reason: '仅投影当前仓库任务图已归档工作线，历史会话归档源尚未接入',
-          },
+          withoutArchivedAt:
+            archivedRes?.status === 'ready'
+              ? archivedRes.incomplete
+                ? {
+                    status: 'partial',
+                    atLeast: archivedRes.withoutArchivedAtCount,
+                    reason: archivedRes.incompleteReason ?? '历史会话目录扫描未完全覆盖，仅反映已扫描部分',
+                  }
+                : { status: 'exact', value: archivedRes.withoutArchivedAtCount }
+              : archivedRes?.status === 'unavailable'
+                ? { status: 'unavailable', reason: archivedRes.reason }
+                : { status: 'unavailable', reason: '仅投影当前仓库任务图已归档工作线，历史会话归档源尚未接入' },
         };
         return okReady(archivedPage);
       }

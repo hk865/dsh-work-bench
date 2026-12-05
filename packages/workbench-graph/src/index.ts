@@ -148,6 +148,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
     resolveCodeAnalysis: () =>
       ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
   });
+  service.enableBuiltinFtsMemorySource();
 
   const reflect = (ctx as unknown as { reflect: { provide(key: string, val: unknown): void } }).reflect;
   reflect.provide('workbenchGraph', service);
@@ -283,8 +284,10 @@ export * from './code-index-store.js';
 export * from './codec.js';
 export * from './formal-diff.js';
 export * from './git-probe.js';
+export * from './memory-source.js';
 export * from './overlay-ops.js';
 export * from './reconcile-scheduler.js';
+export * from './reflection-ops.js';
 export * from './scribe-invalidation.js';
 export * from './service.js';
 export * from './tools.js';

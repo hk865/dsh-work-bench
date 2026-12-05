@@ -78,6 +78,7 @@ export const NOTE_KINDS = [
   'understanding',
   'link',
   'flow',
+  'reflection',
 ] as const;
 
 export type NoteKindV1 = (typeof NOTE_KINDS)[number];

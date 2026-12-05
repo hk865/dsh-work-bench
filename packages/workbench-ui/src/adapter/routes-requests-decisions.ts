@@ -16,6 +16,12 @@ import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.j
 import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
 import { projectActivityForEpic } from './project-activity.js';
 import { projectDecisionQueue } from './project-decisions.js';
+import {
+  candidateSlugOf,
+  deriveWorkspaceSkillCandidates,
+  renderSkillOverrideMarkdown,
+  writeWorkspaceSkillOverrideSafe,
+} from './skill-candidates.js';
 import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
 import type { AdapterRouteContext } from './route-context.js';
 import {
@@ -404,13 +410,23 @@ export async function handleRequestsDecisionsRoute(
         const lintReport = await ctx.lintSafe(ws);
         const gateMap = new Map<string, GateRunRecord[]>();
         for (const e of epics) gateMap.set(e.id, ctx.collectGatesForEpic(e));
+        const unknownReviews = ctx.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [];
+        const evalSkillCandidates = deriveWorkspaceSkillCandidates({
+          epics,
+          gateRunsByEpic: gateMap,
+          rolesEpic: ctx.rolesEpic,
+          qualityGate: ctx.qualityGate,
+          unknownReviews,
+          workspaceRoot: ws.root,
+        });
         const q = projectDecisionQueue({
           scope,
           epics,
           gateRunsByEpic: gateMap,
           lintReport,
           rolesEpic: ctx.rolesEpic,
-          unknownReviews: ctx.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [],
+          unknownReviews,
+          evalSkillCandidates,
           answeredCards: ctx.answeredCards,
           seenThrough: ctx.seenThrough,
         });
@@ -486,6 +502,47 @@ export async function handleRequestsDecisionsRoute(
             });
           }
           ctx.answeredCards.set(`unknown-review:${runId}`, { optionId, text, respondedAt: nowIso });
+        } else if (kind === 'skill_candidate' && key.startsWith('skill-candidate:')) {
+          // 严禁信任客户端自定义文件名或正文：必须由服务端依据当前工作区 Epic 重新检索候选并校验边界后写入 `.workbench/skills/`。
+          const epics = ctx.listEpicsForWorkspace(ws);
+          const gateMap = new Map<string, GateRunRecord[]>();
+          for (const e of epics) gateMap.set(e.id, ctx.collectGatesForEpic(e));
+          const unknownReviews = ctx.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [];
+          const candidates = deriveWorkspaceSkillCandidates({
+            epics,
+            gateRunsByEpic: gateMap,
+            rolesEpic: ctx.rolesEpic,
+            qualityGate: ctx.qualityGate,
+            unknownReviews,
+            workspaceRoot: ws.root,
+          });
+          const matched = candidates.find(c => `skill-candidate:${c.epicId}:${c.candidate.id}` === key);
+          if (!matched) {
+            return reject(404, 'not_found', `未找到对应的 Eval-to-Skill 候选：${key}`);
+          }
+          let extraResult: Record<string, unknown> = {};
+          if (optionId === 'approve_skill' || optionId === 'approve') {
+            const slug = candidateSlugOf(matched.epicId, matched.candidate);
+            const md = renderSkillOverrideMarkdown(matched.candidate, slug, {
+              epicId: matched.epicId,
+              epicTitle: matched.epicTitle,
+              humanNote: text,
+            });
+            try {
+              const written = await writeWorkspaceSkillOverrideSafe(ws.root, slug, md);
+              extraResult = { skillSlug: slug, skillPath: written.relPath };
+            } catch (err) {
+              return reject(
+                400,
+                'invalid',
+                err instanceof Error ? err.message : '写入工作区 .workbench/skills/ 失败',
+              );
+            }
+          }
+          ctx.answeredCards.set(key, { optionId, text, respondedAt: nowIso });
+          await ctx.saveLocalState(ws);
+          ctx.emitChange(scope.projectId, ['goals', 'tasks', 'architecture', 'other']);
+          return okCommitted({ state: 'applied', ...extraResult });
         } else if (kind === 'goal_cause' && key.startsWith('goal-cause:')) {
           const [, epicId] = key.split(':');
           if (optionId === 'reverify_gate' && ctx.qualityGate && epicId) {

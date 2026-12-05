@@ -51,6 +51,7 @@ import type {
 } from '../contracts/goal-decisions.js';
 import type { CoreScope } from '../contracts/host-http.js';
 import type { KnowledgeCommitStatus } from '../contracts/knowledge.js';
+import { candidateSlugOf, type EpicSkillCandidateEntry } from './skill-candidates.js';
 import {
   isSemanticRelation,
   type LinkEndRequestV1,
@@ -119,6 +120,7 @@ export function projectDecisionQueue(params: {
   lintReport: KnowledgeDriftReport | null;
   rolesEpic?: RolesEpicService;
   unknownReviews?: readonly UnknownCallReviewRecord[];
+  evalSkillCandidates?: readonly EpicSkillCandidateEntry[];
   answeredCards: ReadonlyMap<string, { optionId: string; text: string; respondedAt: string }>;
   seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>>;
 }): {
@@ -138,7 +140,7 @@ export function projectDecisionQueue(params: {
   displayToken: string | null;
   capabilities: Array<{ source: string; availability: 'available' }>;
 } {
-  const { scope, epics, gateRunsByEpic, lintReport, rolesEpic, unknownReviews = [], answeredCards, seenThrough } = params;
+  const { scope, epics, gateRunsByEpic, lintReport, rolesEpic, unknownReviews = [], evalSkillCandidates = [], answeredCards, seenThrough } = params;
   const waitingAnswer: Array<Record<string, unknown>> = [];
   const history: Array<Record<string, unknown>> = [];
   const notices: Array<Record<string, unknown>> = [];
@@ -499,6 +501,42 @@ export function projectDecisionQueue(params: {
     }
   }
 
+  // 6. Eval-to-Skill 人工审批沉淀建议卡（确认后才落盘 `<workspaceRoot>/.workbench/skills/<slug>.md`）
+  for (const entry of evalSkillCandidates) {
+    const goalRef = makeGoalRef(scope.projectId, entry.epicId);
+    const subject: DecisionSubjectV1 = { kind: 'goal', goalRef };
+    const cardKey = `skill-candidate:${entry.epicId}:${entry.candidate.id}`;
+    const slug = candidateSlugOf(entry.epicId, entry.candidate);
+    buildCard({
+      cardKey,
+      source: {
+        kind: 'skill_candidate',
+        key: cardKey,
+        subject,
+        pins: [{ ref: goalRef, revision: 1 }],
+      },
+      subject,
+      openedAt: nowIso,
+      objects: [
+        {
+          kind: 'file',
+          workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
+          path: `.workbench/skills/${slug}.md`,
+          digest: null,
+          label: `Skill 沉淀建议（${entry.candidate.roleKind}）：${entry.candidate.title}`,
+        },
+        {
+          kind: 'observation',
+          label: `${entry.candidate.reason} 建议规程：${entry.candidate.suggestedRule}`,
+        },
+      ],
+      options: [
+        { id: 'approve_skill', label: '采纳并写入 .workbench/skills/', effect: 'apply' },
+        { id: 'dismiss_skill', label: '忽略该建议', effect: 'reject' },
+      ],
+    });
+  }
+
   return {
     waitingAnswer,
     answeredPendingApplication: [],
@@ -520,6 +558,7 @@ export function projectDecisionQueue(params: {
       { source: 'goal_cause', availability: 'available' },
       { source: 'note_review', availability: 'available' },
       { source: 'action_release', availability: 'available' },
+      { source: 'skill_candidate', availability: 'available' },
     ],
   };
 }

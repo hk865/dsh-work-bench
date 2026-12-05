@@ -180,6 +180,21 @@ export interface ScribeInvalidationServicePort {
     },
     signal?: AbortSignal,
   ): Promise<ScribeInvalidationBatchSummary>;
+  recordEpicReflection?(
+    workspaceRoot: string,
+    input: {
+      epicId: string;
+      epicTitle: string;
+      basisPaths?: readonly string[];
+      failureSummaries?: readonly string[];
+      overlapConflicts?: readonly string[];
+      contractAdjustments?: readonly string[];
+      completedNodeCount?: number;
+      totalNodeCount?: number;
+      trustState?: 'observed' | 'verified';
+      updatedBy?: string;
+    },
+  ): Promise<unknown>;
 }
 
 /** 仅在阶段完成、Epic 结算、Pre-PR 或阈值命中时广播的 Scribe 批整理就绪事件（不对单文件或小节点高频唤醒）。 */
@@ -1332,6 +1347,30 @@ export class EpicDispatcher {
             { trigger: 'epic_completed' },
             input.signal,
           );
+          if (typeof this.scribeInvalidationService?.recordEpicReflection === 'function') {
+            try {
+              const failureSummaries = updated.nodes
+                .flatMap(n => (n.attempts ?? []).filter(a => a.status === 'failed').map(a => `${n.id}: ${a.summary || 'attempt failed'}`));
+              const overlapConflicts = this
+                .listOverlapGates(epicId, effectiveScribeRoot)
+                .map((g: OverlapGateRecord) => `${g.candidateNodeId} <-> [${g.conflictingNodeIds.join(', ')}]`);
+              const contractAdjustments = (updated.contracts ?? []).map(c => `${c.moduleId} v${c.version}: ${c.summary}`);
+              const completedNodeCount = updated.nodes.filter(n => n.status === 'done').length;
+              await this.scribeInvalidationService.recordEpicReflection(effectiveScribeRoot, {
+                epicId,
+                epicTitle: updated.title,
+                failureSummaries,
+                overlapConflicts,
+                contractAdjustments,
+                completedNodeCount,
+                totalNodeCount: updated.nodes.length,
+                trustState: 'verified',
+                updatedBy: 'scribe',
+              });
+            } catch {
+              // 周期反思写入失败绝不阻断 Epic 完成收口。
+            }
+          }
         }
       }
     } else if (effectiveOutcome === 'passed' && updated.status === 'active') {
