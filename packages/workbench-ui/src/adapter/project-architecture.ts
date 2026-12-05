@@ -86,6 +86,7 @@ import type {
 } from '../contracts/work-line.js';
 import type { UncommittedFileV1 } from '../contracts/workspace-files.js';
 
+import { pathOwnershipOf } from '../contracts/path-ownership.js';
 import {
   buildDefaultRoleLimits,
   cursorFromIso,
@@ -150,6 +151,16 @@ export function projectCatalogToAdopted(
       },
     },
   };
+}
+
+/**
+ * 观测文件路径在正式架构目录里的唯一归属模块：沿用与前端 `pathOwnershipOf` 同构的最长合法路径前缀规则。
+ * 并列平局（tie）不臆测单一归属，未归属（none）也不算；两者都返回 null。
+ */
+function moduleOfObservedPath(loaded: LoadedArchitectureCatalog | null, relPath: string): string | null {
+  if (!loaded || loaded.modules.length === 0 || relPath === '') return null;
+  const ownership = pathOwnershipOf(relPath, loaded.modules.map((mod) => ({ value: mod.id, paths: mod.paths })));
+  return ownership.status === 'owner' ? ownership.owner : null;
 }
 
 /** 将 `ProjectFileGraphV1` 转换为前端 ArchOverview 消费的观测状态、CodeGraphNode[] 与 CodeGraphEdge[]。 */
@@ -234,6 +245,33 @@ export function projectFileGraphToObserved(
       count: edge.count,
     });
   }
+
+  /* 观测到的是文件级依赖，而页面 `arch-overview.ts` 的 `endpointOf` 只认 `module:`/`interface:` 端点；
+     所以这里按路径归属把两端文件聚合成 `module:<from> -> module:<to>` 的模块边，`count` 累加真实文件引用次数。
+     原有 `file:` 边全部保留（文件级调用方零回归）；同一模块内部的边跳过，并列平局不臆测单一归属。
+     子模块被包含进父模块时（`crossWorkspace.contains`），聚合到子模块的边在 SYS 层由 `levelEdges` 的
+     `rep` 沿 `anc` 上卷到父模块，因此顶层视图仍能看到真实的非 `decl` 引用边与引用次数。 */
+  const moduleEdges = new Map<string, CodeGraphEdge>();
+  for (const edge of graph.edges) {
+    const fromModule = moduleOfObservedPath(loadedCatalog, edge.from);
+    const toModule = moduleOfObservedPath(loadedCatalog, edge.to);
+    if (fromModule === null || toModule === null || fromModule === toModule) continue;
+    const structuralKey = JSON.stringify([`module:${fromModule}`, `module:${toModule}`]);
+    const existing = moduleEdges.get(structuralKey);
+    if (existing) {
+      existing.count += edge.count;
+      continue;
+    }
+    moduleEdges.set(structuralKey, {
+      edgeId: sha256Hex(structuralKey).slice(0, 16),
+      fromNode: `module:${fromModule}`,
+      toNode: `module:${toModule}`,
+      kind: 'module_dependency',
+      structuralKey,
+      count: edge.count,
+    });
+  }
+  edges.push(...moduleEdges.values());
 
   return {
     observation: {

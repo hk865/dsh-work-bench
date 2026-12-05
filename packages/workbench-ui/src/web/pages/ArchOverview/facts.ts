@@ -4,8 +4,8 @@
  * and edge details. Pure over one read (`ArchMap` + `ArchOverviewData`); a detail's buttons call the page's `Nav`.
  */
 import type { ArchDeepenRow, ArchOverviewData } from '../../view-model/arch-overview.js';
-import type { ArchMap } from '../../maps/arch-layout.js';
-import { WG, type ArchNode, type LevelEdge } from '../../maps/arch-repo.js';
+import { edgeKindOf, type ArchMap, type GraphLayout } from '../../maps/arch-layout.js';
+import { WG, type ArchNode, type EdgeKind, type LevelEdge } from '../../maps/arch-repo.js';
 import { STATE_RANK, sqClassOf, stateRank } from '../../maps/state.js';
 import { fmtCount as fmt } from '../../view-model/text.js';
 import type { HoverCardProps } from '../../components/HoverCard/index.js';
@@ -148,9 +148,11 @@ export function edgeCard(c: Ctx, e: LevelEdge): Card {
       { k: '语义', v: '', clamp2: true }], hint: '点一下看这条引用用到了哪些文件' };
 }
 
-/** A node's references at its own level, in words: how many it depends on and how many depend on it. */
-export function nodeRefs(c: Ctx, id: string, lid: string, view: 'sem' | 'dir') {
-  const lay = c.map.layout(lid, view); const E = c.map.edges(lid, view);
+/** A node's references at its own level, in words: how many it depends on and how many depend on it.
+ *  `graphLay` 已经由渲染按当前画布宽度算好时直接复用，避免再发一次无宽度 `layout`（无宽度缓存会多算一份、
+ *  也不该反过来影响有宽度布局正在用的分类）。 */
+export function nodeRefs(c: Ctx, id: string, lid: string, view: 'sem' | 'dir', graphLay?: GraphLayout) {
+  const lay = graphLay ?? c.map.layout(lid, view); const E = c.map.edges(lid, view);
   const outs = E.list.filter((e) => e.from === id && !e.decl); const ins = E.list.filter((e) => e.to === id && !e.decl);
   return { outs, ins, io: '依赖 ' + outs.length + ' · 被依赖 ' + ins.length, dense: lay.mode === 'graph' && lay.dense };
 }
@@ -181,22 +183,23 @@ function taskRel(c: Ctx, n: ArchNode): DetailGroup {
     text: !known.length ? (c.data.hasGoal ? '没有任务计划改这里' : '') : known.length > 8 ? '另有 ' + (known.length - 8) + ' 个任务' : null });
 }
 
-export function nodeDetail(c: Ctx, nav: Nav, id: string, lid: string, deepen: { busy: Record<string, boolean>; failed: Record<string, string> }): DetailView | null {
+export function nodeDetail(c: Ctx, nav: Nav, id: string, lid: string, deepen: { busy: Record<string, boolean>; failed: Record<string, string> }, canvasWidth?: number): DetailView | null {
   const R = c.map.repo; const n = R.byId[id];
   if (!n) return null;
   const crumbs = crumbsOf(c, id).map((x, ii, a) => ({ name: x.name, current: ii === a.length - 1, go: nav.show(x.id) }));
   const isGroup = n.kids.length > 0;
   const rel: DetailGroup[] = [];
   if (n.kind !== 'file' && n.parent) {
-    const par = R.byId[n.parent]!; c.map.layout(par.id, 'sem');
+    const par = R.byId[n.parent]!; const parLay = c.map.layout(par.id, 'sem', canvasWidth);
+    const kindOf = (e: LevelEdge): EdgeKind => (parLay.mode === 'graph' ? edgeKindOf(parLay, e) : e.kind ?? 'none');
     const PE = c.map.edges(par.id, 'sem');
     const outs = PE.list.filter((e) => e.from === id && !e.decl).sort((a, b) => b.n - a.n);
     const ins = PE.list.filter((e) => e.to === id && !e.decl).sort((a, b) => b.n - a.n);
     const it = (e: LevelEdge, other: string): DetailItem => ({ name: c.map.node(other)!.name, num: fmt(e.n), sq: null,
       go: () => nav.set({ aroot: n.parent!, view: 'sem', asel: e.id, hover: null, hoverE: null }) });
     if (n.kind !== 'band' && n.code > 0) {
-      const fo = outs.filter((e) => e.kind === 'fwd'); const ko = outs.filter((e) => e.kind === 'back');
-      const fi = ins.filter((e) => e.kind !== 'back'); const ki = ins.filter((e) => e.kind === 'back');
+      const fo = outs.filter((e) => kindOf(e) === 'fwd'); const ko = outs.filter((e) => kindOf(e) === 'back');
+      const fi = ins.filter((e) => kindOf(e) !== 'back'); const ki = ins.filter((e) => kindOf(e) === 'back');
       rel.push(grp('依赖', { items: fo.map((e) => it(e, e.to)), text: fo.length ? null : '不引用同一层的其它节点' }));
       rel.push(grp('被依赖', { items: fi.map((e) => it(e, e.from)), text: fi.length ? null : '同一层没有节点引用它' }));
       if (ko.length || ki.length) {
@@ -236,10 +239,10 @@ export function nodeDetail(c: Ctx, nav: Nav, id: string, lid: string, deepen: { 
 }
 
 /** A folder of the comparison overlay (WorkGraph · 按文件夹观测). */
-export function folderDetail(c: Ctx, nav: Nav, fid: string): DetailView | null {
+export function folderDetail(c: Ctx, nav: Nav, fid: string, canvasWidth?: number): DetailView | null {
   const R = c.map.repo; const n = R.dirById[fid];
   if (!n) return null;
-  c.map.layout(WG, 'dir');
+  c.map.layout(WG, 'dir', canvasWidth);
   const E = c.map.edges(WG, 'dir');
   const crumbs = [R.byId['SYS']!, R.byId[WG]!].map((x) => ({ name: x.name, current: false, go: () => nav.set({ aroot: x.id === 'SYS' ? 'SYS' : WG, asel: null, hover: null }) }))
     .concat([{ name: n.name + '（目录）', current: true, go: () => undefined }]);
@@ -262,11 +265,11 @@ export function folderDetail(c: Ctx, nav: Nav, fid: string): DetailView | null {
     deepenState: null, deepenFailed: null, close: close(nav) };
 }
 
-export function edgeDetail(c: Ctx, nav: Nav, eid: string): DetailView | null {
+export function edgeDetail(c: Ctx, nav: Nav, eid: string, canvasWidth?: number): DetailView | null {
   const R = c.map.repo; const parts = eid.split('|'); const lid = parts[1]!;
   if (!R.byId[lid]) return null;
   const view = String(parts[2]).indexOf('F:') === 0 ? 'dir' : 'sem';
-  c.map.layout(lid, view);
+  const lay = c.map.layout(lid, view, canvasWidth);
   const PE = c.map.edges(lid, view); const e = PE.byId[eid];
   if (!e) return null;
   const A = c.map.node(e.from)!; const B = c.map.node(e.to)!;
@@ -275,7 +278,7 @@ export function edgeDetail(c: Ctx, nav: Nav, eid: string): DetailView | null {
   const rel: DetailGroup[] = [];
   const status = edgeStatus(e);
   if (status) rel.push(grp('声明', { text: status }));
-  if (e.kind === 'back' && e.inCycle) rel.push(grp('循环', { text: PE.scc[e.from]!.members.map((m) => c.map.node(m)!.name).join('、') + ' 互相引用（观测）' }));
+  if (lay.mode === 'graph' && edgeKindOf(lay, e) === 'back' && e.inCycle) rel.push(grp('循环', { text: PE.scc[e.from]!.members.map((m) => c.map.node(m)!.name).join('、') + ' 互相引用（观测）' }));
   if (!e.decl) {
     if (!e.noCount) rel.push(grp('引用处数', { text: fmt(e.n) + ' 处引用' }));
     /* no public read of which files make the references: one quiet sentence, as a file's 引用 (W4, not 还没接通) */

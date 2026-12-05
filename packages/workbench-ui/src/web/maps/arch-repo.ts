@@ -184,12 +184,17 @@ export function levelEdges(R: ArchRepo, lid: string, view: 'sem' | 'dir'): Level
       leave(out, x[0], x[1], weight);
     }
   });
-  /* declared in the catalog but not referenced (drawn dotted) */
-  if (lid === 'SYS') {
+  /* declared in the catalog but not referenced (drawn dotted). 语义视图把两端先上卷/投影到当前层的直系子级：
+     父模块包含子模块时，子模块的声明依赖在父层与 SYS 层都落到父级代表节点上，不会因为端点不是本层直系子级
+     而丢失（只在能映射到本层时追加；自环与已有真实观测边的端点对跳过）。 */
+  if (!dir) {
     R.declared.forEach((dc) => {
-      if (map[dc.from + '|' + dc.to]) return;
-      const e: LevelEdge = { id: 'E|SYS|' + dc.from + '|' + dc.to, lid: 'SYS', view, from: dc.from, to: dc.to, n: 0, nt: 0, tf: {}, sf: {}, decl: true };
-      map[dc.from + '|' + dc.to] = e; list.push(e);
+      const ra = rep(dc.from); const rb = rep(dc.to);
+      if (!ra || !rb || ra === rb) return;
+      const k = ra + '|' + rb;
+      if (map[k]) return;
+      const e: LevelEdge = { id: 'E|' + lid + '|' + ra + '|' + rb, lid, view, from: ra, to: rb, n: 0, nt: 0, tf: {}, sf: {}, decl: true };
+      map[k] = e; list.push(e);
     });
   }
   /* strongly connected groups among the children (observed cycles) */

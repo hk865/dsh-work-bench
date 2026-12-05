@@ -5,7 +5,7 @@
  * the crumbs, the references that leave the level, the search list and the right column's level intro.
  */
 import type { ArchMap, GraphLayout, FilesLayout } from '../../maps/arch-layout.js';
-import { arcPath } from '../../maps/arch-layout.js';
+import { arcPath, edgeKindOf } from '../../maps/arch-layout.js';
 import { WG, filesUnder, isCode, type ArchNode, type LevelEdge } from '../../maps/arch-repo.js';
 import type { CardBox } from '../../maps/positions.js';
 import { fmtCount as fmt } from '../../view-model/text.js';
@@ -77,11 +77,12 @@ export function levelOf(map: ArchMap, aroot: string): string {
   return n && n.kids.length ? aroot : 'SYS';
 }
 
-export function buildView(c: Ctx, s: ArchUi, h: ViewHooks): ArchView {
+export function buildView(c: Ctx, s: ArchUi, h: ViewHooks, canvasWidth?: number): ArchView {
   const set = h.nav.set; const R = c.map.repo; const byId = R.byId; const D = c.data;
   const lid = levelOf(c.map, s.aroot); const L = byId[lid]!;
   const view = lid === WG && s.view === 'dir' ? 'dir' : 'sem';
-  const lay = c.map.layout(lid, view); const E = c.map.edges(lid, view);
+  /* `.ov-canvas` 的可用宽度（设计 px）交给布局做每行上限与居中舞台；页面还没量到宽度时沿用默认舞台。 */
+  const lay = c.map.layout(lid, view, canvasWidth); const E = c.map.edges(lid, view);
   const nodeOf = (id: string) => c.map.node(id);
   /* selection: a node (anywhere; lit through its representative at this level), an edge of this level, or the level */
   const selEdge = s.asel && s.asel.indexOf('E|') === 0 ? s.asel : null;
@@ -122,7 +123,7 @@ export function buildView(c: Ctx, s: ArchUi, h: ViewHooks): ArchView {
   }
   /* detail */
   const deepen = { busy: s.deepenBusy, failed: s.deepenFailed };
-  const det = selEdge ? edgeDetail(c, h.nav, selEdge) : selNode && R.dirById[selNode] ? folderDetail(c, h.nav, selNode) : selNode ? nodeDetail(c, h.nav, selNode, lid, deepen) : null;
+  const det = selEdge ? edgeDetail(c, h.nav, selEdge, canvasWidth) : selNode && R.dirById[selNode] ? folderDetail(c, h.nav, selNode, canvasWidth) : selNode ? nodeDetail(c, h.nav, selNode, lid, deepen, canvasWidth) : null;
   /* crumbs of this level: the middle ones fold into “…” so the current one is always whole */
   const cr = crumbsOf(c, lid);
   const crumbItem = (x: ArchNode, last: boolean): Crumb => ({ name: x.name, aria: x.name, current: last,
@@ -177,7 +178,7 @@ function graphView(c: Ctx, s: ArchUi, h: ViewHooks, a: GraphArgs): { graph: Grap
   const hovRep = s.hover && lay.pos[s.hover] ? s.hover : null;
   const focusIds = [selRep, hovRep].filter((x, ii, arr): x is string => !!x && arr.indexOf(x) === ii);
   const drawnDefault: Record<string, boolean> = {}; lay.paths.forEach((p) => { drawnDefault[p.id] = true; });
-  const extraEdges = E.list.filter((e) => !drawnDefault[e.id] && e.kind !== 'none' && (focusIds.indexOf(e.from) >= 0 || focusIds.indexOf(e.to) >= 0 || (selE && selE.id === e.id)));
+  const extraEdges = E.list.filter((e) => !drawnDefault[e.id] && edgeKindOf(lay, e) !== 'none' && (focusIds.indexOf(e.from) >= 0 || focusIds.indexOf(e.to) >= 0 || (selE && selE.id === e.id)));
   const ex = extraEdges.length ? c.map.extra(lay, extraEdges) : { paths: [], labels: {} };
   const exSem = sem.edges.length ? c.map.extra(lay, sem.edges, (e) => e.semText ?? '') : { paths: [], labels: {} };
   const semLines: EdgeView[] = exSem.paths.map((p) => ({ key: p.id, cls: p.e.semCls!
@@ -197,7 +198,7 @@ function graphView(c: Ctx, s: ArchUi, h: ViewHooks, a: GraphArgs): { graph: Grap
   const allPaths = lay.paths.concat(ex.paths); const allLabels = { ...lay.labels, ...ex.labels };
   /* focus: the selection, its edges and neighbours stay; search hits keep their fill */
   const lit: Record<string, boolean> = {}; const litE: Record<string, boolean> = {};
-  if (selRep) { lit[selRep] = true; E.list.forEach((e) => { if (e.kind !== 'none' && (e.from === selRep || e.to === selRep)) { litE[e.id] = true; lit[e.from] = true; lit[e.to] = true; } }); }
+  if (selRep) { lit[selRep] = true; E.list.forEach((e) => { if (edgeKindOf(lay, e) !== 'none' && (e.from === selRep || e.to === selRep)) { litE[e.id] = true; lit[e.from] = true; lit[e.to] = true; } }); }
   if (selE) { litE[selE.id] = true; lit[selE.from] = true; lit[selE.to] = true; }
   const hl: Record<string, boolean> = {}; if (hovRep) E.list.forEach((e) => { if (e.from === hovRep || e.to === hovRep) hl[e.id] = true; });
   if (s.hoverE) hl[s.hoverE] = true;
@@ -215,7 +216,7 @@ function graphView(c: Ctx, s: ArchUi, h: ViewHooks, a: GraphArgs): { graph: Grap
       hover: () => set({ hover: k.id }) }));
     const rows: CellView[][] = []; for (let r = 0; r < cells.length; r += 12) rows.push(cells.slice(r, r + 12));
     const ioLine = lay.dense && lay.band.indexOf(id) < 0;
-    const refs = ioLine ? nodeRefs(c, id, lid, view) : null;
+    const refs = ioLine ? nodeRefs(c, id, lid, view, lay) : null;
     const flowCls = sem.flow ? (sem.flowNodes[id] ? ' lit' : ' dim') : '';
     const fm = sem.flowMark[id]; const fi = sem.flowMarkIn[id];
     return { id, cls: 'ov-node' + (nodeDim(id) ? ' dim' : '') + (selRep === id ? ' is-sel' : lit[id] ? ' lit' : '') + flowCls,
@@ -228,15 +229,15 @@ function graphView(c: Ctx, s: ArchUi, h: ViewHooks, a: GraphArgs): { graph: Grap
       more: z.more ? '另 ' + (n.kids.length - 36) + ' 个，进入这一层看全部' : null,
       pick: () => set({ asel: s.asel === id ? null : id, hover: null, hoverE: null }), hover: () => set({ hover: id }) };
   });
-  const shown = allPaths.filter((p) => p.e && p.e.kind !== 'none');
+  const shown = allPaths.filter((p) => p.e && edgeKindOf(lay, p.e) !== 'none');
   const edges = shown.map((p) => {
     const e = p.e; const lt = !!litE[p.id];
-    return { key: p.id, cls: 'ov-edge' + (e.kind === 'back' ? ' back' : '') + (e.decl ? ' decl' : '') + (lt ? ' lit' : hl[p.id] ? ' hl' : edgeDim(e) || semLines.length > 0 ? ' dim' : ''),
+    return { key: p.id, cls: 'ov-edge' + (edgeKindOf(lay, e) === 'back' ? ' back' : '') + (e.decl ? ' decl' : '') + (lt ? ' lit' : hl[p.id] ? ' hl' : edgeDim(e) || semLines.length > 0 ? ' dim' : ''),
       x: p.box.x, y: p.box.y, w: p.box.w, h: p.box.h, d: p.box.d, head: p.box.head, lit: lt || !!hl[p.id] };
   }).sort((x, y) => (x.lit ? 1 : 0) - (y.lit ? 1 : 0));
   const counts: CountView[] = semLines.length > 0 ? [] : shown.filter((p) => allLabels[p.id]).map((p) => {
     const e = p.e; const l = allLabels[p.id]!;
-    return { id: p.id, cls: 'ov-count' + (e.kind === 'back' ? ' back' : '') + (litE[p.id] ? ' lit' : hl[p.id] ? ' hl' : edgeDim(e) ? ' dim' : ''), x: l.x, y: l.y,
+    return { id: p.id, cls: 'ov-count' + (edgeKindOf(lay, e) === 'back' ? ' back' : '') + (litE[p.id] ? ' lit' : hl[p.id] ? ' hl' : edgeDim(e) ? ' dim' : ''), x: l.x, y: l.y,
       text: p.text, tip: edgeName(c, e) + '，' + (e.decl ? '声明了但没有引用' : edgeWord(e)),
       pick: () => set({ asel: s.asel === p.id ? null : p.id, hover: null, hoverE: null }), hover: () => set({ hoverE: p.id }) };
   });
@@ -249,7 +250,7 @@ function graphView(c: Ctx, s: ArchUi, h: ViewHooks, a: GraphArgs): { graph: Grap
     + (nodeOf(id).kind === 'folder' ? ' · 点小格子回到语义分组' : nodeOf(id).kids.length ? ' · 点分支上的小格子进入下一层' : '');
   const extraRows = (id: string) => {
     if (nodeOf(id).kind === 'folder') return [];
-    const rf = nodeRefs(c, id, lid, view); const rows: Array<{ k: string; v: string }> = [];
+    const rf = nodeRefs(c, id, lid, view, lay); const rows: Array<{ k: string; v: string }> = [];
     if (lay.dense) rows.push({ k: '引用', v: rf.io });
     return rows;
   };
