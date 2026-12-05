@@ -1271,7 +1271,7 @@ describe('@dsh-workbench/quality-gate', () => {
                   epicId: 'epic-prepr-99',
                   node: {
                     attempts: [
-                      { sessionId: 'worker-old', repoRoot: '/tmp/old-wrong-repo', worktreePath: '/tmp/old-wrong-wt' },
+                      { sessionId: 'worker-old', repoRoot: join(tmpdir(), 'old-wrong-repo'), worktreePath: join(tmpdir(), 'old-wrong-wt') },
                       { sessionId: 'worker-prepr-1', repoRoot: workspace, worktreePath: worktreeSubdir },
                     ],
                   },

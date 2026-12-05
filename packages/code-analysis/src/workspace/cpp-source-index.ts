@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { buildMinimalPythonEnv, resolveLibclangPath, resolvePythonPath } from './runtime-paths.js';
 import { queryScriptPath } from './script-path.js';
 import type { ProjectSourceAccess, ProjectSourceQuery } from './project-source-snapshot.js';
 
@@ -18,7 +19,15 @@ type AnalyzerResult = { status: 'sourced'; engine: 'libclang'; engineVersion: st
  * a redirect-only VFS, disables plugins/modules, and rejects unknown options. */
 export class CppSourceIndex {
   private previousByScope = new Map<string, Map<string, string>>();
-  constructor(private readonly access: ProjectSourceAccess, private readonly options: { libraryPath?: string; pythonPath?: string } = {}) {}
+  constructor(
+    private readonly access: ProjectSourceAccess,
+    private readonly options: {
+      libraryPath?: string;
+      pythonPath?: string;
+      /** 测试注入：替换 libclang 探测器，默认走运行时路径解析。 */
+      resolveLibraryPath?: (explicitPath?: string) => string | undefined;
+    } = {},
+  ) {}
 
   private async inspectCompileDatabases(signal: AbortSignal, configPath?: string): Promise<
     | { status: 'ready'; configPath: string }
@@ -86,6 +95,12 @@ export class CppSourceIndex {
         if (precheck.status === 'rejected') throw Error(precheck.message);
         return precheck;
       }
+      // 在启动分析器前解析 libclang：缺失时直接报 unsupported，绝不把空路径传给脚本。
+      const resolveLibraryPath = this.options.resolveLibraryPath ?? resolveLibclangPath;
+      const libraryPath = resolveLibraryPath(this.options.libraryPath);
+      if (libraryPath === undefined) {
+        return { status: 'unsupported' as const, message: 'libclang 共享库不可用（可通过 cppLibraryPath 或 DSH_WORKBENCH_LIBCLANG / LIBCLANG_PATH 配置）' };
+      }
       const captured = await this.capture(signal, normalizedPrefix);
       const configPath = precheck.configPath;
       if (!captured.files.some(f => f.path === configPath)) throw Error('compilation database unavailable');
@@ -96,12 +111,12 @@ export class CppSourceIndex {
       }
       const effectiveQuery = normalizedPrefix !== undefined ? { ...query, prefix: normalizedPrefix } : query;
       const response = await new Promise<AnalyzerResult>((resolveResult, reject) => {
-        const child = execFile(this.options.pythonPath ?? '/usr/bin/python3', ['-I', '-S', queryScriptPath('cpp-source-query.py')], { timeout: 60000, maxBuffer: 8 * 1024 * 1024, signal, windowsHide: true, env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } }, (error, stdout) => {
+        const child = execFile(resolvePythonPath(this.options.pythonPath), ['-I', '-S', queryScriptPath('cpp-source-query.py')], { timeout: 60000, maxBuffer: 8 * 1024 * 1024, signal, windowsHide: true, env: buildMinimalPythonEnv() }, (error, stdout) => {
           if (error) reject(Error('C/C++ analyzer unavailable, failed or exceeded capacity: ' + error.message));
           else { try { resolveResult(JSON.parse(stdout) as AnalyzerResult); } catch { reject(Error('invalid C/C++ analyzer response')); } }
         });
         child.stdin?.on('error', () => {});
-        child.stdin?.end(JSON.stringify({ files: captured.files, query: { ...effectiveQuery, configPath }, libraryPath: this.options.libraryPath ?? '/usr/lib/llvm-18/lib/libclang.so.1' }));
+        child.stdin?.end(JSON.stringify({ files: captured.files, query: { ...effectiveQuery, configPath }, libraryPath }));
       });
       if (response.status !== 'sourced') return response;
       const snapshot = hash(JSON.stringify({ sources: captured.snapshot, configPath, engineVersion: response.engineVersion, engineDigest: response.engineDigest, adapterDigest: response.adapterDigest, scope: normalizedPrefix ?? null }));

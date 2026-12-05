@@ -9,6 +9,7 @@ import { posix } from 'node:path';
 import * as ts from 'typescript';
 import type { ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
 import { readContinuationCurrentFile } from './workspace/continuation-diff-reads.js';
+import { buildMinimalPythonEnv, resolvePythonExecutable, resolvePythonPath } from './workspace/runtime-paths.js';
 import { queryScriptPath } from './workspace/script-path.js';
 import {
   CPP_EXTS,
@@ -1006,8 +1007,10 @@ function parseTypeScriptFacts(relPath: string, text: string): ParsedFileFacts {
   };
 }
 
-function runPythonAstSignatureScript(
+/** 从 Python 源码文本提取公开导出符号签名（`python-symbol-signatures.py` 的唯一入口）。 */
+function extractPythonSymbolSignatures(
   text: string,
+  pythonPath?: string,
 ): { status: 'ok' | 'error'; incomplete: boolean; exports: Array<{ name: string; kind: string; startLine: number; endLine: number; signature: string; canonical: string }> } | null {
   const script = queryScriptPath('python-symbol-signatures.py');
   const execOpts = {
@@ -1019,18 +1022,11 @@ function runPythonAstSignatureScript(
   };
   let stdout: string;
   try {
-    stdout = execFileSync('python3', ['-I', '-S', script], execOpts);
-  } catch (err) {
-    const code = (err as { code?: string })?.code;
-    if (code === 'ENOENT') {
-      try {
-        stdout = execFileSync('/usr/bin/python3', ['-I', '-S', script], execOpts);
-      } catch {
-        return null;
-      }
-    } else {
-      return null;
-    }
+    // 解释器选择统一交给 resolvePythonExecutable（PATH 与 /usr/bin/python3 探测已在内部完成）。
+    stdout = execFileSync(resolvePythonExecutable(pythonPath), ['-I', '-S', script], { ...execOpts, env: buildMinimalPythonEnv() });
+  } catch {
+    // 解释器缺失、启动失败或脚本异常时优雅降级：签名提取不是硬依赖。
+    return null;
   }
   try {
     const parsed = JSON.parse(stdout) as {
@@ -1061,7 +1057,7 @@ function runPythonAstSignatureScript(
   }
 }
 
-function parsePythonFacts(text: string): ParsedFileFacts {
+function parsePythonFacts(text: string, pythonPath?: string): ParsedFileFacts {
   const lines = text.split(/\r?\n/);
   const fromRe = /^\s*from\s+([^\s]+)\s+import\s+(.+)$/;
   const impRe = /^\s*import\s+([A-Za-z0-9_.,\s]+)/;
@@ -1069,7 +1065,7 @@ function parsePythonFacts(text: string): ParsedFileFacts {
 
   const exports: ExportMeta[] = [];
   let signatureIncomplete = false;
-  const astRes = runPythonAstSignatureScript(text);
+  const astRes = extractPythonSymbolSignatures(text, pythonPath);
   if (!astRes) {
     signatureIncomplete = true;
   } else {
@@ -1150,12 +1146,13 @@ function getOrParseFacts(
   relPath: string,
   bytes: Uint8Array,
   text?: string,
+  pythonPath?: string,
 ): ParsedFileFacts {
   const compute = (): ParsedFileFacts => {
     const content = text ?? bytesToUtf8(bytes);
     return language === 'typescript'
       ? parseTypeScriptFacts(relPath, content)
-      : parsePythonFacts(content);
+      : parsePythonFacts(content, pythonPath);
   };
   if (!cache || cache.maxBytes === 0 || cache.maxEntries === 0) {
     return compute();
@@ -1164,7 +1161,8 @@ function getOrParseFacts(
   const rawSha = createHash('sha256').update(bytes).digest('hex');
   const key = language === 'typescript'
     ? `ts-facts-v6:${ts.version}:${ext}:${rawSha}`
-    : `py-facts-v6:${ext}:${rawSha}`;
+    // 解释器身份进入缓存键：切换虚拟环境后不会被旧解释器产出的 Python 事实误命中。
+    : `py-facts-v6:${ext}:${rawSha}:${resolvePythonPath(pythonPath)}`;
   return cache.getOrCompute(key, compute);
 }
 
@@ -1261,7 +1259,7 @@ export async function listFileExternalSymbolsForWorkspace(
 
   const exportMap = new Map<string, ExportMeta>();
   if (language === 'typescript' || language === 'python') {
-    const facts = getOrParseFacts(factCache, language, normalizedRelPath, readTarget.bytes);
+    const facts = getOrParseFacts(factCache, language, normalizedRelPath, readTarget.bytes, undefined, host.pythonPath);
     for (const exp of facts.exports) {
       exportMap.set(exp.name, exp);
     }
@@ -1367,7 +1365,7 @@ export async function listFileExternalSymbolsForWorkspace(
         }
       }
     } else if (language === 'python') {
-      const impFacts = getOrParseFacts(factCache, 'python', impPath, impRead.bytes);
+      const impFacts = getOrParseFacts(factCache, 'python', impPath, impRead.bytes, undefined, host.pythonPath);
       const targetPyMod = normalizedRelPath.replace(/\.pyi?$/i, '').split('/').pop() ?? '';
       const matchedFromLines = new Set<number>();
       for (const fi of impFacts.pyFromImports ?? []) {
@@ -1559,6 +1557,7 @@ function buildSymbolSignatureResult(
 export function computeSymbolSignatureMapFromBytes(
   relPath: string,
   bytes: Uint8Array,
+  options?: { pythonPath?: string },
 ): FileSymbolSignatureMapResult {
   const normalizedRelPath = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   const language = detectSymbolSignatureLanguage(normalizedRelPath);
@@ -1573,7 +1572,7 @@ export function computeSymbolSignatureMapFromBytes(
       reason: `declaration signature digest not supported for language=${language}`,
     };
   }
-  const facts = getOrParseFacts(undefined, language, normalizedRelPath, bytes);
+  const facts = getOrParseFacts(undefined, language, normalizedRelPath, bytes, undefined, options?.pythonPath);
   return buildSymbolSignatureResult(language, normalizedRelPath, facts);
 }
 
@@ -1582,7 +1581,7 @@ export function computeSymbolSignatureMapFromBytes(
  * 注释/函数体/私有成员改动不会改变导出声明指纹；参数、返回类型、导出增删及星号重导出变更会立即检出。
  */
 export async function computeSymbolSignatureMapForWorkspace(
-  host: Pick<ExternalSymbolsHost, 'deniedPrefixes' | 'ensureWorkspace' | 'externalFactCache'>,
+  host: Pick<ExternalSymbolsHost, 'deniedPrefixes' | 'ensureWorkspace' | 'externalFactCache' | 'pythonPath'>,
   workspaceRoot: string,
   relPath: string,
   signal?: AbortSignal,
@@ -1633,6 +1632,6 @@ export async function computeSymbolSignatureMapForWorkspace(
   }
 
   const factCache = host.externalFactCache instanceof ExternalFileFactCache ? host.externalFactCache : undefined;
-  const facts = getOrParseFacts(factCache, language, normalizedRelPath, readTarget.bytes);
+  const facts = getOrParseFacts(factCache, language, normalizedRelPath, readTarget.bytes, undefined, host.pythonPath);
   return buildSymbolSignatureResult(language, normalizedRelPath, facts);
 }

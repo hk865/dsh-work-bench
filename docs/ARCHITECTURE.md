@@ -2,7 +2,7 @@
 
 > **基线状态**：`main`（commit `4c5e0df`）+ Track 0 容量、文档与 Skill 收口（M1–M5 五包全部落地，SQLite `schema v3` 严格 6 表，83/83 单测通过）。
 >
-> **定位**：本文是整个项目的**唯一架构与技术细节白皮书**——统一沉淀 DSH/Superagent 宿主接入契约、SQLite 6 表 DDL 唯一真源，以及底层**核心工程巧思与技术选型**（双图跨包联动状态机见 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)，单包心智逻辑导读见 `docs/modules/*.md`，后续特性演进见 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)）。引用自 `/home/hyh001/projects/agent-platform/refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 的宿主接口均经过源码实查。
+> **定位**：本文是整个项目的**唯一架构与技术细节白皮书**——统一沉淀 DSH/Superagent 宿主接入契约、SQLite 6 表 DDL 唯一真源，以及底层**核心工程巧思与技术选型**（双图跨包联动状态机见 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)，单包心智逻辑导读见 `docs/modules/*.md`，后续特性演进见 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)）。引用自 `../refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 的宿主接口均经过源码实查。
 
 ---
 
@@ -73,7 +73,7 @@
 ### 1.8 运行时基线与 `0.2.1-rc.3` vs `0.2.3-alpha.3` 版本差异对照
 | 对比维度 | `dsh-superagent` 基线（`0.2.1-rc.3`） | `refs/deepseek-harness`（`0.2.3-alpha.3`） | 对 `dsh-workbench` 的影响 |
 |---|---|---|---|
-| Node `engines` | `^22.19.0 \|\| >=24.0.0` | `^24.22.3 \|\| >=26.13.1` | 宿主机使用 Node `v24.22.3`，同时满足两边 |
+| Node `engines` | `^22.19.0 \|\| >=24.0.0` | `^24.22.3 \|\| >=26.13.1` | Workbench 宿主基线为 `^22.19.0 \|\| >=24.0.0`；需要同时满足参考仓时，使用 `^24.22.3 \|\| >=26.13.1`。 |
 | `@deepseek-ai/cordis` | `4.0.5-alpha.1` | `4.2.0-alpha.2` | `dsh-workbench` 固定对等/开发依赖为 `4.0.5-alpha.1` 以匹配 `dsh-superagent` |
 | `WebRoute.auth` 默认值 | 隐式按 cookie / sameOrigin 校验（`http.ts:234` 省略了 `auth`） | 默认 `'required'`（`webserver/src/index.ts:124,781`） | Workbench `/workbench` 路由必须显式校 cookie/launch-token 鉴权与 loopback `sameOrigin` |
 | `dsh` 可执行文件 | `@deepseek-ai/dsh@0.2.1-rc.3` | 源码构建（`apps/cli/src/bin.ts`） | 本地 Demo 遵循 `docs/006-deployment.md:76` 使用 `@deepseek-ai/dsh@0.2.1-rc.3` |
@@ -135,7 +135,7 @@ flowchart LR
 
 ## 3. 共享 SQLite 扩展 Schema（`schema v3`，严格 6 张表，≤ 6 红线）
 
-与 [packages/workbench-graph/src/schema.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/schema.ts) 保持 100% 一致。所有表全部遵循**「核心关系列 + JSON 扩展列」**原则，运行在 `<stateDir>/orchestrator.sqlite`（单测为 `:memory:`），开启 `WAL` 与 `FTS5 trigram`：
+与 [packages/workbench-graph/src/schema.ts](../packages/workbench-graph/src/schema.ts) 保持 100% 一致。所有表全部遵循**「核心关系列 + JSON 扩展列」**原则，运行在 `<stateDir>/orchestrator.sqlite`（单测为 `:memory:`），开启 `WAL` 与 `FTS5 trigram`：
 
 ```mermaid
 erDiagram
@@ -294,7 +294,7 @@ flowchart TB
 
 ### 4.3 核心工程巧思、底层技术选型与控制平面
 1. **M1 轻量静态引擎选型与“顺手维护缓存”机制（`code-analysis`）**：
-   - **为什么不用重型 IDE LSP 常驻集群**：多 Worktree 并行跑短寿命 Worker 时，为每个工作树起 `tsserver` / `pyright` / `clangd` 进程集群会导致内存暴涨、冷启动慢且易残余孤儿进程。因此按三门语言分别采用可控轻引擎：**TypeScript** 内嵌 `typescript` 编译器 + `typescript-light-scan.ts`（单文件直走快路径）；**Python** 使用 `python3 -I -S` 隔离站点包运行标准库 `ast`（`scripts/python-source-query.py`，零外部依赖）；**C++** 同样以 `python3 -I -S` 跑 `scripts/cpp-source-query.py` 动态加载 `libclang.so.1` 并存进专用 `CppSourceIndex`，可随 `service.close()` 同步干净卸载。
+   - **为什么不用重型 IDE LSP 常驻集群**：多 Worktree 并行跑短寿命 Worker 时，为每个工作树起 `tsserver` / `pyright` / `clangd` 进程集群会导致内存暴涨、冷启动慢且易残余孤儿进程。因此按三门语言分别采用可控轻引擎：**TypeScript** 内嵌 `typescript` 编译器 + `typescript-light-scan.ts`（单文件直走快路径）；**Python** 使用 `python3 -I -S` 隔离站点包运行标准库 `ast`（`scripts/python-source-query.py`，零外部依赖）；**C++** 同样以 `python3 -I -S` 跑 `scripts/cpp-source-query.py` 动态加载 libclang 共享库并存进专用 `CppSourceIndex`，可随 `service.close()` 同步干净卸载。
    - **借 `tools/pre-execute` & `tools/result` 顺手维护语言缓存**（`code-analysis/src/index.ts#L172-L245`）：
      - **读即预热**：成功调用 `read` / `read_file` / `view_file` / `cat` 后记录访问并在后台异步 `warmPathCache`，紧接着的 `code_symbols` 直接命中；
      - **写分级失效**：写普通源码只做单路径 `invalidatePath`；改到 `package.json`、`tsconfig.json`、`pyproject.toml`、`compile_commands.json`、`CMakeLists.txt` 自动升级为全工作区 `invalidateWorkspace`；
@@ -374,7 +374,7 @@ flowchart LR
 
 ### 5.1 已抽取的纯内核模块（零 `RecordStore` 耦合）
 1. **Python 与 C++ 解析脚本**（位于 `packages/code-analysis/scripts/`）：
-   - `cpp-source-query.py`：直接 `ctypes.CDLL` 加载显式 `libraryPath`（默认 `/usr/lib/llvm-18/lib/libclang.so.1`，不依赖外部 `clang.cindex`），通过隔离参数 `python3 -I -S` 运行，支持单文件、导入图与按目录前缀索引查询。
+   - `cpp-source-query.py`：直接 `ctypes.CDLL` 加载显式 `libraryPath`（由 `cppLibraryPath` / `DSH_WORKBENCH_LIBCLANG` / `LIBCLANG_PATH` 或平台自动探测解析，不依赖外部 `clang.cindex`），通过隔离参数 `python3 -I -S` 运行，支持单文件、导入图与按目录前缀索引查询。
    - `python-source-query.py`：仅依赖 Python 3.12 标准库（`ast`、`tomllib`、`configparser`），在无可选第三方依赖时优雅降级返回明确状态。
 2. **TypeScript 核心分析器与 Git/重复检测模块**：包含 TS 轻量扫描与深度符号查询、单文件快路径、多语言架构观察图构建、Git 未提交变更统计、重复代码候选检测，以及 `contracts/` 下的纯类型与校验辅助函数。
 3. **剔除与替代**：完全剥离 `vendor/coding-agent` 与 `RecordStore` 耦合，用轻量的 `PathBoundary`（`realpath` + `lstat` + `O_NOFOLLOW` + `WORKSPACE_DENIED_PREFIXES` 敏感前缀屏蔽）统一把关路径越界。

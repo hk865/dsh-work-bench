@@ -80,6 +80,7 @@ import { CppSourceIndex } from './workspace/cpp-source-index.js';
 import { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 import { createNativeSingleFile } from './workspace/native-single-file.js';
 import type { ProjectSourceAccess } from './workspace/project-source-snapshot.js';
+import { resolvePythonExecutable } from './workspace/runtime-paths.js';
 import {
   UNCOMMITTED_FILES_MAX_PATHS,
   type DuplicateReportV1,
@@ -344,7 +345,8 @@ export class CodeAnalysisService {
     if (language === 'typescript') {
       return `ts-nav-v1:${ts.version}:${ext}`;
     }
-    const pyBin = this.options.pythonPath ?? '/usr/bin/python3';
+    // 缓存键使用解析后的绝对解释器路径：切换到不同 venv 的同名 python3 也不会误命中持久缓存。
+    const pyBin = resolvePythonExecutable(this.options.pythonPath);
     return `py-ast-v1:${getPythonScriptDigest()}:${pyBin}:${ext}`;
   }
 
@@ -464,6 +466,11 @@ export class CodeAnalysisService {
     return { status: 'ready', hits };
   }
 
+  /** 释放一个工作区入口的常驻 Python / libclang 分析器与工具句柄（切换 venv 或服务关闭时复用）。 */
+  private async closeWorkspaceEntry(entry: WorkspaceEntry): Promise<void> {
+    await Promise.allSettled([entry.native.close(), entry.handle.close()]);
+  }
+
   private async ensureWorkspace(
     workspaceRoot: string,
     opts?: { excludeKnowledgeDir?: boolean },
@@ -471,8 +478,15 @@ export class CodeAnalysisService {
     const resolvedRoot = resolve(workspaceRoot);
     const blind = Boolean(opts?.excludeKnowledgeDir);
     const entryKey = blind ? `${resolvedRoot}\0blind` : resolvedRoot;
+    // 每次建立/复用入口都重新解析绑定解释器：运行期 PATH 或 venv 切换必须被检测到。
+    const pyExe = resolvePythonExecutable(this.options.pythonPath);
     const existing = this.entries.get(entryKey);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.pythonExecutable === pyExe) return existing;
+      // 解释器已变化：先释放旧常驻分析器，再按新解释器重建，避免旧 venv 进程继续服务新缓存键。
+      await this.closeWorkspaceEntry(existing);
+      this.entries.delete(entryKey);
+    }
 
     // 独立盲审查询必须将 `.workbench` 压入底层 PathBoundary 拒绝前缀，确保遍历与读取前即彻底跳过。
     const effectiveDenied = blind ? [...new Set([...this.deniedPrefixes, '.workbench'])] : this.deniedPrefixes;
@@ -503,7 +517,7 @@ export class CodeAnalysisService {
     });
 
     const sourceAnalyzers = {
-      ...(this.options.pythonPath ? { pythonPath: this.options.pythonPath } : {}),
+      pythonPath: pyExe,
       ...(this.options.cppLibraryPath ? { cppLibraryPath: this.options.cppLibraryPath } : {}),
       ...(this.options.unitTimeoutMs !== undefined ? { unitTimeoutMs: this.options.unitTimeoutMs } : {}),
       ...(this.options.languageTimeoutMs !== undefined ? { languageTimeoutMs: this.options.languageTimeoutMs } : {}),
@@ -518,7 +532,7 @@ export class CodeAnalysisService {
     const native = createNativeSingleFile({
       readWorkspaceFiles: handle.readWorkspaceFiles,
       sourceAnalyzers: {
-        ...(this.options.pythonPath ? { pythonPath: this.options.pythonPath } : {}),
+        pythonPath: pyExe,
         ...(this.options.cppLibraryPath ? { cppLibraryPath: this.options.cppLibraryPath } : {}),
       },
     });
@@ -530,7 +544,7 @@ export class CodeAnalysisService {
       hostRoot: boundary.root,
     };
     const cppIndex = new CppSourceIndex(projectSourceAccess, {
-      ...(this.options.pythonPath ? { pythonPath: this.options.pythonPath } : {}),
+      pythonPath: pyExe,
       ...(this.options.cppLibraryPath ? { libraryPath: this.options.cppLibraryPath } : {}),
     });
     const entry: WorkspaceEntry = {
@@ -541,6 +555,7 @@ export class CodeAnalysisService {
       handle,
       native,
       cppIndex,
+      pythonExecutable: pyExe,
     };
     this.entries.set(entryKey, entry);
     return entry;
@@ -915,12 +930,14 @@ export class CodeAnalysisService {
       signal?: AbortSignal;
     },
   ): Promise<FileExternalSymbolsResult> {
+    const pyExe = resolvePythonExecutable(this.options.pythonPath);
     const host: ExternalSymbolsHost = {
       deniedPrefixes: this.deniedPrefixes,
       ensureWorkspace: root => this.ensureWorkspace(root),
       captureFileGraph: (root, fgOpts, sig) => this.captureFileGraph(root, fgOpts, sig),
       querySymbols: (root, qOpts, sig) => this.querySymbols(root, qOpts, sig),
       ...(this.options.disableCache ? {} : { externalFactCache: this.externalFactCache }),
+      pythonPath: pyExe,
     };
     return listFileExternalSymbolsForWorkspace(host, workspaceRoot, relPath, opts);
   }
@@ -934,11 +951,13 @@ export class CodeAnalysisService {
     relPath: string,
     signal?: AbortSignal,
   ): Promise<FileSymbolSignatureMapResult> {
+    const pyExe = resolvePythonExecutable(this.options.pythonPath);
     return computeSymbolSignatureMapForWorkspace(
       {
         deniedPrefixes: this.deniedPrefixes,
         ensureWorkspace: root => this.ensureWorkspace(root),
         ...(this.options.disableCache ? {} : { externalFactCache: this.externalFactCache }),
+        pythonPath: pyExe,
       },
       workspaceRoot,
       relPath,
@@ -956,9 +975,7 @@ export class CodeAnalysisService {
     this.fileGraphCache.clear();
     this.externalFactCache.clear();
     this.lastShellTreeByWorkspace.clear();
-    const closing = [...this.entries.values()].map(async entry => {
-      await Promise.allSettled([entry.native.close(), entry.handle.close()]);
-    });
+    const closing = [...this.entries.values()].map(entry => this.closeWorkspaceEntry(entry));
     this.entries.clear();
     await Promise.allSettled(closing);
     await Promise.allSettled(roots.map(r => cleanupWorkspaceProbeEnv(r)));

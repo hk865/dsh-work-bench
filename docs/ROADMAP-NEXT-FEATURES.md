@@ -232,7 +232,7 @@ flowchart TB
 3. **收敛门禁**：合并全部 Worker 改动前，必须在主工作区执行完整 4 连验证：
 
 ```bash
-export PATH="/home/hyh001/.nvm/versions/node/v24.22.3/bin:$PATH"
+# 确保 node -v 为 Node 24（或 >= 22.19，需具备内置 node:sqlite）
 pnpm -r build && pnpm -r typecheck
 for pkg in code-analysis workbench-graph quality-gate roles-epic workbench-ui; do
   pnpm --dir "packages/$pkg" test

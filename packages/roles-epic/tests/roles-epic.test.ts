@@ -175,7 +175,7 @@ describe('@dsh-workbench/roles-epic', () => {
 
     const res = await askReadOnly(
       { get: key => (key === 'sessions' ? { fork: forkSpy } : undefined) },
-      { sessionId: 'sess-1', seq: 4, question: 'Why is token cached?', workspaceRoot: '/tmp/repo' },
+      { sessionId: 'sess-1', seq: 4, question: 'Why is token cached?', workspaceRoot: join(tmpdir(), 'repo') },
     );
 
     expect(res.status).toBe('ready');
@@ -554,7 +554,7 @@ describe('@dsh-workbench/roles-epic', () => {
       dispatcher.onEvent(ev => events.push(ev.type));
 
       // 尽管 maxConcurrency=3 且 a/b/c 同时 runnable，但 a 与 c 重叠，dispatcher 只并行派发 a 与 b，跳过 c！
-      const d1 = await dispatcher.dispatchRunnable(epic.id, { workspaceRoot: '/tmp/work' });
+      const d1 = await dispatcher.dispatchRunnable(epic.id, { workspaceRoot: join(tmpdir(), 'work') });
       expect(d1.status).toBe('dispatched');
       expect(d1.launched.map(l => l.nodeId).sort()).toEqual(['a', 'b']);
 
@@ -599,7 +599,7 @@ describe('@dsh-workbench/roles-epic', () => {
         agent: {
           id: 'adv-live',
           preset: 'dsh-workbench-advisor',
-          session: { header: { cwd: '/tmp/advisor-repo' } },
+          session: { header: { cwd: join(tmpdir(), 'advisor-repo') } },
           ctx: {
             tools: {
               register: (t: rolesEpicPlugin.AdvisorToolDefinition) => {
@@ -615,7 +615,7 @@ describe('@dsh-workbench/roles-epic', () => {
         agent: {
           id: 'sec-live',
           preset: 'dsh-workbench-secretary',
-          session: { header: { cwd: '/tmp/advisor-repo' } },
+          session: { header: { cwd: join(tmpdir(), 'advisor-repo') } },
           ctx: {
             tools: {
               register: (t: rolesEpicPlugin.AdvisorToolDefinition) => {
@@ -673,7 +673,7 @@ describe('@dsh-workbench/roles-epic', () => {
       const dag = new EpicDagService(store);
 
       const epic = dag.createEpic({
-        repoKey: '/tmp/ext-states-repo',
+        repoKey: join(tmpdir(), 'ext-states-repo'),
         title: 'M3 扩展状态与处置测试',
         mode: 'execute',
         nodes: [
@@ -711,7 +711,7 @@ describe('@dsh-workbench/roles-epic', () => {
       const ctx = new Context();
       ctx.provide('database', db);
       const fork = await ctx.plugin(rolesEpicPlugin, { defaultPlanOnly: true });
-      const [advisorTool] = rolesEpicPlugin.createAdvisorEpicTools(ctx.rolesEpic, () => '/tmp/ext-tool-repo');
+      const [advisorTool] = rolesEpicPlugin.createAdvisorEpicTools(ctx.rolesEpic, () => join(tmpdir(), 'ext-tool-repo'));
       const res = await advisorTool!.execute(
         {
           action: 'propose',
@@ -1241,7 +1241,7 @@ describe('@dsh-workbench/roles-epic', () => {
     const staleText = '待核对节点说明：'.repeat(50); // ~1200 B UTF-8 中文
     const advisorRes = await buildRoleContextText(
       {
-        binding: { role: 'advisor', repoKey: 'r1', workspaceRoot: '/tmp/r1' },
+        binding: { role: 'advisor', repoKey: 'r1', workspaceRoot: join(tmpdir(), 'r1') },
         project: async ({ slice, maxBytes }) => {
           const text =
             slice === 'architecture_summary'
@@ -1294,7 +1294,7 @@ describe('@dsh-workbench/roles-epic', () => {
     const reprojectedLimits: Array<{ slice: string; maxBytes: number }> = [];
     const scribeRes = await buildRoleContextText(
       {
-        binding: { role: 'scribe', repoKey: 'r1', workspaceRoot: '/tmp/r1' },
+        binding: { role: 'scribe', repoKey: 'r1', workspaceRoot: join(tmpdir(), 'r1') },
         project: async ({ slice, maxBytes }) => {
           reprojectedLimits.push({ slice, maxBytes });
           const raw =
@@ -1331,7 +1331,7 @@ describe('@dsh-workbench/roles-epic', () => {
     const revProjectSpy = vi.fn();
     const revRes = await buildRoleContextText(
       {
-        binding: { role: 'reviewer', repoKey: 'r1', workspaceRoot: '/tmp/r1' },
+        binding: { role: 'reviewer', repoKey: 'r1', workspaceRoot: join(tmpdir(), 'r1') },
         project: revProjectSpy,
       },
       reviewer,
@@ -1458,7 +1458,7 @@ describe('@dsh-workbench/roles-epic', () => {
       ensureWorkbenchSchema(store);
       const epics = new EpicDagService(store);
       const epic = epics.createEpic({
-        repoKey: '/tmp/steer-repo',
+        repoKey: join(tmpdir(), 'steer-repo'),
         title: '下行安全点纠偏测试',
         mode: 'execute',
         nodes: [
@@ -1486,7 +1486,7 @@ describe('@dsh-workbench/roles-epic', () => {
       };
 
       // 1) 默认路由到 interveneSafepoint（steer 模式中断当前轮次并发送纠偏指令）。
-      const tools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-repo', { ctx: ctxLike });
+      const tools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => join(tmpdir(), 'steer-repo'), { ctx: ctxLike });
       expect(tools).toHaveLength(1);
       const epicPlan = tools[0]!;
       const actionEnum = (epicPlan.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum;
@@ -1547,7 +1547,7 @@ describe('@dsh-workbench/roles-epic', () => {
 
       // 4) 支持注入自定义 intervene 回调，且向后兼容两参调用。
       const customIntervene = vi.fn(async () => ({ status: 'dispatched', custom: true }));
-      const customTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-repo', {
+      const customTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => join(tmpdir(), 'steer-repo'), {
         ctx: ctxLike,
         intervene: customIntervene,
       });
@@ -1568,7 +1568,7 @@ describe('@dsh-workbench/roles-epic', () => {
         message: '自定义纠偏回调验证',
       });
 
-      const legacyTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-repo');
+      const legacyTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => join(tmpdir(), 'steer-repo'));
       expect(legacyTools).toHaveLength(1);
     } finally {
       db.close();
@@ -1582,7 +1582,7 @@ describe('@dsh-workbench/roles-epic', () => {
       ensureWorkbenchSchema(store);
       const epics = new EpicDagService(store);
       const epic = epics.createEpic({
-        repoKey: '/tmp/radar-repo',
+        repoKey: join(tmpdir(), 'radar-repo'),
         title: '双工作树冲突雷达验证',
         mode: 'execute',
         nodes: [
@@ -1612,7 +1612,7 @@ describe('@dsh-workbench/roles-epic', () => {
       dispatcher.onEvent(ev => lifecycleEvents.push(ev));
 
       // 无冲突时不触发任何事件且返回 null。
-      expect(dispatcher.checkOverlayCollisions(epic.id, '/tmp/radar-repo')).toBeNull();
+      expect(dispatcher.checkOverlayCollisions(epic.id, join(tmpdir(), 'radar-repo'))).toBeNull();
       expect(callbackEvents).toHaveLength(0);
       expect(dispatcher.listOverlayCollisions(epic.id)).toHaveLength(0);
 
@@ -1627,7 +1627,7 @@ describe('@dsh-workbench/roles-epic', () => {
           reason: '两个并发工作树同时修改了导出符号 buildToken',
         },
       ];
-      const detected = dispatcher.checkOverlayCollisions(epic.id, '/tmp/radar-repo', {
+      const detected = dispatcher.checkOverlayCollisions(epic.id, join(tmpdir(), 'radar-repo'), {
         trigger: 'boundary_changed',
       });
       expect(detected).not.toBeNull();
@@ -1648,17 +1648,17 @@ describe('@dsh-workbench/roles-epic', () => {
         publishSharedContractNote: publishSpy,
         detectOverlayCollisions: overlayPort.detectOverlayCollisions,
       });
-      const fork = await ctx.plugin(rolesEpicPlugin, { defaultWorkspaceRoot: '/tmp/radar-repo' });
+      const fork = await ctx.plugin(rolesEpicPlugin, { defaultWorkspaceRoot: join(tmpdir(), 'radar-repo') });
       try {
         const updatedEpic = ctx.rolesEpic.upsertEpicContract(
           epic.id,
           { id: 'c_api', moduleId: 'api', summary: '统一 buildToken 返回结构' },
-          { updatedBy: 'advisor', workspaceRoot: '/tmp/radar-repo' },
+          { updatedBy: 'advisor', workspaceRoot: join(tmpdir(), 'radar-repo') },
         );
         expect(updatedEpic.contracts[0]?.version).toBe(1);
         expect(publishSpy).toHaveBeenCalledWith(
           expect.objectContaining({
-            workspaceRoot: '/tmp/radar-repo',
+            workspaceRoot: join(tmpdir(), 'radar-repo'),
             contractId: 'c_api',
             moduleId: 'api',
             epicId: epic.id,
@@ -1824,7 +1824,7 @@ describe('@dsh-workbench/roles-epic', () => {
     });
     const advisorContext = await buildRoleContextText(
       {
-        binding: { role: 'advisor', repoKey: 'r-sc', workspaceRoot: '/tmp/r-sc' },
+        binding: { role: 'advisor', repoKey: 'r-sc', workspaceRoot: join(tmpdir(), 'r-sc') },
         project: advisorProjectSpy,
       },
       advisor,
@@ -1836,7 +1836,7 @@ describe('@dsh-workbench/roles-epic', () => {
     const reviewerProjectSpy = vi.fn();
     const reviewerContext = await buildRoleContextText(
       {
-        binding: { role: 'reviewer', repoKey: 'r-sc', workspaceRoot: '/tmp/r-sc' },
+        binding: { role: 'reviewer', repoKey: 'r-sc', workspaceRoot: join(tmpdir(), 'r-sc') },
         project: reviewerProjectSpy,
       },
       reviewer,
@@ -1862,7 +1862,7 @@ describe('@dsh-workbench/roles-epic', () => {
       ensureWorkbenchSchema(store);
       const epics = new EpicDagService(store);
       const epic = epics.createEpic({
-        repoKey: '/tmp/steer-scope-a',
+        repoKey: join(tmpdir(), 'steer-scope-a'),
         title: '纠偏边界测试',
         mode: 'execute',
         nodes: [{ id: 'n1', title: '执行节点', moduleId: 'core' }],
@@ -1881,7 +1881,7 @@ describe('@dsh-workbench/roles-epic', () => {
       };
 
       // 1) 跨工作区调用必须被拒绝。
-      const crossRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-b', { ctx: ctxLike });
+      const crossRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => join(tmpdir(), 'steer-scope-b'), { ctx: ctxLike });
       const crossRes = await crossRepoTools[0]!.execute(
         { action: 'steer_node', epic_id: epic.id, node_id: 'n1', message: '越界纠偏' },
         { signal: new AbortController().signal },
@@ -1890,7 +1890,7 @@ describe('@dsh-workbench/roles-epic', () => {
       expect(promptSpy).not.toHaveBeenCalled();
 
       // 2) 同工作区但节点已结算（done）必须返回 unavailable，绝不回投历史 sess-run-1。
-      const sameRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-a', { ctx: ctxLike });
+      const sameRepoTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => join(tmpdir(), 'steer-scope-a'), { ctx: ctxLike });
       const settledRes = await sameRepoTools[0]!.execute(
         { action: 'steer_node', epic_id: epic.id, node_id: 'n1', message: '尝试纠偏已结束节点' },
         { signal: new AbortController().signal },
@@ -1900,7 +1900,7 @@ describe('@dsh-workbench/roles-epic', () => {
 
       // 2b) active 节点若无带 sessionId 的 running attempt（即便节点残存历史 sessionId），仍必须拒绝回退并阻断投递。
       const epicNoAttempt = epics.createEpic({
-        repoKey: '/tmp/steer-scope-a',
+        repoKey: join(tmpdir(), 'steer-scope-a'),
         title: '无活动 attempt 阻断回退测试',
         mode: 'execute',
         nodes: [{ id: 'n_active_no_sess', title: '无会话活动节点', moduleId: 'core' }],
@@ -1921,7 +1921,7 @@ describe('@dsh-workbench/roles-epic', () => {
       expect(promptSpy).not.toHaveBeenCalled();
 
       // 2c) 下游介入返回值非明确成功白名单时（例如缺失 status 或未知字符串）不得伪造 status='ready'。
-      const weirdTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => '/tmp/steer-scope-a', {
+      const weirdTools = rolesEpicPlugin.createAdvisorEpicTools(epics, () => join(tmpdir(), 'steer-scope-a'), {
         intervene: async () => ({ unexpected: true }),
       });
       const weirdRes = await weirdTools[0]!.execute(
@@ -1932,7 +1932,7 @@ describe('@dsh-workbench/roles-epic', () => {
 
       // 3) 重复碰撞报告合并去重，并在 Epic 全部 done 结算后清理历史事件。
       const epic2 = epics.createEpic({
-        repoKey: '/tmp/steer-scope-a',
+        repoKey: join(tmpdir(), 'steer-scope-a'),
         title: '碰撞历史回收测试',
         mode: 'execute',
         nodes: [{ id: 'n_only', title: '唯一节点', moduleId: 'core' }],
@@ -1956,8 +1956,8 @@ describe('@dsh-workbench/roles-epic', () => {
           }),
         },
       });
-      dispatcher.checkOverlayCollisions(epic2.id, '/tmp/steer-scope-a');
-      dispatcher.checkOverlayCollisions(epic2.id, '/tmp/steer-scope-a');
+      dispatcher.checkOverlayCollisions(epic2.id, join(tmpdir(), 'steer-scope-a'));
+      dispatcher.checkOverlayCollisions(epic2.id, join(tmpdir(), 'steer-scope-a'));
       expect(dispatcher.listOverlayCollisions(epic2.id)).toHaveLength(1);
 
       const started2 = epics.recordNodeAttemptStart(epic2.id, 'n_only', { sessionId: 'sess-2', ticketId: 'tk-2' });
@@ -1966,14 +1966,14 @@ describe('@dsh-workbench/roles-epic', () => {
 
       // 4) 其他 Epic 刷入超 200 条普通告警时，仍处于 blocked 的未解决 worktree_merge_conflict 绝不得被全局淘汰。
       const epicA = epics.createEpic({
-        repoKey: '/tmp/steer-scope-a',
+        repoKey: join(tmpdir(), 'steer-scope-a'),
         title: '受保护合入冲突测试 A',
         mode: 'execute',
         nodes: [{ id: 'na', title: '阻塞节点', moduleId: 'core' }],
       });
       epics.updateNodeStatus(epicA.id, 'na', 'blocked');
       const epicB = epics.createEpic({
-        repoKey: '/tmp/steer-scope-a',
+        repoKey: join(tmpdir(), 'steer-scope-a'),
         title: '高频噪声测试 B',
         mode: 'execute',
         nodes: [{ id: 'nb', title: '噪声节点', moduleId: 'api' }],
@@ -2016,11 +2016,11 @@ describe('@dsh-workbench/roles-epic', () => {
           },
         },
       });
-      floodDispatcher.checkOverlayCollisions(epicA.id, '/tmp/steer-scope-a', {
+      floodDispatcher.checkOverlayCollisions(epicA.id, join(tmpdir(), 'steer-scope-a'), {
         trigger: 'worktree_merge_conflict',
       });
       for (let i = 0; i < 210; i += 1) {
-        floodDispatcher.checkOverlayCollisions(epicB.id, '/tmp/steer-scope-a', {
+        floodDispatcher.checkOverlayCollisions(epicB.id, join(tmpdir(), 'steer-scope-a'), {
           trigger: 'boundary_changed',
         });
       }
@@ -2053,7 +2053,7 @@ describe('@dsh-workbench/roles-epic', () => {
       ensureWorkbenchSchema(store);
       const epics = new EpicDagService(store);
       const epic = epics.createEpic({
-        repoKey: '/tmp/scribe-repo',
+        repoKey: join(tmpdir(), 'scribe-repo'),
         title: '多阶段 Scribe 收口触发测试',
         mode: 'execute',
         phases: [
@@ -2095,7 +2095,7 @@ describe('@dsh-workbench/roles-epic', () => {
       const r1 = epics.recordNodeAttemptStart(epic.id, 'p1_a', { sessionId: 's1', ticketId: 't1' });
       await dispatcher.handleNodeOutcome(epic.id, 'p1_a', r1.run.runId, {
         outcome: 'passed',
-        workspaceRoot: '/tmp/scribe-repo',
+        workspaceRoot: join(tmpdir(), 'scribe-repo'),
       });
       expect(buildSpy).not.toHaveBeenCalled();
 
@@ -2103,24 +2103,24 @@ describe('@dsh-workbench/roles-epic', () => {
       const r2 = epics.recordNodeAttemptStart(epic.id, 'p1_b', { sessionId: 's2', ticketId: 't2' });
       await dispatcher.handleNodeOutcome(epic.id, 'p1_b', r2.run.runId, {
         outcome: 'passed',
-        workspaceRoot: '/tmp/scribe-repo',
+        workspaceRoot: join(tmpdir(), 'scribe-repo'),
       });
       expect(buildSpy).toHaveBeenCalledTimes(1);
       expect(buildSpy).toHaveBeenLastCalledWith(
-        '/tmp/scribe-repo',
+        join(tmpdir(), 'scribe-repo'),
         expect.objectContaining({ trigger: 'phase_completed', phaseId: 'phase-1', epicId: epic.id }),
         undefined,
       );
 
       // 3) 若 shouldWakeScribe === false（纯实现改动），Pre-PR 请求不广播事件。
       wakeFlag = false;
-      const skipped = await dispatcher.requestPrePrScribeBatch(epic.id, '/tmp/scribe-repo');
+      const skipped = await dispatcher.requestPrePrScribeBatch(epic.id, join(tmpdir(), 'scribe-repo'));
       expect(skipped).toBeNull();
       expect(dispatcher.listScribeBatches(epic.id)).toHaveLength(1);
 
       // 3b) 跨工作区错配请求（epicA 配 rootB）必须被严格拒绝，严禁注入其他仓库统计或广播事件。
       wakeFlag = true;
-      const crossRepoRejected = await dispatcher.requestPrePrScribeBatch(epic.id, '/tmp/unrelated-other-repo');
+      const crossRepoRejected = await dispatcher.requestPrePrScribeBatch(epic.id, join(tmpdir(), 'unrelated-other-repo'));
       expect(crossRepoRejected).toBeNull();
       expect(dispatcher.listScribeBatches(epic.id)).toHaveLength(1);
 
@@ -2129,7 +2129,7 @@ describe('@dsh-workbench/roles-epic', () => {
       const r3 = epics.recordNodeAttemptStart(epic.id, 'p2_a', { sessionId: 's3', ticketId: 't3' });
       await dispatcher.handleNodeOutcome(epic.id, 'p2_a', r3.run.runId, {
         outcome: 'passed',
-        workspaceRoot: '/tmp/scribe-repo',
+        workspaceRoot: join(tmpdir(), 'scribe-repo'),
       });
       expect(buildSpy).toHaveBeenCalledTimes(3); // phase-1 + pre_pr(false) + epic_completed
       const readyEvents = emitted.filter((e): e is rolesEpicPlugin.ScribeBatchReadyEvent => e.type === 'scribe_batch_ready');

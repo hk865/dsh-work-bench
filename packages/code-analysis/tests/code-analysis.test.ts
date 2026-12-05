@@ -1,25 +1,34 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as codeAnalysisPlugin from '../src/index.js';
 import {
+  buildMinimalPythonEnv,
   captureWorktreeTreeOid,
   CodeAnalysisService,
   computeSymbolSurfaceDigest,
   createCodeAnalysisTools,
   diffSymbolSignatureMaps,
   PathBoundary,
+  resolveLibclangPath,
+  resolvePythonExecutable,
+  resolvePythonPath,
   type CodeFileIndexRecord,
   type CodeIndexStore,
 } from '../src/index.js';
+import { CppSourceIndex } from '../src/workspace/cpp-source-index.js';
+import type { ProjectSourceAccess } from '../src/workspace/project-source-snapshot.js';
 
 const execFileAsync = promisify(execFile);
-const LIBCLANG_PATH = '/usr/lib/llvm-18/lib/libclang.so.1';
+/** 本机可探测到的 libclang；为 undefined 时说明该环境没有 C++ 语义分析依赖，相关实测优雅跳过。 */
+const LIBCLANG_PATH = resolveLibclangPath();
+/** 本机 Python 解释器（遵循显式配置 / DSH_WORKBENCH_PYTHON / 平台默认命令名）。 */
+const PYTHON_PATH = resolvePythonPath();
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd });
@@ -149,8 +158,8 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     await runGit(repo, ['commit', '-m', 'initial multi-language baseline']);
 
     service = new CodeAnalysisService({
-      pythonPath: '/usr/bin/python3',
-      cppLibraryPath: LIBCLANG_PATH,
+      pythonPath: PYTHON_PATH,
+      ...(LIBCLANG_PATH === undefined ? {} : { cppLibraryPath: LIBCLANG_PATH }),
     });
   });
 
@@ -170,16 +179,16 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(pySymbols.language).toBe('python');
     expect(pySymbols.items.some(item => item.name === 'Calculator')).toBe(true);
 
-    if (existsSync(LIBCLANG_PATH)) {
-      const cppSymbols = await service.querySymbols(repo, { language: 'cpp', prefix: 'cpp' });
-      expect(cppSymbols.status).toBe('ready');
-      expect(cppSymbols.language).toBe('cpp');
-      expect(cppSymbols.items.some(item => item.name === 'cpp_main' || item.name === 'cpp_add')).toBe(true);
-    }
-
     const blobInfo = await service.gitBlobId(repo, 'src/math.ts');
     const gitHash = await runGit(repo, ['hash-object', 'src/math.ts']);
     expect(blobInfo.blobId).toBe(gitHash);
+  }, 20_000);
+
+  it.skipIf(LIBCLANG_PATH === undefined)('queries C++ symbols when libclang is available', async () => {
+    const cppSymbols = await service.querySymbols(repo, { language: 'cpp', prefix: 'cpp' });
+    expect(cppSymbols.status).toBe('ready');
+    expect(cppSymbols.language).toBe('cpp');
+    expect(cppSymbols.items.some(item => item.name === 'cpp_main' || item.name === 'cpp_add')).toBe(true);
   }, 20_000);
 
   it('captures observed multi-language file graph across TS, Python, and C++', async () => {
@@ -200,16 +209,20 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
         expect.objectContaining({ from: 'py/main.py', to: 'py/helper.py' }),
       ]),
     );
+  }, 20_000);
 
-    if (existsSync(LIBCLANG_PATH)) {
-      const cppCov = graph.languages.find(l => l.language === 'cpp');
-      expect(cppCov?.edges).toBe('supported');
-      expect(graph.edges).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ from: 'cpp/src/main.cpp', to: 'cpp/include/calc.hpp' }),
-        ]),
-      );
-    }
+  it.skipIf(LIBCLANG_PATH === undefined)('captures C++ import edges in the observed file graph', async () => {
+    const graphRes = await service.captureFileGraph(repo);
+    expect(graphRes.status).toBe('ready');
+    if (graphRes.status !== 'ready') return;
+    const graph = graphRes.value;
+    const cppCov = graph.languages.find(l => l.language === 'cpp');
+    expect(cppCov?.edges).toBe('supported');
+    expect(graph.edges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ from: 'cpp/src/main.cpp', to: 'cpp/include/calc.hpp' }),
+      ]),
+    );
   }, 20_000);
 
   it('detects uncommitted diff line counts and duplicate declaration/literal candidates', async () => {
@@ -268,9 +281,7 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(diff.summary).toContain('addNumbers');
   }, 20_000);
 
-  it('scopes C++ queries by prefix without reading unrelated oversized .cpp files outside prefix', async () => {
-    if (!existsSync(LIBCLANG_PATH)) return;
-
+  it.skipIf(LIBCLANG_PATH === undefined)('scopes C++ queries by prefix without reading unrelated oversized .cpp files outside prefix', async () => {
     await mkdir(join(repo, 'cpp/other'), { recursive: true });
     // > 2 MiB C++ file outside cpp/src would fail unscoped capture, but prefix='cpp/src' must skip it before reading
     // while still keeping cpp/include/calc.hpp and compile_commands.json readable.
@@ -352,8 +363,28 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(tsPage1.nextOffset).toBe(1);
     expect(tsCaptureCalls).toBe(1);
 
-    // 2) C++ single-file fast path (including empty file) triggers 0 cppIndex.query calls
-    if (existsSync(LIBCLANG_PATH)) {
+    // 2) Python >50 files must report complete=false and coverageReason
+    await mkdir(join(repo, 'py_many'), { recursive: true });
+    for (let i = 0; i < 51; i += 1) {
+      await writeFile(join(repo, `py_many/mod_${String(i).padStart(2, '0')}.py`), `def fn_${i}():\n    return ${i}\n`, 'utf8');
+    }
+    const pyOverLimit = await service.querySymbols(repo, { language: 'python', prefix: 'py_many', limit: 200 });
+    expect(pyOverLimit.status).toBe('ready');
+    expect(pyOverLimit.complete).toBe(false);
+    expect(pyOverLimit.coverageReason).toContain('50 of 51');
+  }, 30_000);
+
+  it.skipIf(LIBCLANG_PATH === undefined)(
+    'keeps C++ single-file fast paths, pagination and scope-isolated baselines truthful',
+    async () => {
+      await service.querySymbols(repo, { path: 'src/app.ts' }); // 先建立工作区 entry
+      const entriesMap = (
+        service as unknown as {
+          entries: Map<string, { cppIndex: { query: (...a: unknown[]) => unknown } }>;
+        }
+      ).entries;
+      const entry = [...entriesMap.values()][0]!;
+
       let cppIndexCalls = 0;
       const origCppQuery = entry.cppIndex.query.bind(entry.cppIndex);
       entry.cppIndex.query = ((...a: unknown[]) => {
@@ -432,18 +463,9 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
         expect(srcRes.changes.added).toEqual([]);
         expect(srcRes.changes.deleted).toEqual([]);
       }
-    }
-
-    // 4) Python >50 files must report complete=false and coverageReason
-    await mkdir(join(repo, 'py_many'), { recursive: true });
-    for (let i = 0; i < 51; i += 1) {
-      await writeFile(join(repo, `py_many/mod_${String(i).padStart(2, '0')}.py`), `def fn_${i}():\n    return ${i}\n`, 'utf8');
-    }
-    const pyOverLimit = await service.querySymbols(repo, { language: 'python', prefix: 'py_many', limit: 200 });
-    expect(pyOverLimit.status).toBe('ready');
-    expect(pyOverLimit.complete).toBe(false);
-    expect(pyOverLimit.coverageReason).toContain('50 of 51');
-  }, 30_000);
+    },
+    30_000,
+  );
 
   it('maintains 4-way TS/Python equivalence (cache-off, cold, LRU, custom store, post-eviction) with 0-IPC hits and keeps C++ un-cached', async () => {
     // Include non-BMP UTF-16 characters and nested declarations to prove exact coordinate & range fidelity
@@ -480,19 +502,19 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
       deletePaths: () => 0,
     };
 
-    const offSvc = new CodeAnalysisService({ pythonPath: '/usr/bin/python3', disableCache: true });
+    const offSvc = new CodeAnalysisService({ pythonPath: PYTHON_PATH, disableCache: true });
     const cachedSvc = new CodeAnalysisService({
-      pythonPath: '/usr/bin/python3',
+      pythonPath: PYTHON_PATH,
       codeIndexStore: memoryStore,
       cacheMaxBytes: 32 * 1024,
     });
     const smallLruSvc = new CodeAnalysisService({
-      pythonPath: '/usr/bin/python3',
+      pythonPath: PYTHON_PATH,
       codeIndexStore: memoryStore,
       cacheMaxBytes: 700, // forces eviction across multi-file calls
     });
     const overBudgetSvc = new CodeAnalysisService({
-      pythonPath: '/usr/bin/python3',
+      pythonPath: PYTHON_PATH,
       codeIndexStore: memoryStore,
       cacheMaxRecordBytes: 32, // forces over_budget skip while keeping full query output
     });
@@ -502,7 +524,7 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
       const tsOff = await offSvc.querySymbols(repo, { path: 'src/unicode.ts' });
       const tsCold = await cachedSvc.querySymbols(repo, { path: 'src/unicode.ts' });
       const tsLru = await cachedSvc.querySymbols(repo, { path: 'src/unicode.ts' });
-      const freshStoreSvc = new CodeAnalysisService({ pythonPath: '/usr/bin/python3', codeIndexStore: memoryStore });
+      const freshStoreSvc = new CodeAnalysisService({ pythonPath: PYTHON_PATH, codeIndexStore: memoryStore });
       try {
         const tsSqlite = await freshStoreSvc.querySymbols(repo, { path: 'src/unicode.ts' });
         const tsOverBudget = await overBudgetSvc.querySymbols(repo, { path: 'src/unicode.ts' });
@@ -552,8 +574,11 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
       await Promise.all([offSvc.close(), cachedSvc.close(), smallLruSvc.close(), overBudgetSvc.close()]);
     }
 
-    // C++ safety proof: modifying header file cpp/include/calc.hpp still re-queries native.lookup even when cpp/src/calc.cpp is unchanged
-    if (existsSync(LIBCLANG_PATH)) {
+  }, 30_000);
+
+  it.skipIf(LIBCLANG_PATH === undefined)(
+    'keeps C++ header edits re-queried through the resident analyzer',
+    async () => {
       await service.querySymbols(repo, { path: 'cpp/src/calc.cpp' });
       const entriesMap = (
         service as unknown as {
@@ -572,8 +597,9 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
       const afterHeaderEdit = await service.querySymbols(repo, { path: 'cpp/src/calc.cpp' });
       expect(afterHeaderEdit.status).toBe('ready');
       expect(cppNativeCalls).toBe(1);
-    }
-  }, 30_000);
+    },
+    30_000,
+  );
 });
 
 function createSpyCodeIndexStore() {
@@ -871,7 +897,7 @@ describe('M1 Batch 3 新鲜度策略、写穿控制、失效代次与审阅者�
 describe('monorepo 工作区包解析与仅类型引用分类', () => {
   it('解析 monorepo 子包导入并区分仅类型 import 与运行时边', async () => {
     const monoRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-mono-'));
-    const svc = new CodeAnalysisService({ pythonPath: '/usr/bin/python3' });
+    const svc = new CodeAnalysisService({ pythonPath: PYTHON_PATH });
     try {
       await runGit(monoRepo, ['init']);
       await runGit(monoRepo, ['config', 'user.name', 'Test User']);
@@ -1057,15 +1083,7 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       expect(cuRes.status).toBe('unsupported');
       expect(cuRes.language).toBe('unknown');
 
-      // 5) 对未列入 compile_commands.json 的 C++ 文件查询语义操作时，must 标记 complete: false 并提示原因。
-      if (existsSync(LIBCLANG_PATH)) {
-        const unconfCalls = await svc.querySymbols(tmpRepo, { path: 'unconfigured.cpp', operation: 'calls' });
-        expect(unconfCalls.status).toBe('ready');
-        expect(unconfCalls.complete).toBe(false);
-        expect(unconfCalls.coverageReason).toContain('compile_commands.json');
-      }
-
-      // 6) 删除 compile_commands.json 后，C++ calls 应在预检阶段直接返回 unsupported（不预读源码）。
+      // 5) 删除 compile_commands.json 后，C++ calls 应在预检阶段直接返回 unsupported（不预读源码）。
       await rm(join(tmpRepo, 'compile_commands.json'));
       const noDbCalls = await svc.querySymbols(tmpRepo, { path: 'configured.cpp', operation: 'calls' });
       expect(noDbCalls.status).toBe('unsupported');
@@ -1075,6 +1093,36 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       await rm(tmpRepo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it.skipIf(LIBCLANG_PATH === undefined)(
+    'C++ 未列入 compile_commands.json 的文件语义查询诚实标记 complete=false',
+    async () => {
+      const cppRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-unconfigured-cpp-'));
+      const cppSvc = new CodeAnalysisService();
+      try {
+        await runGit(cppRepo, ['init']);
+        await runGit(cppRepo, ['config', 'user.name', 'Test User']);
+        await runGit(cppRepo, ['config', 'user.email', 'test@example.com']);
+        await writeFile(join(cppRepo, 'configured.cpp'), 'int helperFn() { return 1; }\nint mainFn() { return helperFn(); }\n', 'utf8');
+        await writeFile(join(cppRepo, 'unconfigured.cpp'), 'int strayFn() { return 2; }\n', 'utf8');
+        await writeFile(
+          join(cppRepo, 'compile_commands.json'),
+          JSON.stringify([{ directory: cppRepo, file: 'configured.cpp', arguments: ['clang++', '-c', 'configured.cpp'] }], null, 2),
+          'utf8',
+        );
+        await runGit(cppRepo, ['add', '.']);
+        await runGit(cppRepo, ['commit', '-m', 'cpp fixtures']);
+        const unconfCalls = await cppSvc.querySymbols(cppRepo, { path: 'unconfigured.cpp', operation: 'calls' });
+        expect(unconfCalls.status).toBe('ready');
+        expect(unconfCalls.complete).toBe(false);
+        expect(unconfCalls.coverageReason).toContain('compile_commands.json');
+      } finally {
+        await cppSvc.close();
+        await rm(cppRepo, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 
   it('listFileExternalSymbols 仅返回被外部文件实际引用的公开导出符号并过滤内部与未引用项', async () => {
     const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-m1-extsym-'));
@@ -2094,7 +2142,7 @@ describe('M1 文件图失效缓存、内容哈希共享与增量 Worktree 图', 
       //    i) Astra R9 边界：Python AST 脚本直接退出 0（无 NameError 崩溃）、无 __all__ 同名重导出、TS 未标注方法推断私有字段依赖、Reviewer 零读取 `.workbench/`
       const pyScript = join(process.cwd(), 'scripts/python-symbol-signatures.py');
       const tryOut = JSON.parse(
-        execFileSync('python3', ['-I', '-S', pyScript], {
+        execFileSync(resolvePythonPath(), ['-I', '-S', pyScript], {
           input: 'try:\n    from .v1 import Client\nexcept ImportError:\n    from .v2 import Client\n__all__ = ["Client"]\n',
           encoding: 'utf8',
         }),
@@ -2102,7 +2150,7 @@ describe('M1 文件图失效缓存、内容哈希共享与增量 Worktree 图', 
       expect(tryOut).toMatchObject({ status: 'ok', incomplete: true });
 
       const cleanIfOut = JSON.parse(
-        execFileSync('python3', ['-I', '-S', pyScript], {
+        execFileSync(resolvePythonPath(), ['-I', '-S', pyScript], {
           input: 'if True:\n    pass\ndef foo(x: int) -> int:\n    return x\n',
           encoding: 'utf8',
         }),
@@ -2175,4 +2223,289 @@ describe('M1 文件图失效缓存、内容哈希共享与增量 Worktree 图', 
       await rm(repo, { recursive: true, force: true });
     }
   }, 20_000);
+});
+describe('运行时路径解析与最小环境变量裁剪', () => {
+  it('运行时路径解析与最小环境变量裁剪遵循优先级并剔除敏感变量', async () => {
+    // 1) Python 解释器：显式参数 > DSH_WORKBENCH_PYTHON > 平台默认命令名
+    expect(resolvePythonPath('/custom/python', {}, 'linux')).toBe('/custom/python');
+    expect(resolvePythonPath('  /custom/python  ', {}, 'linux')).toBe('/custom/python');
+    expect(resolvePythonPath(undefined, { DSH_WORKBENCH_PYTHON: '/env/python' }, 'linux')).toBe('/env/python');
+    expect(resolvePythonPath('', { DSH_WORKBENCH_PYTHON: '   ' }, 'linux')).toBe('python3');
+    expect(resolvePythonPath(undefined, {}, 'linux')).toBe('python3');
+    expect(resolvePythonPath(undefined, {}, 'darwin')).toBe('python3');
+    expect(resolvePythonPath(undefined, {}, 'win32')).toBe('python');
+    expect(resolvePythonPath(undefined, { DSH_WORKBENCH_PYTHON: '  ' }, 'win32')).toBe('python');
+
+    // 2) libclang：显式参数 > DSH_WORKBENCH_LIBCLANG > LIBCLANG_PATH > 平台自动探测 > undefined
+    expect(resolveLibclangPath('/explicit/libclang.so', {}, 'linux', () => false)).toBe('/explicit/libclang.so');
+    expect(resolveLibclangPath(undefined, { DSH_WORKBENCH_LIBCLANG: '/env/libclang.so' }, 'linux', () => false)).toBe('/env/libclang.so');
+    expect(resolveLibclangPath(undefined, { LIBCLANG_PATH: '/legacy/libclang.so' }, 'linux', () => false)).toBe('/legacy/libclang.so');
+    expect(
+      resolveLibclangPath(undefined, { DSH_WORKBENCH_LIBCLANG: '/env/libclang.so', LIBCLANG_PATH: '/legacy/libclang.so' }, 'linux', () => false),
+    ).toBe('/env/libclang.so');
+
+    // Linux：按候选顺序探测，命中第一个即返回；全部未命中返回 undefined
+    const linuxProbes: string[] = [];
+    expect(
+      resolveLibclangPath(undefined, {}, 'linux', candidate => {
+        linuxProbes.push(candidate);
+        return candidate === '/usr/lib/llvm-17/lib/libclang.so.1';
+      }),
+    ).toBe('/usr/lib/llvm-17/lib/libclang.so.1');
+    expect(linuxProbes.slice(0, 3)).toEqual([
+      '/usr/lib/llvm-19/lib/libclang.so.1',
+      '/usr/lib/llvm-18/lib/libclang.so.1',
+      '/usr/lib/llvm-17/lib/libclang.so.1',
+    ]);
+    expect(resolveLibclangPath(undefined, {}, 'linux', () => false)).toBeUndefined();
+
+    // macOS 与 Windows：按各自候选集探测
+    expect(
+      resolveLibclangPath(undefined, {}, 'darwin', candidate => candidate === '/opt/homebrew/opt/llvm/lib/libclang.dylib'),
+    ).toBe('/opt/homebrew/opt/llvm/lib/libclang.dylib');
+    const windowsProbes: string[] = [];
+    expect(
+      resolveLibclangPath(undefined, { ProgramFiles: 'D:\\Apps' }, 'win32', candidate => {
+        windowsProbes.push(candidate);
+        return candidate === 'C:\\Program Files\\LLVM\\bin\\libclang.dll';
+      }),
+    ).toBe('C:\\Program Files\\LLVM\\bin\\libclang.dll');
+    expect(windowsProbes).toEqual([
+      'D:\\Apps\\LLVM\\bin\\libclang.dll',
+      'C:\\Program Files\\LLVM\\bin\\libclang.dll',
+    ]);
+
+    // 3) 最小环境变量：剔除密钥等敏感字段，保留 PATH / LANG，缺 PATH 时填充跨平台安全默认值
+    const minimal = buildMinimalPythonEnv({
+      PATH: '/usr/bin:/bin',
+      LANG: 'zh_CN.UTF-8',
+      DEEPSEEK_API_KEY: 'sk-deepseek-secret',
+      OPENAI_API_KEY: 'sk-openai-secret',
+      HOME: '/home/someone',
+    }, 'linux');
+    expect(minimal).toEqual({ PATH: '/usr/bin:/bin', LANG: 'zh_CN.UTF-8' });
+    expect(minimal['DEEPSEEK_API_KEY']).toBeUndefined();
+    expect(minimal['OPENAI_API_KEY']).toBeUndefined();
+    expect(minimal['HOME']).toBeUndefined();
+    expect(minimal['PATH']).toBe('/usr/bin:/bin');
+    expect(minimal['LANG']).toBe('zh_CN.UTF-8');
+
+    expect(buildMinimalPythonEnv({}, 'linux')).toEqual({
+      PATH: '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin',
+      LANG: 'C.UTF-8',
+    });
+    expect(buildMinimalPythonEnv({ PATH: '   ' }, 'linux')).toEqual({
+      PATH: '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin',
+      LANG: 'C.UTF-8',
+    });
+    expect(buildMinimalPythonEnv({}, 'win32')).toEqual({
+      PATH: 'C:\\Windows\\System32;C:\\Windows',
+      LANG: 'C.UTF-8',
+    });
+    // Windows 仅在存在时透传 SYSTEMROOT / COMSPEC / PATHEXT，且仍剔除敏感变量
+    expect(
+      buildMinimalPythonEnv({
+        SYSTEMROOT: 'C:\\Windows',
+        COMSPEC: 'C:\\Windows\\system32\\cmd.exe',
+        PATHEXT: '.COM;.EXE',
+        DEEPSEEK_API_KEY: 'sk-deepseek-secret',
+      }, 'win32'),
+    ).toEqual({
+      PATH: 'C:\\Windows\\System32;C:\\Windows',
+      LANG: 'C.UTF-8',
+      SYSTEMROOT: 'C:\\Windows',
+      COMSPEC: 'C:\\Windows\\system32\\cmd.exe',
+      PATHEXT: '.COM;.EXE',
+    });
+
+    // 4) Windows 混合大小写键：保留规范大写键并继续剔除密钥
+    expect(
+      buildMinimalPythonEnv({
+        Path: 'D:\\Python',
+        SystemRoot: 'C:\\Windows',
+        ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+        PathExt: '.COM;.EXE',
+        DEEPSEEK_API_KEY: 'sk-deepseek-secret',
+      }, 'win32'),
+    ).toEqual({
+      PATH: 'D:\\Python',
+      LANG: 'C.UTF-8',
+      SYSTEMROOT: 'C:\\Windows',
+      COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+      PATHEXT: '.COM;.EXE',
+    });
+
+    // 5) resolvePythonExecutable：随 PATH 切换不同 venv 返回不同绝对路径（且不改写有效 PATH）
+    const venvA = await mkdtemp(join(tmpdir(), 'dsh-wb-venv-a-'));
+    const venvB = await mkdtemp(join(tmpdir(), 'dsh-wb-venv-b-'));
+    try {
+      await mkdir(join(venvA, 'bin'));
+      await mkdir(join(venvB, 'bin'));
+      await writeFile(join(venvA, 'bin/python3'), '', 'utf8');
+      await writeFile(join(venvB, 'bin/python3'), '', 'utf8');
+      const posixVenvA = posix.join(venvA.replace(/\\/g, '/'), 'bin');
+      const posixVenvB = posix.join(venvB.replace(/\\/g, '/'), 'bin');
+      const exeA = resolvePythonExecutable(undefined, { PATH: `${posixVenvA}:/usr/bin` }, 'linux');
+      const exeB = resolvePythonExecutable(undefined, { PATH: `${posixVenvB}:/usr/bin` }, 'linux');
+      expect(exeA).toBe(posix.join(posixVenvA, 'python3'));
+      expect(exeB).toBe(posix.join(posixVenvB, 'python3'));
+      expect(exeA).not.toBe(exeB);
+      // 再次传入已解析路径必须幂等保留原路径/软链（不被 realpath 折叠回同一宿主解释器）。
+      expect(resolvePythonExecutable(exeA, {}, 'linux')).toBe(exeA);
+      if (process.platform !== 'win32') {
+        const realPy = resolvePythonExecutable(PYTHON_PATH);
+        const symA = join(venvA, 'bin/python3-sym');
+        const symB = join(venvB, 'bin/python3-sym');
+        await symlink(realPy, symA);
+        await symlink(realPy, symB);
+        expect(resolvePythonExecutable(symA)).toBe(symA);
+        expect(resolvePythonExecutable(symB)).toBe(symB);
+        expect(resolvePythonExecutable(symA)).not.toBe(resolvePythonExecutable(symB));
+      }
+    } finally {
+      await rm(venvA, { recursive: true, force: true });
+      await rm(venvB, { recursive: true, force: true });
+    }
+
+    // 6) POSIX 带首尾空格的 PATH 目录：建于 spacedBase 内部以免清理遗漏，且原样命中
+    if (process.platform !== 'win32') {
+      const spacedBase = await mkdtemp(join(tmpdir(), 'dsh-wb-spaced-'));
+      try {
+        const spacedDir = join(spacedBase, 'bin ');
+        await mkdir(spacedDir);
+        await writeFile(join(spacedDir, 'python3'), '', 'utf8');
+        const spacedEnv = { PATH: spacedDir };
+        expect(buildMinimalPythonEnv(spacedEnv, 'linux').PATH).toBe(spacedDir);
+        const resolvedSpaced = resolvePythonExecutable(undefined, spacedEnv, 'linux');
+        expect(resolvedSpaced).toBe(posix.join(spacedDir.replace(/\\/g, '/'), 'python3'));
+        expect(resolvePythonExecutable(resolvedSpaced, {}, 'linux')).toBe(resolvedSpaced);
+        const spacedRelExe = ' bin /python3';
+        const resolvedRelSpaced = resolvePythonExecutable(
+          undefined,
+          { PATH: ' bin ' },
+          'linux',
+          candidate => candidate === spacedRelExe,
+        );
+        expect(resolvedRelSpaced).toBe(spacedRelExe);
+        expect(
+          resolvePythonExecutable(resolvedRelSpaced, {}, 'linux', candidate => candidate === spacedRelExe),
+        ).toBe(spacedRelExe);
+      } finally {
+        await rm(spacedBase, { recursive: true, force: true });
+      }
+    }
+
+    // 7) 自定义 pythonPath 包装脚本：服务端 computeSymbolSignatureMap 必须调用指定解释器
+    if (process.platform !== 'win32') {
+      const wrapperDir = await mkdtemp(join(tmpdir(), 'dsh-wb-py-wrapper-'));
+      const marker = join(wrapperDir, 'invoked.log');
+      const wrapper = join(wrapperDir, 'python-wrapper.sh');
+      const realPython = resolvePythonExecutable(PYTHON_PATH);
+      const wrapperScript = [
+        '#!/bin/sh',
+        'echo invoked >> ' + JSON.stringify(marker),
+        'exec ' + JSON.stringify(realPython) + ' -I -S "$@"',
+        '',
+      ].join('\n');
+      await writeFile(wrapper, wrapperScript, 'utf8');
+      await chmod(wrapper, 0o755);
+      const wrapperRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-wrapper-repo-'));
+      const wrapperSvc = new CodeAnalysisService({ pythonPath: wrapper });
+      try {
+        await runGit(wrapperRepo, ['init']);
+        await runGit(wrapperRepo, ['config', 'user.name', 'Test User']);
+        await runGit(wrapperRepo, ['config', 'user.email', 'test@example.com']);
+        await mkdir(join(wrapperRepo, 'pkg'), { recursive: true });
+        await writeFile(join(wrapperRepo, 'pkg/wrapped.py'), 'def wrapped_fn(x: int) -> int:\n    return x\n', 'utf8');
+        await runGit(wrapperRepo, ['add', '.']);
+        await runGit(wrapperRepo, ['commit', '-m', 'wrapper fixture']);
+        const sig = await wrapperSvc.computeSymbolSignatureMap(wrapperRepo, 'pkg/wrapped.py');
+        expect(sig.status).toBe('ready');
+        expect(sig.byName['wrapped_fn']).toBeTruthy();
+        expect(existsSync(marker)).toBe(true);
+      } finally {
+        await wrapperSvc.close();
+        await rm(wrapperRepo, { recursive: true, force: true });
+        await rm(wrapperDir, { recursive: true, force: true });
+      }
+    }
+
+    // 8) 注入 exists: () => false 等价能力（未找到 libclang）时，CppSourceIndex 返回 unsupported 且不抛未捕获异常
+    const access: ProjectSourceAccess = {
+      allowed: () => true,
+      read: async () => ({ content: '' }),
+      inventory: async () => ({ paths: ['compile_commands.json'], truncated: false }),
+      sourceIdentity: async () => ({ workspace: 'workbench-test', commit: null }),
+    };
+    const index = new CppSourceIndex(access, { resolveLibraryPath: () => undefined });
+    await expect(index.query({ operation: 'symbols' })).resolves.toMatchObject({
+      status: 'unsupported',
+      message: expect.stringContaining('libclang'),
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    '切换虚拟环境后同一服务实例重建解释器且不误命中旧缓存',
+    async () => {
+      const originalPath = process.env.PATH ?? '';
+      const switchVenvA = await mkdtemp(join(tmpdir(), 'dsh-wb-switch-a-'));
+      const switchVenvB = await mkdtemp(join(tmpdir(), 'dsh-wb-switch-b-'));
+      const switchRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-switch-repo-'));
+      const markerA = join(switchVenvA, 'invoked.log');
+      const markerB = join(switchVenvB, 'invoked.log');
+      const realPython = resolvePythonExecutable(PYTHON_PATH);
+      const writeWrapper = async (dir: string, marker: string): Promise<void> => {
+        await mkdir(join(dir, 'bin'), { recursive: true });
+        const script = [
+          '#!/bin/sh',
+          'echo invoked >> ' + JSON.stringify(marker),
+          'exec ' + JSON.stringify(realPython) + ' -I -S "$@"',
+          '',
+        ].join('\n');
+        await writeFile(join(dir, 'bin/python3'), script, 'utf8');
+        await chmod(join(dir, 'bin/python3'), 0o755);
+      };
+      const memoryStore = createSpyCodeIndexStore().store;
+      const svc = new CodeAnalysisService({ codeIndexStore: memoryStore });
+      try {
+        await writeWrapper(switchVenvA, markerA);
+        await writeWrapper(switchVenvB, markerB);
+        await runGit(switchRepo, ['init']);
+        await runGit(switchRepo, ['config', 'user.name', 'Test User']);
+        await runGit(switchRepo, ['config', 'user.email', 'test@example.com']);
+        await mkdir(join(switchRepo, 'pkg'), { recursive: true });
+        await writeFile(join(switchRepo, 'pkg/target.py'), 'def switch_target(x: int) -> int:\n    return x\n', 'utf8');
+        await runGit(switchRepo, ['add', '.']);
+        await runGit(switchRepo, ['commit', '-m', 'switch fixture']);
+
+        // 绑定 venvA：查询成功且 venvA 解释器被调用
+        process.env.PATH = `${join(switchVenvA, 'bin')}:${originalPath}`;
+        const first = await svc.querySymbols(switchRepo, { path: 'pkg/target.py' });
+        expect(first.status).toBe('ready');
+        expect(first.items.some(item => item.name === 'switch_target')).toBe(true);
+        expect(existsSync(markerA)).toBe(true);
+        const callsA = readFileSync(markerA, 'utf8').split('\n').filter(Boolean).length;
+        const entriesAfterFirst = (svc as unknown as { entries: Map<string, { pythonExecutable: string }> }).entries;
+        expect([...entriesAfterFirst.values()].some(entry => entry.pythonExecutable === join(switchVenvA, 'bin/python3'))).toBe(true);
+
+        // 切到 venvB：同一 service 实例必须重建常驻进程、venvA 不再被调用、venvB 被调用
+        process.env.PATH = `${join(switchVenvB, 'bin')}:${originalPath}`;
+        const second = await svc.querySymbols(switchRepo, { path: 'pkg/target.py' });
+        expect(second.status).toBe('ready');
+        expect(second.items.some(item => item.name === 'switch_target')).toBe(true);
+        expect(existsSync(markerB)).toBe(true);
+        const callsAAfter = readFileSync(markerA, 'utf8').split('\n').filter(Boolean).length;
+        expect(callsAAfter).toBe(callsA);
+        const entriesAfterSecond = (svc as unknown as { entries: Map<string, { pythonExecutable: string }> }).entries;
+        expect([...entriesAfterSecond.values()].some(entry => entry.pythonExecutable === join(switchVenvB, 'bin/python3'))).toBe(true);
+      } finally {
+        process.env.PATH = originalPath;
+        await svc.close();
+        await rm(switchVenvA, { recursive: true, force: true });
+        await rm(switchVenvB, { recursive: true, force: true });
+        await rm(switchRepo, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });
