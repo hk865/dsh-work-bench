@@ -4,7 +4,7 @@
  * 维护服务引用、读缓存、局部 UI 状态持久化和 RunStepStore，
  * 并按业务域将 HTTP 路由分发给 `./adapter/routes-*.ts` 子模块。
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import type { GateRunRecord, QualityGateService } from '@dsh-workbench/quality-gate';
@@ -31,7 +31,8 @@ import { handleGoalsTasksRoute } from './adapter/routes-goals-tasks.js';
 import { handleRequestsDecisionsRoute } from './adapter/routes-requests-decisions.js';
 import { handleSettingsRoute } from './adapter/routes-settings.js';
 import { RunStepStore } from './adapter/run-step-store.js';
-import { readWorkspaceFileSafe } from './adapter/workspace-io.js';
+import type { NoteReviewSourceRead } from './adapter/project-decisions.js';
+import { readWorkspaceFileSafe, resolveWorkspacePathSafe } from './adapter/workspace-io.js';
 import type { NoticeCategoryV1, NoticePositionV1 } from './contracts/goal-decisions.js';
 import type { BootstrapResponse, ChangeKind, CoreScope } from './contracts/host-http.js';
 import type { RunStepV1 } from './contracts/run-steps.js';
@@ -445,6 +446,7 @@ export class WorkbenchHostAdapter {
       lintSafe: (ws) => this.lintSafe(ws),
       saveLocalState: (ws) => this.saveLocalState(ws),
       readDecodedNoteSafe: (root, relPath) => this.readDecodedNoteSafe(root, relPath),
+      readNoteReviewSourceSafe: (root, relPath) => this.readNoteReviewSourceSafe(root, relPath),
       findAttemptByRunId: (ws, runId) => this.findAttemptByRunId(ws, runId),
       handleBootstrap: (includeChangesHead) => this.handleBootstrap(includeChangesHead),
       buildSettingsSnapshot: () => this.buildSettingsSnapshot(),
@@ -525,6 +527,31 @@ export class WorkbenchHostAdapter {
       const file = await readWorkspaceFileSafe(root, relPath);
       const decoded = decodeNoteFile(relPath, Buffer.from(file.content, 'utf8'));
       return typeof decoded === 'string' ? null : decoded;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * D01：读取复核卡需要的笔记文件，并给出经过安全路径校验的 `lstat` 存储时间。
+   * 旧笔记没有 `updatedAt` 时，路由层用 `fileMtimeAt` / `fileCreatedAt` 回退，保证 `openedAt`
+   * 不随每次轮询的请求时刻漂移；路径边界与符号链接检查失败时返回 null。
+   */
+  private async readNoteReviewSourceSafe(root: string, relPath?: string): Promise<NoteReviewSourceRead | null> {
+    if (!relPath) return null;
+    try {
+      const note = await this.readDecodedNoteSafe(root, relPath);
+      if (!note) return null;
+      const { targetPath } = await resolveWorkspacePathSafe(root, relPath);
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+      const mtimeMs = st.mtime.getTime();
+      const birthMs = st.birthtime.getTime();
+      return {
+        note,
+        ...(Number.isFinite(mtimeMs) ? { fileMtimeAt: new Date(mtimeMs).toISOString() } : {}),
+        fileCreatedAt: Number.isFinite(birthMs) && birthMs > 0 ? new Date(birthMs).toISOString() : null,
+      };
     } catch {
       return null;
     }

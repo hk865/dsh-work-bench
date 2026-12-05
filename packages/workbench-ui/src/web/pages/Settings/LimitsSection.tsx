@@ -6,7 +6,7 @@
 import { Fragment, useState } from 'react';
 import type { CoreRouteSuffix } from '../../../contracts/host-http.js';
 import type { SettingsData, SettingsRoleLimitRow } from '../../view-model/settings.js';
-import { savedNow, useProjectWrite, useSettingWrite } from './actions.js';
+import { savedNow, useProjectWrite, useSettingWrite, type WriteState } from './actions.js';
 import { BlockHead, Field, Notes, SavedLine, Section } from './parts.js';
 import { useFocusAfter } from './RulesBlock.js';
 
@@ -117,8 +117,60 @@ function RoleLimitsBlock({ data, onRetry }: { data: SettingsData; onRetry(): voi
   );
 }
 
-/** “n 亿” with two decimals at most (3 亿, 4.5 亿). */
-const yiOf = (n: number): string => String(Math.round((n / 100_000_000) * 100) / 100) + ' 亿';
+/** 令牌数的自适应单位：一亿及以上按“亿”、一万及以上按“万”，换算后最多两位小数并去掉多余的零；不足一万用整数串。
+ *  `Number('9'.repeat(309)) === Infinity`，非有限数绝不能渲染成 “Infinity 亿”，这里统一拦截。 */
+export function formatTokenUnit(n: number): string {
+  if (!Number.isFinite(n)) return '—';
+  if (n >= 100_000_000) return tokenUnitText(n / 100_000_000, '亿');
+  if (n >= 10_000) return tokenUnitText(n / 10_000, '万');
+  return String(Math.trunc(n));
+}
+
+/** 换算后的数字最多两位小数，尾零由数字自身的字符串形式去掉（3、4.5、1.23）。 */
+function tokenUnitText(value: number, unit: string): string {
+  return `${String(Math.round(value * 100) / 100)} ${unit}`;
+}
+
+/** 令牌上限的拒绝句：只在真实提交时用，测试也从这里取，避免两处文案漂移。 */
+function tokenBudgetRefusalText(max: number): string {
+  return `要 1 到 ${String(max)}（${formatTokenUnit(max)}）之间的整数`;
+}
+
+/**
+ * 校验令牌输入：非空时必须是 1..max 之间、且可被 Number 精确表示的整数。
+ * 309 位全 9 会让 `Number(normal) === Infinity`，必须在此拒绝，不能只比较 `> max`。
+ */
+export function tokenBudgetRefusalOf(normal: string, max: number): string | null {
+  if (normal === '') return null;
+  const parsed = Number(normal);
+  if (!/^\d+$/.test(normal) || !Number.isFinite(parsed) || parsed < 1 || parsed > max) {
+    return tokenBudgetRefusalText(max);
+  }
+  return null;
+}
+
+/** 提示、按钮与提交共用同一套规范化规则，防止 `" , "` 绕过空值判定提交 `0`。 */
+export function tokenBudgetSubmitOf(
+  raw: string,
+  max: number,
+): { ok: true; payload: { workRunTokenBudget: number | null } } | { ok: false; refusal: string } {
+  const normal = raw.replace(/[,\s]/g, '');
+  if (normal === '') return { ok: true, payload: { workRunTokenBudget: null } };
+  const refusal = tokenBudgetRefusalOf(normal, max);
+  if (refusal !== null) return { ok: false, refusal };
+  return { ok: true, payload: { workRunTokenBudget: Number(normal) } };
+}
+
+/** 字段下方提示：超上限或非有限数直接提示最多多少，绝不显示 “= Infinity 亿”。 */
+export function tokenBudgetHintOf(raw: string, max: number): string {
+  const normal = raw.replace(/[,\s]/g, '');
+  if (normal === '') return `1 到 ${formatTokenUnit(max)} 的整数；清空就回默认`;
+  if (!/^\d+$/.test(normal)) return '要整数';
+  const parsed = Number(normal);
+  if (!Number.isFinite(parsed) || parsed > max) return `超出上限，最多 ${formatTokenUnit(max)}`;
+  if (parsed < 1) return '要 1 或更大的整数';
+  return '= ' + formatTokenUnit(parsed);
+}
 
 /** A block's typed values until a save takes them (null: show the stored value), and the page's own refusal
  *  (`.is-bad` on the refused fields and its sentence), apart from the Host's answer. */
@@ -135,43 +187,71 @@ function useDrafts<T extends string>() {
   };
 }
 
-function TokenBlock({ data }: { data: SettingsData }) {
-  const save = useSettingWrite('run-budget/save');
-  const drafts = useDrafts<'tok'>();
-  const state = save.state();
-  const budget = data.tokenBudget;
-  const raw = drafts.draft.tok ?? (budget.saved === null ? '' : String(budget.saved));
+/** 令牌上限块的纯展示部分（与状态解耦，测试用 react-dom/server 真实渲染同一份 JSX）。 */
+export function TokenBlockView({ budget, raw, refusal, busy, error, saved, onInput, onSave, onRetry }: {
+  budget: SettingsData['tokenBudget'];
+  raw: string;
+  refusal: string;
+  busy: boolean;
+  error: string;
+  saved: WriteState;
+  onInput(value: string): void;
+  onSave(): void;
+  onRetry(): void;
+}) {
   const normal = raw.replace(/[,\s]/g, '');
   const parsed = normal === '' ? null : Number(normal);
-  const send = (input: unknown) => void save.send('', input, '下一次领取生效').then((outcome) => { if (outcome !== 'failed') drafts.clear(); });
-  const submit = () => {
-    if (raw.trim() === '') return send({ workRunTokenBudget: null });
-    if (!/^\d+$/.test(normal) || Number(normal) < 1 || Number(normal) > budget.max) {
-      save.reset();
-      return drafts.refuse(['tok'], `要 1 到 ${String(budget.max)}（${yiOf(budget.max)}）之间的整数`);
-    }
-    send({ workRunTokenBudget: Number(normal) });
-  };
+  const bad = refusal !== '';
   return (
     <div className="blk">
       <BlockHead name="每次执行的 token 上限" scope="这台机器上的所有项目" />
-      <p className="blk-desc">执行者每次执行最多用多少 token，用完就停下。现在是 <span className="cur tok-cur">{yiOf(budget.effective) + (budget.saved === null ? '（默认）' : '')}</span>。</p>
+      <p className="blk-desc">执行者每次执行最多用多少 token，用完就停下。现在是 <span className="cur tok-cur">{formatTokenUnit(budget.effective) + (budget.saved === null ? '（默认）' : '')}</span>。</p>
       <div className="fld">
         <span className="fld-k">改成</span>
         <span className="fld-v">
-          <Field width="l" bad={drafts.bad.has('tok')} value={raw} placeholder={String(budget.effective)} label="每次执行的 token 上限"
-            onChange={(value) => { drafts.type('tok', value); save.reset(); }} />
-          <span className="fld-hint">{normal === '' ? `1 到 ${yiOf(budget.max)} 的整数；清空就回默认` : /^\d+$/.test(normal) ? '= ' + yiOf(parsed!) : '要整数'}</span>
+          <Field width="l" bad={bad} value={raw} placeholder={String(budget.effective)} label="每次执行的 token 上限"
+            onChange={onInput} />
+          <span className="fld-hint">{tokenBudgetHintOf(raw, budget.max)}</span>
         </span>
       </div>
       <Notes items={['保存后下一次领取生效；已经在跑的执行保留领取时的上限。']} />
       <div className="blk-foot">
         {/* 表二 8: the typed value equal to the stored one (empty and null both mean the default) keeps 保存 off. */}
-        <button className="btn btn-sm btn-line" type="button" disabled={state.busy || parsed === budget.saved} onClick={submit}>保存</button>
-        <SavedLine className="tok-saved" state={state} onRetry={() => send(state.pending)} />
-        <span className="err">{drafts.refusal || state.error}</span>
+        <button className="btn btn-sm btn-line" type="button" disabled={busy || parsed === budget.saved} onClick={onSave}>保存</button>
+        <SavedLine className="tok-saved" state={saved} onRetry={onRetry} />
+        <span className="err">{refusal || error}</span>
       </div>
     </div>
+  );
+}
+
+export function TokenBlock({ data }: { data: SettingsData }) {
+  const save = useSettingWrite('run-budget/save');
+  const drafts = useDrafts<'tok'>();
+  const state = save.state();
+  const budget = data.tokenBudget;
+  const raw = drafts.draft.tok ?? (budget.saved === null ? '' : String(budget.saved));
+  const send = (input: unknown) => void save.send('', input, '下一次领取生效').then((outcome) => { if (outcome !== 'failed') drafts.clear(); });
+  const submit = () => {
+    const decision = tokenBudgetSubmitOf(raw, budget.max);
+    if (!decision.ok) {
+      save.reset();
+      return drafts.refuse(['tok'], decision.refusal);
+    }
+    send(decision.payload);
+  };
+  return (
+    <TokenBlockView
+      budget={budget}
+      raw={raw}
+      refusal={drafts.refusal}
+      busy={state.busy}
+      error={state.error}
+      saved={state}
+      onInput={(value) => { drafts.type('tok', value); save.reset(); }}
+      onSave={submit}
+      onRetry={() => send(state.pending)}
+    />
   );
 }
 

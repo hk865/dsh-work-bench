@@ -8,6 +8,7 @@ import type { KnowledgeDriftReport, LoadedArchitectureCatalog, NoteFileV1, Workb
 import type { NoticeCategoryV1, NoticePositionV1 } from '../contracts/goal-decisions.js';
 import type { BootstrapResponse, ChangeKind, CoreScope } from '../contracts/host-http.js';
 import type { ArchivedSessionsSource } from './archived-sessions.js';
+import type { NoteReviewSourceRead } from './project-decisions.js';
 import type { RunStepStore } from './run-step-store.js';
 import type {
   CachedFileGraph,
@@ -59,6 +60,8 @@ export interface AdapterRouteContext {
   lintSafe(ws: WorkspaceRegistration): Promise<KnowledgeDriftReport | null>;
   saveLocalState(ws: WorkspaceRegistration): Promise<void>;
   readDecodedNoteSafe(root: string, relPath?: string): Promise<NoteFileV1 | null>;
+  /** D01：读取复核卡所需的笔记文件与安全校验后的文件存储时间（`updatedAt` 缺失时的稳定回退）。 */
+  readNoteReviewSourceSafe(root: string, relPath?: string): Promise<NoteReviewSourceRead | null>;
   findAttemptByRunId(
     ws: WorkspaceRegistration,
     runId: string,
