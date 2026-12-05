@@ -133,7 +133,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
 
   it('buildArchitectureWorkScope 支持活跃 Overlay/碰撞元数据投影，并在缺失时诚实回退 unavailable', () => {
     const scope = { projectId: 'proj-ov', workspaceId: 'main' };
-    const repoDir = '/tmp/repo-ov-unit';
+    const repoDir = path.join(tmpdir(), 'repo-ov-unit');
     const epic = makeSampleEpic(repoDir);
     const catalog = makeSampleCatalog();
 
@@ -153,7 +153,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
       {
         repoKey: repoDir,
         lineRef: 'wb/epic-ov-node-core',
-        worktreePath: '/tmp/wt-core',
+        worktreePath: path.join(tmpdir(), 'wt-core'),
         epicId: epic.id,
         nodeId: 'node-core',
         moduleId: 'core',
@@ -167,7 +167,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
       {
         repoKey: repoDir,
         lineRef: 'wb/epic-ov-node-api',
-        worktreePath: '/tmp/wt-api',
+        worktreePath: path.join(tmpdir(), 'wt-api'),
         epicId: epic.id,
         nodeId: 'node-api',
         moduleId: 'api',
@@ -498,7 +498,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
         {
           repoKey: repoDir,
           lineRef: 'wb/epic-ov-node-api',
-          worktreePath: '/tmp/wt-api',
+          worktreePath: path.join(tmpdir(), 'wt-api'),
           epicId: epic.id,
           nodeId: 'node-api',
           moduleId: 'api',
@@ -576,7 +576,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
         {
           repoKey: repoDir,
           lineRef: 'wb/dot-ov',
-          worktreePath: '/tmp/wt-dot',
+          worktreePath: path.join(tmpdir(), 'wt-dot'),
           epicId: epic.id,
           nodeId: 'node-core',
           moduleId: 'core',
@@ -606,7 +606,7 @@ describe('Worktree Overlay 与碰撞投影适配器', () => {
         {
           repoKey: repoDir,
           lineRef: 'wb/active-still',
-          worktreePath: '/tmp/wt-active-still',
+          worktreePath: path.join(tmpdir(), 'wt-active-still'),
           epicId: mixedEpic.id,
           nodeId: 'node-core',
           moduleId: 'core',

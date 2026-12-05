@@ -20,6 +20,7 @@ import { messageOf } from '../contracts/error-message.js';
 import { createResidentAnalyzer, type ResidentMessage, type ResidentOutcome, type ResidentStep } from './analysis-runner.js';
 import { isSafeSourceRelativePath } from './path-validation.js';
 import type { WorkspaceError, WorkspaceFile, WorkspaceResult } from './ports.js';
+import { resolveLibclangPath, resolvePythonExecutable } from './runtime-paths.js';
 import { DEFAULT_WORKSPACE_LIMITS, type WorkspaceToolsHandle } from './workspace-tools.js';
 
 export type NativeSymbolV1 = { name: string; kind: string;
@@ -30,7 +31,7 @@ export type NativeLookupV1 =
   // compiler's own header directories, W11 rule 1) and that parse had no error/fatal diagnostic (as
   // cpp-source-query.py `hasErrors`); a parse with errors, a missed candidate header or the fallback is false; Python true
   | { status: 'unsupported' } | { status: 'unavailable'; reason: string } | { status: 'syntax_error'; line: number; message: string };
-  // unsupported: the interpreter or libclang 18 is unavailable or the compile arguments are not recognized;
+  // unsupported: the interpreter or libclang is unavailable or the compile arguments are not recognized;
   // unavailable: timeout, crash, interpreter/process failure; syntax_error: a Python parse failure (line, SyntaxError.msg)
 export interface NativeSingleFilePort {
   lookup(ctx: CoreCallContext, input: { language: 'python' | 'cpp'; path: string; text: string; digest: string;
@@ -38,9 +39,6 @@ export interface NativeSingleFilePort {
   close(): Promise<void>;
 }
 
-/** The analyzers' defaults when the Host injects none (as cpp-source-index.ts and python-source-index.ts). */
-const DEFAULT_PYTHON = '/usr/bin/python3';
-const DEFAULT_LIBCLANG = '/usr/lib/llvm-18/lib/libclang.so.1';
 /** Only the database at the workspace root is read. */
 const DATABASE = 'compile_commands.json';
 const CLOSED = '单文件查已关闭';
@@ -106,11 +104,14 @@ type CppDone = { lookup: NativeLookupV1; warm: boolean };
 export function createNativeSingleFile(deps: { readWorkspaceFiles: WorkspaceToolsHandle['readWorkspaceFiles'];
   sourceAnalyzers?: { pythonPath?: string; cppLibraryPath?: string } }): NativeSingleFilePort {
   const readFiles = deps.readWorkspaceFiles;
-  const interpreter = deps.sourceAnalyzers?.pythonPath ?? DEFAULT_PYTHON;
+  // 与缓存指纹/工作区入口使用同一个解析函数，保证常驻进程与 parserKey 同源。
+  const interpreter = resolvePythonExecutable(deps.sourceAnalyzers?.pythonPath);
   const python = createResidentAnalyzer({ interpreter, script: scriptPath('python-source-query.py'), mode: 'single_file',
     hello: { t: 'hello' } });
-  const cpp = createResidentAnalyzer({ interpreter, script: scriptPath('cpp-source-query.py'), mode: 'single_file',
-    hello: { t: 'hello', libraryPath: deps.sourceAnalyzers?.cppLibraryPath ?? DEFAULT_LIBCLANG } });
+  // libclang 缺失时不启动 C++ 常驻进程：查询直接返回 unsupported，绝不拿空路径硬调。
+  const libraryPath = resolveLibclangPath(deps.sourceAnalyzers?.cppLibraryPath);
+  const cpp = libraryPath === undefined ? null : createResidentAnalyzer({ interpreter, script: scriptPath('cpp-source-query.py'), mode: 'single_file',
+    hello: { t: 'hello', libraryPath } });
   const maxBytes = DEFAULT_WORKSPACE_LIMITS.maxFileBytes;
   // Background builds end with the port, not with the read that asked for them.
   const lifetime = new AbortController();
@@ -189,7 +190,7 @@ export function createNativeSingleFile(deps: { readWorkspaceFiles: WorkspaceTool
   /** One background precise build per file and entry set at a time; its answer is dropped. */
   const warm = (ctx: CoreCallContext, path: string, text: string, entries: unknown[]): void => {
     const key = path + '\0' + JSON.stringify(entries);
-    if (closed || warming.has(key)) return;
+    if (cpp === null || closed || warming.has(key)) return;
     warming.add(key);
     const background: CoreCallContext = { ...ctx, signal: lifetime.signal };
     void cpp.exchange({ t: 'lookup', path, text, mode: 'write', entries }, fileService(background, workspaceRefOf(ctx)))
@@ -197,6 +198,7 @@ export function createNativeSingleFile(deps: { readWorkspaceFiles: WorkspaceTool
   };
 
   const lookupCpp = async (ctx: CoreCallContext, input: { path: string; text: string; mode: 'read' | 'write' }): Promise<NativeLookupV1> => {
+    if (cpp === null) return { status: 'unsupported' as const };
     const workspace = workspaceRefOf(ctx);
     const database = await databaseEntries(ctx, workspace, input.path);
     if ('early' in database) return database.early;
@@ -218,7 +220,7 @@ export function createNativeSingleFile(deps: { readWorkspaceFiles: WorkspaceTool
     async close() {
       closed = true;
       lifetime.abort();
-      await Promise.all([python.close(), cpp.close()]);
+      await Promise.all([python.close(), ...(cpp === null ? [] : [cpp.close()])]);
     },
   };
 }

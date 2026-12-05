@@ -16,6 +16,8 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 
+import { buildMinimalPythonEnv } from './runtime-paths.js';
+
 export type AnalysisLanguage = 'cpp' | 'python';
 export type AnalysisFileResult = { path: string; status: 'parsed' | 'failed' | 'skipped'; reason?: string };
 export type AnalysisRunInput = {
@@ -130,7 +132,7 @@ function startReader(stream: NodeJS.ReadableStream, bytes: OutputBytes): EventQu
  * the child's `error` event. */
 function spawnAnalyzer(interpreter: string, script: string, mode: string): ChildProcess {
   return spawn(interpreter, ['-I', '-S', script, mode], {
-    env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'ignore'], detached: true,
+    env: buildMinimalPythonEnv(), stdio: ['pipe', 'pipe', 'ignore'], detached: true,
   });
 }
 

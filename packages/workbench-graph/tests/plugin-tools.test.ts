@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import * as codeAnalysisPlugin from '@dsh-workbench/code-analysis';
+import { resolvePythonPath } from '@dsh-workbench/code-analysis';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as workbenchGraphPlugin from '../src/index.js';
@@ -158,7 +159,7 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
     const revCtx = new Context();
     // Reverse order: load workbench-graph FIRST, then code-analysis
     const fGraph = await revCtx.plugin(workbenchGraphPlugin, { dbPath: ':memory:' });
-    const fCode = await revCtx.plugin(codeAnalysisPlugin, { pythonPath: '/usr/bin/python3' });
+    const fCode = await revCtx.plugin(codeAnalysisPlugin, { pythonPath: resolvePythonPath() });
     let graphDisposed = false;
     try {
       const sym1 = await revCtx.codeAnalysis.querySymbols(repo, { path: 'src/index.ts' });

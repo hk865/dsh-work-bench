@@ -17,31 +17,58 @@ A Cordis plugin bundle built on **DeepSeek Harness (DSH)** and **`dsh-superagent
 | `@dsh-workbench/quality-gate` | M3 + Track 3 | Pre-PR deterministic check gate (`tools/pre-execute` + `tools.guard`), raw stderr retry/escalation, independent 4-layer isolated Reviewer, K3 side-effect check |
 | `@dsh-workbench/workbench-ui` | M4 + Tracks 1, 4 | React 19 Workbench UI + `/workbench/api/real/{core,settings}/*` host adapter, Worktree Overlay, Eval-to-Skill approval -> `.workbench/skills/`, DSH archived sessions (`exact`/`partial`/`unavailable`), SSE ChangeFeed |
 
+## Distribution / Quick Setup
+
+The published bundle ships **only** the five packages' build output plus the root config/readme (see the `files` allowlist in [`package.json`](./package.json)); source code and tests are not included. On another machine, clone and build from source, then load the bundle through the DSH patch:
+
+```bash
+# 1) Environment: Node >= 22.19 (Node 24 recommended, for the built-in node:sqlite)
+node -v
+corepack enable && pnpm install
+
+# 2) Build and typecheck all five packages (each emits its own dist/)
+pnpm -r build && pnpm -r typecheck
+
+# 3) Load the Workbench bundle with an isolated temporary DSH_HOME (never pollutes ~/.dsh)
+export DSH_HOME="$(mktemp -d)"
+export DSH_TELEMETRY_MODE=DISABLED
+dsh --profile web --patch ./cordis.patch.yml
+```
+
+Runtime paths are resolved automatically, so no source edits are needed. Override them with environment variables when the defaults do not fit:
+
+| Environment variable | Purpose | Default |
+|---|---|---|
+| `DSH_WORKBENCH_PYTHON` | Python 3 interpreter path | `python` on Windows, `python3` elsewhere |
+| `DSH_WORKBENCH_LIBCLANG` | libclang shared library path (takes precedence over `LIBCLANG_PATH`) | Auto-detected common install locations per platform |
+| `LIBCLANG_PATH` | libclang ecosystem path variable | Same as above |
+
 ## Upstream Reference Baseline (Read-Only)
 
-Located under `/home/hyh001/projects/agent-platform/refs/`:
+Located under `../refs/` (sibling directory of this repository):
 - `refs/deepseek-harness` (`@deepseek-ai/dsh-root` `0.2.3-alpha.3` — reference source; runtime baseline pinned for `dsh-superagent` is `@deepseek-ai/dsh@0.2.1-rc.3`)
 - `refs/dsh-superagent-prototype` (`dsh-superagent` `0.1.0`, `engines.dsh: ^0.2.1-alpha.2`, `@deepseek-ai/cordis: 4.0.5-alpha.1`)
 - `refs/coding-platform` (`main` / `origin/feat/orchestration-slices` @ `ac64c953` — read-only algorithm/UI extraction source)
 
 ## Development Commands
 
-Require Node 24 (`node:sqlite`):
+Require Node 24 (or >= 22.19 with the built-in `node:sqlite`):
 
 ```bash
-export PATH="/home/hyh001/.nvm/versions/node/v24.22.3/bin:$PATH"
+# Confirm node -v is Node 24; with nvm:
+nvm use 24
 pnpm install
 pnpm -r build
 pnpm -r typecheck
-pnpm -r --workspace-concurrency=1 test   # 5 packages: 120 unit tests
+pnpm -r --workspace-concurrency=1 test   # 5 packages: 127 unit tests
 pnpm test:e2e                           # Real DSH Host CLI + cordis.patch.yml E2E: 3 tests
 ```
 
 ## Minimal Native Demo (Isolated from `~/.dsh`)
 
 ```bash
-export PATH="/home/hyh001/.nvm/versions/node/v24.22.3/bin:$PATH"
-export DSH_HOME="/home/hyh001/projects/agent-platform/.demo-run/dsh-home"
+# DSH_HOME must point at a dedicated demo directory, never at ~/.dsh
+export DSH_HOME="<path-to-isolated-dsh-home>"
 export DSH_TELEMETRY_DISABLED=1
 dsh --profile superagent --no-open
 ```

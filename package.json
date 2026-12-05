@@ -15,6 +15,22 @@
       "patch": "./cordis.patch.yml"
     }
   },
+  "files": [
+    "README.md",
+    "cordis.patch.yml",
+    "cordis.yml",
+    "packages/code-analysis/package.json",
+    "packages/code-analysis/dist",
+    "packages/code-analysis/scripts",
+    "packages/workbench-graph/package.json",
+    "packages/workbench-graph/dist",
+    "packages/roles-epic/package.json",
+    "packages/roles-epic/dist",
+    "packages/quality-gate/package.json",
+    "packages/quality-gate/dist",
+    "packages/workbench-ui/package.json",
+    "packages/workbench-ui/dist"
+  ],
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build",

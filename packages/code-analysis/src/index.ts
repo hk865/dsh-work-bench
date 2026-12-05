@@ -19,6 +19,8 @@ import {
 import type { CodeIndexStore } from './workspace/code-index-store.js';
 import { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 
+export { buildMinimalPythonEnv, resolveLibclangPath, resolvePythonExecutable, resolvePythonPath } from './workspace/runtime-paths.js';
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     codeAnalysis: CodeAnalysisService;
@@ -41,8 +43,8 @@ export interface CodeAnalysisPluginConfig {
 export const name = 'dsh-workbench-code-analysis';
 
 export const Config = Schema.object({
-  pythonPath: Schema.string().description('Optional Python 3 interpreter path for Python AST and libclang bindings.'),
-  cppLibraryPath: Schema.string().description('Optional libclang shared library path (defaults to /usr/lib/llvm-18/lib/libclang.so.1).'),
+  pythonPath: Schema.string().description('Optional Python 3 interpreter path (falls back to DSH_WORKBENCH_PYTHON, then python/python3 on PATH).'),
+  cppLibraryPath: Schema.string().description('Optional libclang shared library path; resolved via cppLibraryPath, DSH_WORKBENCH_LIBCLANG / LIBCLANG_PATH, or platform auto-detection.'),
   defaultWorkspaceRoot: Schema.string().description('Fallback workspace root when agent session cwd is unavailable.'),
   registerTools: Schema.boolean().default(true).description('Register flat code_symbols and workspace_diff tools on each created agent.'),
   freshnessMode: Schema.union(['cache_first', 'hybrid', 'strict']).default('hybrid').description('Index freshness strategy (defaults to hybrid).'),

@@ -13,7 +13,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { captureWorktreeTreeOid, CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import { captureWorktreeTreeOid, CodeAnalysisService, resolvePythonPath } from '@dsh-workbench/code-analysis';
 import { QualityGateService, type VerificationPolicy } from '@dsh-workbench/quality-gate';
 import { apply as applyRolesEpic, type RolesEpicService } from '@dsh-workbench/roles-epic';
 import {
@@ -878,7 +878,7 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     // 2) 全链路 adapter/HTTP 测试：M5-A 步骤/简报 + M5-B 验证链/复核/决策 + M5-C 重叠门禁 + M5-D traces/export
     const sqlStore = createStandaloneSqlStore(':memory:');
     ensureWorkbenchSchema(sqlStore);
-    const codeAnalysis = new CodeAnalysisService({ pythonPath: '/usr/bin/python3', resolveCodeIndexStore: () => undefined });
+    const codeAnalysis = new CodeAnalysisService({ pythonPath: resolvePythonPath(), resolveCodeIndexStore: () => undefined });
     const workbenchGraph = new WorkbenchGraphService({
       store: sqlStore,
       resolveCodeAnalysis: () => codeAnalysis,

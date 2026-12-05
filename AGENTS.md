@@ -1,6 +1,6 @@
 # AGENTS.md — `dsh-workbench` 工程铁律
 
-所有在 `/home/hyh001/projects/agent-platform/dsh-workbench` 中开发的工程师与 AI Agent 必须严格遵守以下全部规则，违者禁止合入。
+所有在 `dsh-workbench` 仓库中开发的工程师与 AI Agent 必须严格遵守以下全部规则，违者禁止合入。
 
 > **L0–L3 仓库导航地图**：
 > - **L1 工程文档**：[docs/README.md](./docs/README.md)（Diátaxis 导航） · [产品原则](./docs/PRODUCT.md) · [系统架构](./docs/ARCHITECTURE.md) · [端到端导读](./docs/CODE-WALKTHROUGH.md) · [模块手册](./docs/modules/) · [排障手册](./docs/RUNBOOK.md) · [演进路线](./docs/ROADMAP-NEXT-FEATURES.md)
@@ -10,9 +10,9 @@
 ---
 
 ## 0. 目录边界与上游只读原则
-- **开发主仓**：`/home/hyh001/projects/agent-platform/dsh-workbench`。
-- **只读参考仓**：同级 `/home/hyh001/projects/agent-platform/refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 严禁直接修改或提交补丁；一切扩展必须通过 Cordis 插件与标准配置叠加完成。
-- **环境与凭据隔离**：运行本地 Demo、集成测试或脚本时，必须在父进程环境变量中导出独立 `DSH_HOME`（如 `/home/hyh001/projects/agent-platform/.demo-run/dsh-home`）；严禁修改或读取用户 `~/.dsh/`（包括 `.credentials.yaml`），且**不得**在 `.env` 文件中写入 `DSH_*` 变量（DSH `BOOTSTRAP_PREFIXES` 禁止 `.env` 覆盖 `DSH_*`）。
+- **开发主仓**：本仓库根目录 `dsh-workbench`。
+- **只读参考仓**：同级 `../refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 严禁直接修改或提交补丁；一切扩展必须通过 Cordis 插件与标准配置叠加完成。
+- **环境与凭据隔离**：运行本地 Demo、集成测试或脚本时，必须在父进程环境变量中导出独立 `DSH_HOME`（如 `<repo-parent>/.demo-run/dsh-home`）；严禁修改或读取用户 `~/.dsh/`（包括 `.credentials.yaml`），且**不得**在 `.env` 文件中写入 `DSH_*` 变量（DSH `BOOTSTRAP_PREFIXES` 禁止 `.env` 覆盖 `DSH_*`）。
 
 ---
 
@@ -66,7 +66,7 @@
 
 ## 6. 铁律 6 — 路径安全与多语言分析纪律
 - **边界与脱敏**：一切工作区文件读取必须经由统一路径边界适配器校验（`realpath` + `lstat` + `O_NOFOLLOW`），强制拦截 `.git`、`.env*`、SSH/GPG 私钥及 `.workbench/local` 等敏感前缀；独立审阅者按规则隔离 `.workbench/` 知识文件，避免评审偏差。
-- **C++ / Python 沙箱调用**：C++ 分析通过 `scripts/cpp-source-query.py` 使用 `ctypes.CDLL` 加载显式 `libraryPath`（默认 `/usr/lib/llvm-18/lib/libclang.so.1`），并以 `python3 -I -S` + 最小环境变量隔离启动；Python 分析优先使用 Python 3.12 标准库，Jedi `analyzers.zip` 缺失时平滑降级，不得阻断主流程。
+- **C++ / Python 沙箱调用**：C++ 分析通过 `scripts/cpp-source-query.py` 使用 `ctypes.CDLL` 加载显式 `libraryPath`（由 `cppLibraryPath` / `DSH_WORKBENCH_LIBCLANG` / `LIBCLANG_PATH` 或平台自动探测解析），并以 `python3 -I -S` + 最小环境变量隔离启动；Python 分析优先使用 Python 3.12 标准库，Jedi `analyzers.zip` 缺失时平滑降级，不得阻断主流程。
 
 ---
 

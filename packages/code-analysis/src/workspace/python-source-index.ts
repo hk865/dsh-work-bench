@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { posix, resolve } from 'node:path';
+import { buildMinimalPythonEnv, resolvePythonPath } from './runtime-paths.js';
 import { queryScriptPath } from './script-path.js';
 import type { ProjectSourceAccess, ProjectSourceQuery } from './project-source-snapshot.js';
 
@@ -23,7 +24,7 @@ export class PythonSourceIndex {
   private readonly analyzersDirectory: string;
   private readonly pythonPath: string;
   constructor(private readonly access: ProjectSourceAccess, options: PythonSourceIndexOptions = {}) {
-    this.pythonPath = options.pythonPath ?? '/usr/bin/python3';
+    this.pythonPath = resolvePythonPath(options.pythonPath);
     this.analyzersDirectory = options.analyzersDirectory ?? resolve(import.meta.dirname, '../../../.local/source-analyzers');
   }
   dispose() { this.responses.clear(); this.previous.clear(); this.snapshot = undefined; }
@@ -77,7 +78,7 @@ export class PythonSourceIndex {
       const semanticQuery = { operation: query.operation, path: query.path, prefix: query.prefix, configPath: query.configPath, line: query.line, column: query.column };
       const key = JSON.stringify([captured.snapshot, semanticQuery]), cached = structuredClone(this.responses.get(key));
       const response = cached ?? await new Promise<PythonResult>((resolveResult, reject) => {
-        const child = execFile(this.pythonPath, ['-I', '-S', queryScriptPath('python-source-query.py'), this.analyzersDirectory], { timeout: 60000, maxBuffer: 4 * 1024 * 1024, signal, windowsHide: true }, (error, stdout) => {
+        const child = execFile(this.pythonPath, ['-I', '-S', queryScriptPath('python-source-query.py'), this.analyzersDirectory], { timeout: 60000, maxBuffer: 4 * 1024 * 1024, signal, windowsHide: true, env: buildMinimalPythonEnv() }, (error, stdout) => {
           if (error) reject(Error('Python analyzer failed or exceeded capacity: ' + error.message));
           else { try { resolveResult(JSON.parse(stdout) as PythonResult); } catch { reject(Error('invalid Python analyzer response')); } }
         });

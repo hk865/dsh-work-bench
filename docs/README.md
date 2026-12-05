@@ -58,7 +58,7 @@ flowchart TB
 
 | 能力领域 | 当前状态（`main` @ `ea717c8`，Tracks 1–4 已合入） | 明确未覆盖 / 下一阶段演进 |
 | :--- | :--- | :--- |
-| **静态分析与增量缓存** | **已实现（24 tests）**：TS / Python / C++ 符号、文件导入图、非破坏性 `GIT_OBJECT_DIRECTORY` Tree Probe、TS/JS + Python 声明级符号签名摘要与 `ParsedFileFacts` 缓存 | 将 `git cat-file --batch` 批读与路径导入解析收拢复用（Phase 5A P1）；增量签名计算峰值内存实测 |
+| **静态分析与增量缓存** | **已实现（31 tests）**：TS / Python / C++ 符号、文件导入图、非破坏性 `GIT_OBJECT_DIRECTORY` Tree Probe、TS/JS + Python 声明级符号签名摘要与 `ParsedFileFacts` 缓存 | 将 `git cat-file --batch` 批读与路径导入解析收拢复用（Phase 5A P1）；增量签名计算峰值内存实测 |
 | **架构图与语义笔记** | **已实现（49 tests）**：`.workbench/` 编解码、`bootstrapArchitecture`、2 层 `deepenArchitecture`、`formal-diff`、FTS5 `trigram` + `RRF(k=60)` 混合记忆源（双显式 Reviewer 隔离与分页 Fail-Closed）、1-hop suspect ledger + `<=16KiB` Scribe 批处理队列、`kind=reflection` 反思笔记、中文适配 `P0/P1/P2` Doc Linter | FTS / `notes_digest` 分页查询下推至 SQL 读取端（Phase 5A P0）；接入外部向量/跨仓记忆后端 |
 | **任务图与 Worktree 隔离** | **已实现（22 tests）**：`plan_only` 强制审批、`EpicDispatcher` 并发占位、`overlap_gate` / `worktree` 隔离、重启恢复 Fail-Closed、`12 KiB` 注水式上下文、`upsertEpicContract`、`steer_node` 路由安全点、Worktree 碰撞雷达与 `epic_completed` Scribe/Reflection 收口 | 首次调度持久化基线 OID 返还与失败清理残留可观测性增强（Phase 5A P0）；独立仓准备有界并发 |
 | **质量门禁与盲审隔离** | **已实现（12 tests + 3 E2E tests）**：`gh pr create` / `git push` 拦截、双轴归约 `reduceVerification`、`unknownCallReview`、Reviewer 四层隔离、真实 `dsh` Host CLI + `cordis.patch.yml` 全链 E2E 验证（`pnpm test:e2e`） | 持续扩展真实模型触发的 K3 边界与跨插件长链路压测样本 |

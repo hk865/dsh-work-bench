@@ -16,6 +16,7 @@
 import { queryScriptPath } from './script-path.js';
 import type { LanguageCoverageV1 } from '../contracts/architecture-inspection.js';
 import type { ProjectSourceAccess } from './project-source-snapshot.js';
+import { resolveLibclangPath, resolvePythonPath } from './runtime-paths.js';
 import { runAnalysis, type AnalysisFileResult } from './analysis-runner.js';
 
 export interface ArchitectureLanguageProviderV1 {
@@ -224,6 +225,9 @@ export function createCppLanguageProvider(options: {
       const paths = await readablePaths(source, signal);
       const claimed = paths.filter(claims);
       if (claimed.length === 0) return EMPTY_COVERAGE();
+      // 先解析 libclang 共享库：缺失时整个 C/C++ 语言诚实报不可用，绝不把空路径交给分析器。
+      const libraryPath = resolveLibclangPath(options.libraryPath);
+      if (libraryPath === undefined) return wholeLanguageFailure('libclang 共享库不可用（可通过 cppLibraryPath 或 DSH_WORKBENCH_LIBCLANG / LIBCLANG_PATH 配置）');
       const skippedByPath = new Map(skipped.map(entry => [entry.path, entry.reason]));
       const known = [...new Set([...paths, ...skipped.map(entry => entry.path), ...configOnly.keys()])].sort();
       const candidates = known.filter(path => basenameOf(path) === databaseName);
@@ -248,12 +252,12 @@ export function createCppLanguageProvider(options: {
       }
       const outcome = await runAnalysis({
         language: 'cpp',
-        interpreter: options.pythonPath ?? '/usr/bin/python3',
+        interpreter: resolvePythonPath(options.pythonPath),
         script: scriptPath('cpp-source-query.py'),
         paths: claimed,
         files,
         config: {
-          libraryPath: options.libraryPath ?? '/usr/lib/llvm-18/lib/libclang.so.1',
+          libraryPath,
           databases,
           workspaceRoot: options.workspaceRoot ?? null,
           workspaceRealRoot: options.workspaceRealRoot ?? null,
@@ -301,7 +305,7 @@ export function createPythonLanguageProvider(options: {
       }
       const outcome = await runAnalysis({
         language: 'python',
-        interpreter: options.pythonPath ?? '/usr/bin/python3',
+        interpreter: resolvePythonPath(options.pythonPath),
         script: scriptPath('python-source-query.py'),
         paths: claimed,
         files: await readFiles(source, claimed),

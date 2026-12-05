@@ -231,6 +231,8 @@ export type WorkspaceEntry = {
   handle: WorkspaceToolsHandle;
   native: NativeSingleFilePort;
   cppIndex: CppSourceIndex;
+  /** 该入口建立时绑定的 Python 解释器绝对路径；运行期 PATH/venv 变化时据此重建入口。 */
+  pythonExecutable: string;
 };
 
 export interface FileAccessEvent {
@@ -280,6 +282,8 @@ export interface ExternalSymbolsHost {
   querySymbols(workspaceRoot: string, opts?: SymbolQueryOptions, signal?: AbortSignal): Promise<SymbolQueryResult>;
   /** 可选共享单文件导出/导入事实缓存（按 raw-sha256 内容哈希跨 Worktree 复用）。 */
   readonly externalFactCache?: ExternalFileFactCacheLike;
+  /** 可选 Python 解释器（已解析的绝对路径或显式配置）：Python 事实与签名提取严格使用该解释器。 */
+  readonly pythonPath?: string;
 }
 
 export function normalizeWorkspaceRelPath(resolvedRoot: string, rawPath: string): string | null {

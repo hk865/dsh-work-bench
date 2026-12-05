@@ -6,27 +6,36 @@
 
 ## 0. 一键健康检查 4 连（修改前后必跑）
 
-仓库强依赖 Node 24 内置的 `node:sqlite` 模块，所有命令前务必确认 `PATH` 指向 Node `v24.22.3`：
+仓库强依赖 Node 24 内置的 `node:sqlite` 模块，所有命令前务必确认 `node -v` 为 Node 24（或 >= 22.19 且具备内置 `node:sqlite`）：
 
 ```bash
-export PATH="/home/hyh001/.nvm/versions/node/v24.22.3/bin:$PATH"
+# 预设仓库根目录变量（改成你的实际路径），以下命令均在其中执行
+REPO_ROOT=/path/to/dsh-workbench
+
+# 确认 node -v 为 Node 24；使用 nvm 时：
+nvm use 24
 node -v
 
-# 1. 全仓构建与类型检查（含 Vite 前端与 tsconfig.web.json）
-pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench -r build
-pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench -r typecheck
+cd "$REPO_ROOT"
 
-# 2. 五包 Vitest 回归（串行防内存抖动，预期全部通过：共 120 用例 = 24+49+12+22+13）
-pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench -r --workspace-concurrency=1 test
+# 1. 全仓构建与类型检查（含 Vite 前端与 tsconfig.web.json）
+pnpm -r build
+pnpm -r typecheck
+
+# 2. 五包 Vitest 回归（串行防内存抖动，预期全部通过：共 127 用例 = 31+49+12+22+13）
+pnpm -r --workspace-concurrency=1 test
 
 # 3. 真实 DSH Host CLI + cordis.patch.yml 端到端测试（预期 3 用例通过）
-pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench test:e2e
+pnpm test:e2e
 
 # 4. 仓外 A/B 评测工具自检（预期 11 用例通过）+ Diff / refs 只读边界校验
-pnpm --dir /home/hyh001/projects/agent-platform/.eval-bench typecheck
-pnpm --dir /home/hyh001/projects/agent-platform/.eval-bench test
-git -C /home/hyh001/projects/agent-platform/dsh-workbench diff --check
-git -C /home/hyh001/projects/agent-platform/dsh-workbench status --short refs/
+pnpm --dir ../.eval-bench typecheck
+pnpm --dir ../.eval-bench test
+git diff --check
+for ref in ../refs/deepseek-harness ../refs/dsh-superagent-prototype ../refs/coding-platform; do
+  [ -e "$ref/.git" ] || { echo "MISSING_REF: $ref" >&2; exit 1; }
+  git -C "$ref" status --porcelain
+done
 ```
 
 ---
@@ -40,11 +49,11 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench status --short refs/
 - **排查命令**：
   ```bash
   which node && node -v
-  ls /home/hyh001/.nvm/versions/node/
+  ls "${NVM_DIR:-$HOME/.nvm}/versions/node/" 2>/dev/null
   ```
 - **恢复动作**：在当前会话环境变量最前方注入 Node 24 路径后重试：
   ```bash
-  export PATH="/home/hyh001/.nvm/versions/node/v24.22.3/bin:$PATH"
+  nvm use 24   # 或 export PATH="$HOME/.nvm/versions/node/<v24.x.x>/bin:$PATH"
   ```
 
 ---
@@ -96,7 +105,7 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench status --short refs/
 
 ### 故障卡 5：DSH 沙箱 / `codex` 报 `bwrap` 失败或外网代理超时
 
-- **现象**：① Linux 宿主执行沙箱命令报 `bwrap: setting up uid map: Permission denied` 或 `loopback: Failed RTM_NEWADDR`；② 调用 `codex` 或拉取 npm 包时因 `socks5h://127.0.0.1:10808` 报错/卡死；③ `git push` 挂起。
+- **现象**：① Linux 宿主执行沙箱命令报 `bwrap: setting up uid map: Permission denied` 或 `loopback: Failed RTM_NEWADDR`；② 调用 `codex` 或拉取 npm 包时因 `socks5h://<local-proxy>` 报错/卡死；③ `git push` 挂起。
 - **根因**：Ubuntu 24 AppArmor / 容器策略限制非特权 userns（`codex exec -s workspace-write` 无法在沙箱内写文件或跑 shell）；默认环境变量设置了不可达的 SOCKS 代理。
 - **排查命令**：
   ```bash
@@ -107,12 +116,12 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench status --short refs/
   - DSH 沙箱：正常部署应由 `@deepseek-ai/dsh` 自动回退至 `landlock-run`（可用 `landlock-run --probe` 验证 `landlock: fully enforced`）；在独立 `$DSH_HOME` 跑无交互测试时加 `DSH_TELEMETRY_MODE=DISABLED`（注意真实 `dsh` 无密钥运行 `--profile headless` 时会明确报 `MISSING_CREDENTIAL`）。
   - 网络代理与本地 Codex CLI（如 `gpt-6.2-astra`）：在需要出网或调 Codex CLI 时显式覆盖全部代理与 `NO_PROXY` 变量为本地 HTTP 代理；审查代码时使用 `-s read-only` 并通过 stdin 传入完整 diff/源码片段（无需沙箱写盘）：
     ```bash
-    proxy=http://127.0.0.1:7890
+    proxy="${HTTP_PROXY:-http://<local-proxy>}"
     env HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
       http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
       NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1 \
       "$HOME/.local/bin/codex" exec -m gpt-6.2-astra --ephemeral -s read-only \
-      -C /home/hyh001/projects/agent-platform/dsh-workbench \
+      -C "$REPO_ROOT" \
       - < prompt.txt
     ```
   - Git SSH 推送：添加非交互参数防卡住：
@@ -128,8 +137,8 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench status --short refs/
 - **根因**：① `.eval-bench` 修复了隐式静默降级 Bug——默认 `--runner dsh` 时 `treatment` 组必须能解析到 `dsh-workbench/cordis.patch.yml`，且 `codex` CLI 默认不可冒充 Workbench 实验组；② `dsh 0.2.1-rc.3` 使用 `--profile headless [--patch <path>] --json -` 并从 stdin 读取 Prompt，且调用真实 LLM 必须在环境中配置 `DEEPSEEK_API_KEY`。
 - **排查命令**：
   ```bash
-  ls -la /home/hyh001/projects/agent-platform/dsh-workbench/cordis.patch.yml
-  pnpm --dir /home/hyh001/projects/agent-platform/.eval-bench test
+  ls -la "$REPO_ROOT/cordis.patch.yml"
+  pnpm --dir ../.eval-bench test
   ```
 - **恢复动作**：
   - 测 Workbench 插件真实效果：导出 `DEEPSEEK_API_KEY` 后使用默认 `--runner dsh` 并确认 `dsh-workbench/cordis.patch.yml` 存在；

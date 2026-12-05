@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
-import { CodeAnalysisService, type ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
+import { CodeAnalysisService, resolvePythonPath, type ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ReconcileScheduler,
@@ -74,7 +74,7 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     const store = wrapDatabaseSync(db);
     ensureWorkbenchSchema(store);
 
-    codeAnalysis = new CodeAnalysisService({ pythonPath: '/usr/bin/python3' });
+    codeAnalysis = new CodeAnalysisService({ pythonPath: resolvePythonPath() });
     graph = new WorkbenchGraphService({
       store,
       resolveCodeAnalysis: () => codeAnalysis,
@@ -1042,7 +1042,7 @@ describe('M2 Batch 3 Git 探测与 ReconcileScheduler 调度闭环', () => {
 
     const repoKey = 'rk-1';
     const lineRef = 'HEAD';
-    const root = '/tmp/fake-ws';
+    const root = join(tmpdir(), 'fake-ws');
 
     // 启动第 1 轮对账，并在其运行期间再次 markDirty 以验证补跑闭环与并发上限=1。
     scheduler.markDirty(root, repoKey, lineRef);
