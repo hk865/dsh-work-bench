@@ -85,8 +85,9 @@ flowchart TB
 
 ### 4.1 架构叠加与工作线诚实分页
 
-- **把施工进度直接叠回架构画布**：[projectArchitecturePayload](../../packages/workbench-ui/src/adapter/project-architecture.ts) 一边把 `.workbench/` 映射成正式模块和声明边（[projectCatalogToAdopted](../../packages/workbench-ui/src/adapter/project-architecture.ts#L113)），把静态分析映射成真实代码边（[projectFileGraphToObserved](../../packages/workbench-ui/src/adapter/project-architecture.ts#L156)），一边用 [buildArchitectureWorkScope](../../packages/workbench-ui/src/adapter/project-architecture.ts#L361) 把 `workbench_epics` 里正在跑的任务和认领文件叠上去，让人一眼看出冲突风险点。
-- **已归档工作线分页（`lines/archived`）的诚实语义**：[projectWorkLinesList](../../packages/workbench-ui/src/adapter/project-tasks.ts#L541) 从当前 Epic 抽出活跃与已归档工作线并按 `lastActivityAt` 降序稳定排序；[handleExecutionsRoute](../../packages/workbench-ui/src/adapter/routes-executions.ts#L45) 支持 `limit`（1..200）与整数偏移游标分页（非法游标容错回 `0`）。而针对尚未接入的外部 DSH 历史会话归档时间戳字段 `withoutArchivedAt`（[routes-executions.ts L134-L137](../../packages/workbench-ui/src/adapter/routes-executions.ts#L134-L137)），明确返回 `{ status: 'unavailable', reason }`。
+- **把施工进度与 Worktree Overlay 直接叠回架构画布**：[projectArchitecturePayload](../../packages/workbench-ui/src/adapter/project-architecture.ts) 将 `.workbench/` 正式模块、静态分析观测边以及活跃 Worktree `1 Base + N Overlays` 与导出符号碰撞风险叠回架构与任务图（联动测试见 [worktree-overlay.test.ts](../../packages/workbench-ui/tests/worktree-overlay.test.ts)）。
+- **已归档工作线分页（`lines/archived`）与 DSH 历史会话接通**：[projectWorkLinesList](../../packages/workbench-ui/src/adapter/project-tasks.ts) 汇总本仓 Epic 工作线，[archived-sessions.ts](../../packages/workbench-ui/src/adapter/archived-sessions.ts) 接入受限 `DSH_HOME/sessions/**/{session.v4.jsonl,meta.json}` 头信息；[handleExecutionsRoute](../../packages/workbench-ui/src/adapter/routes-executions.ts) 按 `limit`（1..200）游标分页并返回真实 `withoutArchivedAt` 状态——全量扫描返回 `exact`，达到目录扫描上限标记 `partial`，未提供归档源时仍诚实返回 `unavailable`。
+- **Eval-to-Skill 一键审批落盘**：`project-decisions.ts` 与 `routes-requests-decisions.ts` 联合 [skill-candidates.ts](../../packages/workbench-ui/src/adapter/skill-candidates.ts) 呈现 `skill_candidate` Decide 卡片，审批通过时服务端二次核验候选并使用 `O_DIRECTORY | O_NOFOLLOW` + Linux `/proc/self/fd` 目录句柄锚定与原子 `rename` 安全写入 `.workbench/skills/<slug>.md`（脱敏且目录 `0o700` / 文件 `0o600`）。
 
 > **这一步沉淀出的不变量**
 > - **缺了就诚实说 `unavailable`，严禁伪造 `exact: 0`**：对人类监督工作台来说，“数据还没接进来”和“确定是 0 条”语义完全不同，绝对不能用假数字糊弄 UI。
@@ -110,15 +111,18 @@ flowchart TB
 | :--- | :--- |
 | [index.ts](../../packages/workbench-ui/src/index.ts) | Cordis 插件入口、嗅探绑定 4 个后端服务与注册独立 `/workbench` 前缀 |
 | [adapter.ts](../../packages/workbench-ui/src/adapter.ts) | `WorkbenchHostAdapter`、5s 多工作区缓存与事件转发到 SSE |
-| [project-architecture.ts](../../packages/workbench-ui/src/adapter/project-architecture.ts) | 正式/观测架构 DTO、语义链校验与动态 `WorkScope` 叠加投影 |
-| [project-tasks.ts](../../packages/workbench-ui/src/adapter/project-tasks.ts) & [routes-executions.ts](../../packages/workbench-ui/src/adapter/routes-executions.ts) | Epic 阶段/任务态转换、活跃与 `lines/archived` 分页及诚实 `unavailable` |
-| [routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts) & [routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts) | 架构深化接口、人工决策卡点审批（清脏 `verifyNote` / 放行） |
+| [project-architecture.ts](../../packages/workbench-ui/src/adapter/project-architecture.ts) | 正式/观测架构 DTO、语义链校验与多 Worktree `1 Base + N Overlays` 碰撞叠加投影 |
+| [project-tasks.ts](../../packages/workbench-ui/src/adapter/project-tasks.ts) & [archived-sessions.ts](../../packages/workbench-ui/src/adapter/archived-sessions.ts) & [routes-executions.ts](../../packages/workbench-ui/src/adapter/routes-executions.ts) | Epic 阶段/任务态转换、DSH 历史会话归档读取及 `lines/archived` 分页 `exact`/`partial`/`unavailable` 投影 |
+| [routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts) & [routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts) & [skill-candidates.ts](../../packages/workbench-ui/src/adapter/skill-candidates.ts) | 架构深化、人工决策审批、`skill_candidate` 派生及 fd 锚定写入 `.workbench/skills/` |
 | [sse.ts](../../packages/workbench-ui/src/sse.ts) & [security.ts](../../packages/workbench-ui/src/security.ts) | `WorkbenchChangeFeed` 游标重放/背压控制与 Loopback/Token 安全护栏 |
 | [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts) | `exportEpicEvalBundle` 全链路 Eval 导出与 `EvalSkillCandidate` 提取 |
 
 ### 当前真实边界与下一步演进
 
-- **已识别局限**：`lines/archived` 目前只投影本仓 Epic 里完成的节点工作线，外部 DSH 历史独立会话归档源尚未接入（已显式标记 `unavailable`）；导出的 `EvalSkillCandidate` 目前还缺少界面一键审批落盘成 `.workbench/skills/<slug>.md` 的按钮。
-- **下一步计划**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
-  - `feat/graph-epic-ui-worktree-overlay`：在架构与冲突视图叠出活跃 Worktree Overlay 和导出符号碰撞告警；
-  - `feat/graph-ui-memory-skill-loop`：在 Decide / Done 面板打通 Skill 候选确认落盘，并对接外部历史会话归档索引。
+- **Tracks 1–4 已落地边界**（单元测试 **13/13** + 真实 DSH Host Web E2E 通过）：
+  - 已在架构与决策投影中接入活跃 Worktree Overlay（`1 Base + N Overlays`）及导出符号碰撞告警（Track 1）；
+  - 已在 Decide / Done 链路打通 `skill_candidate` 审批写盘 `.workbench/skills/<slug>.md` 与 DSH 历史归档会话源（Track 4）。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
+  - `archived-sessions.ts` 的头行/小文件读取统一收口至同 fd `fstat` 边界原语，消除读取期文件增长/替换窗口；
+  - `routes-executions.ts` 按工作区数据修订复用 session 索引，减少列表与详情重复投影；
+  - 在本机开启 Chrome 远程调试（`DevToolsActivePort`）后补充最新 UI 端到端可视化回归截图，并与 `../.eval-bench` 完成真实模型 Eval-to-Skill 闭环。

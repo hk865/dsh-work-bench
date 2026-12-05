@@ -61,7 +61,7 @@
 3. **锚定笔记 `.workbench/notes/<bucket>/<noteId>.md`**（`NoteFileV1`）：
    文件首行固定为 `--- knowledge-note@1`，紧接一段规范化 JSON 头部，空行后是 Markdown 正文：
    - **定位锚点**：主锚点 `anchor`（支持 `module:<id>`、`interface:<mod>/<iface>`、`file:<path>`）以及用于串联跨模块关系的 `extraAnchors[]`。
-   - **知识分类 `kind`**：`convention`、`pitfall`、`tradeoff`、`open_question`、`preference`、`decision`、`understanding`、`link`、`flow` 共 9 类。
+   - **知识分类 `kind`**：`convention`、`pitfall`、`tradeoff`、`open_question`、`preference`、`decision`、`understanding`、`link`、`flow`、`reflection` 共 **10 类**（`reflection` 用于 `epic_completed` 收口反思笔记，写入 `.workbench/notes/reflections/`）。
    - **核心摘要与溯源依据**：`topic`、`conclusion`、`basisFiles[]`（这条笔记所依据的源码或文档路径）与 `basisHashes`（写入或核验时随文件一起落盘的 `gitBlobId` SHA-1 指纹）。
    - **可信度与替代链**：`trustState`（`'observed'` 一线草稿 / `'verified'` 已核验）、`updatedBy`、`updatedAt`、`supersedes`（新决策替代旧决策时指向旧 `noteId`）。
 
@@ -85,7 +85,7 @@
 
 - **`ReconcileScheduler.scopes`**：以 `${repoKey}\0${lineRef}` 为键，维护请求代数 `requestedGen`、已同步代数 `appliedGen`、在途扫描 Promise `inFlight` 以及上次探针基线 `baseline`。
 - **`noteLocks`**：以 `${realRoot}\0${noteId}` 为键的互斥排队队列，确保同一进程内对同一条笔记的写入/核验/归档顺序执行。
-- **`knowledgeSources`**：外部知识源插件注册表（`KnowledgeMemorySource`），用于扩展领域知识或项目记忆切片。
+- **`knowledgeSources`**：外部知识源插件注册表（`KnowledgeMemorySource`），内置 FTS5 (`createFtsKnowledgeMemorySource`) 与多源 `RRF(k=60)` (`createHybridRrfMemorySource`) 融合，严格执行双显式 Reviewer 白名单与分页 Fail-Closed 保护。
 
 ---
 
@@ -234,15 +234,19 @@ sequenceDiagram
 | [query-ops.ts](../../packages/workbench-graph/src/query-ops.ts) | `graph_look` 路由卡、`graph_find` FTS5 + 短词混合召回与对比快照落库 |
 | [lint-ops.ts](../../packages/workbench-graph/src/lint-ops.ts) & [doc-linter.ts](../../packages/workbench-graph/src/doc-linter.ts) | 零 LLM 的 P0/P1/P2 知识库体检规则与模块拆合建议 |
 | [semantic-links-ops.ts](../../packages/workbench-graph/src/semantic-links-ops.ts) | 跨模块 `link` 与多跳 `flow` 的解析及源码行号真实性核验 |
+| [scribe-invalidation.ts](../../packages/workbench-graph/src/scribe-invalidation.ts) | Track 2 签名指纹比对、1-hop suspect ledger 与 `<= 16 KiB` Scribe 批处理失效队列（含 `readGitFilesAtRefBatch`） |
+| [memory-source.ts](../../packages/workbench-graph/src/memory-source.ts) & [reflection-ops.ts](../../packages/workbench-graph/src/reflection-ops.ts) | Track 4 内置 FTS5 + `RRF(k=60)` 混合记忆源、双显式 Reviewer 隔离与 `recordEpicReflection` (`kind=reflection`) |
 | [context-projection.ts](../../packages/workbench-graph/src/context-projection.ts) | 权限先行拦截、Unicode 安全截断、分页游标与外部记忆扩展点 |
 | [tools.ts](../../packages/workbench-graph/src/tools.ts) | 按可信角色注入到会话里的 3 个基础工具与 Scribe 专属 2 工具 |
 
 ### 当前真实边界与下一步演进
 
-- **已识别局限**：目前 `basisHashes` 以**整文件 SHA-1** 为依据，源码里只改注释或函数内部实现也会整文件标脏；多个 Worktree 并行改同一个接口时，SQLite 中还没有独立的工作树 Overlay 视图和导出符号碰撞提醒。
-- **下一步计划**（详细设计见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
-  - `feat/graph-epic-ui-worktree-overlay`：复用 `workbench_knowledge_files(repo_key, line_ref, path)` 建 `1 Base + N Worktree Overlays`，并增加 `shared_contracts` 切片；
-  - `feat/ca-graph-epic-scribe-invalidation`：升级为“符号签名指纹 + 1-hop 依赖传播”零 Token 记账，到阶段收口或 Pre-PR 时组装 `<= 16 KiB` 批次交 Scribe 一次复核；
-  - `feat/graph-ui-memory-skill-loop`：落地具体的 `KnowledgeMemorySource` 接入外部领域文档与项目记忆。
+- **Tracks 1–4 已落地边界**（单元测试 **49/49** 通过，严格保持 6 张 SQLite 表）：
+  - 已落地 `1 Base + N Worktree Overlays`、`shared_contracts` 切片与碰撞检查支撑（Track 1）；
+  - 已通过 `scribe-invalidation.ts` 实现“符号签名指纹 + 1-hop 依赖传播 + `<= 16 KiB` 批整理队列”（Track 2）；
+  - 已实现 `createFtsKnowledgeMemorySource` + `createHybridRrfMemorySource`（`k=60` RRF、双显式 Reviewer 白名单、次页异常/超 1,000 页 Fail-Closed 返回 `unavailable`）以及 `recordEpicReflection` 反思笔记闭环（Track 4）。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
+  - 将 FTS / `notes_digest` 的 `LIMIT`、版本修订号与异常计数下推至 SQL 读取端，消除大库续页时的全量行物化；
+  - 按需挂载真实外部向量记忆或跨仓检索 `KnowledgeMemorySource` 实现。
 
 > **延伸对照**：双图产品动机见 [PRODUCT.md](../PRODUCT.md) §4；宿主集成与 DDL 全文见 [ARCHITECTURE.md](../ARCHITECTURE.md) §2–3；跨包联动专题见 [ARCH-AND-TASK-GRAPH-DESIGN.md](../ARCH-AND-TASK-GRAPH-DESIGN.md)。

@@ -1,8 +1,8 @@
 # `dsh-workbench` 架构图 × 任务图跨包联动设计
 
-> **文档基线**：`main`（commit `4c5e0df`）+ Track 0 容量与文档收口（SQLite `schema v3`）。
+> **文档基线**：`main`（`ea717c8`，Tracks 1–4 已全部合入，SQLite `schema v3` 严格 6 表）。
 >
-> **阅读导引**：本文聚焦**「架构图（Architecture Graph）× 任务图（Task Graph / Epic DAG）」的跨包联动锚点、核心数据结构与状态机**；DSH 宿主集成契约、SQLite 6 表完整 DDL 与底层工程巧思/技术选型统一见 [ARCHITECTURE.md](ARCHITECTURE.md)，各包逻辑导读见 `docs/modules/*.md`，未落地的下一阶段演进路线图统一归口至 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
+> **阅读导引**：本文聚焦**「架构图（Architecture Graph）× 任务图（Task Graph / Epic DAG）」的跨包联动锚点、核心数据结构与状态机**；DSH 宿主集成契约、SQLite 6 表完整 DDL 与底层工程巧思/技术选型统一见 [ARCHITECTURE.md](ARCHITECTURE.md)，各包逻辑导读见 `docs/modules/*.md`，完成记录与下一阶段演进统一归口至 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
 
 ---
 
@@ -167,7 +167,7 @@ erDiagram
 
 #### 2. 锚定语义笔记、多跳链接与轻量路由卡
 - **`NoteFileV1`（`.workbench/notes/<bucket>/<noteId>.md`）**：
-  - 9 种 `NoteKindV1`：`convention`、`pitfall`、`tradeoff`、`open_question`、`preference`、`decision`、`understanding`、`link`、`flow`。
+  - 10 种 `NoteKindV1`：`convention`、`pitfall`、`tradeoff`、`open_question`、`preference`、`decision`、`understanding`、`link`、`flow`、`reflection`（Epic 收口反思笔记写入 `.workbench/notes/reflections/`）。
   - 主锚点 `anchor` + 附加锚点 `extraAnchors`（`NoteAnchorV1`）：支持 `module:<id>`、`interface:<moduleId>/<interfaceId>`、`file:<relPath>`。
   - **可信元数据**：
     - `trustState?: 'observed' | 'verified'`（由工具闭包注入 `actorRole`；`worker` 新建或未显式升级时默认标注 `'observed'`，防止模型伪造署名提升可信级别）。
@@ -347,14 +347,14 @@ sequenceDiagram
 | `workbench-graph` | `note_record` | 原子创建或按 `note_id` 原地修订 `.workbench/notes/<bucket>/<id>.md`；支持 `extra_anchors`、`basis_paths`、CAS `expected_write_rev` 与 `supersedes` |
 | `workbench-graph` | `graph_lint` | 仅 Scribe 可见：执行确定性 P0/P1/P2 Doc Linter 体检并输出触发规则与 flow/link 覆盖率 |
 | `workbench-graph` | `graph_maintain` | 仅 Scribe 可见：schema 校验的架构全量替换（`upsert_architecture` / `upsert_module`）、`verify_note`、`archive_note`、`deepen_architecture` |
-| `roles-epic` | `epic_plan` | 仅 Advisor 可见：`propose`（强制 `plan_only`）、`revise`（生成修订 diff）、`inspect`（附带 `runnableNodeIds` 与 `overlaps` 预警） |
+| `roles-epic` | `epic_plan` | 仅 Advisor 可见：`propose`（强制 `plan_only`）、`revise`（生成修订 diff）、`inspect`（附带 `runnableNodeIds` 与 `overlaps` 预警）、`steer_node`（路由 `interveneSafepoint` 安全点干预） |
 
 ### 5.3 KV-Cache 友好的上下文注入与运行时交互
 
 1. **静态前缀 + 尾部动态切片（`roles-epic/src/index.ts` & `context-projection.ts`）**：
    - 角色职责说明书挂载在静态 `systemPrompt.section()`，保持多轮对话底层 KV 前缀缓存不失效。
    - 架构/笔记/外部记忆投影通过 `systemPrompt.context()` 尾部挂载，总预算为 **`MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288 B`（12 KiB）**，采用两轮注水式重分配（`unavailable` 切片零浪费，短切片全额保留，剩余配额均分重投影）。
-   - `RoleContextProvider` 支持 5 种切片：`architecture_summary`、`stale_knowledge`、`notes_digest`、`domain_knowledge`、`project_memory`（后两者经可插拔 `KnowledgeMemorySource` 接入）。内部按 **Unicode 码点边界**做 UTF-8 裁剪，携带含 `sourceVersion` 的 `base64url` 游标防止翻页漂移，并先算 `hiddenAnomalySummary` 避免省略项中的异常被掩盖。
+   - `RoleContextProvider` 支持 5 种切片：`architecture_summary`、`stale_knowledge`、`notes_digest`、`domain_knowledge`、`project_memory`（后两者内置 SQLite FTS5 + `RRF(k=60)` 混合 `KnowledgeMemorySource`，支持多外部源融合、双显式 Reviewer 隔离与分页 Fail-Closed）。内部按 **Unicode 码点边界**做 UTF-8 裁剪，携带含 `sourceVersion` 的 `base64url` 游标防止翻页漂移，并先算 `hiddenAnomalySummary` 避免省略项中的异常被掩盖。
 2. **只读分支追问 `askReadOnly` 与安全点干预 `interveneSafepoint`（`interaction.ts`）**：
    - `askReadOnly` 调用 `sessions.fork` 分叉只读子会话，绑死 `tools.restrict({ allow: READONLY_ASK_TOOLS })`（`read, glob, grep, code_symbols, graph_look, graph_find`）。遵循 **Fail-Closed**：若未能确认限制生效，立即关闭并删除分叉句柄、返回 `unrestricted`。
    - `interveneSafepoint` 发送 `agent.cancel('user_intervene', { keepInbox: true })` 并以 `mode: 'steer'` 注入引导指令；异步派发当拍诚实返回 `safepointReached: false, k3Status: 'pending', requiresK3Check: true`，再异步通知上级（失败不回滚或重发干预）。
@@ -376,7 +376,8 @@ sequenceDiagram
 - **投影拆分（`packages/workbench-ui/src/adapter/`）**：
   - `project-architecture.ts`：投影 `AdoptedArchitecture`、M1 观测边/节点图、目录冲突、Doc Linter 报告、语义链接与业务调用流。
   - `project-tasks.ts`：投影 Epic 阶段（Phase）、节点状态、正交处置（含 `deferred`/`cancelled`/`superseded` 删除线）、Worktree 隔离态与工作线汇总。
-  - `project-decisions.ts`：聚合 `OverlapGateRecord`、`escalated` 节点、`unknownCallReview` 与待人工审批事项为结构化决策卡。
+  - `project-decisions.ts`：聚合 `OverlapGateRecord`、`escalated` 节点、`unknownCallReview`、`skill_candidate`（Eval-to-Skill 候选）与待人工审批事项为结构化决策卡；审批通过经 `skill-candidates.ts` 安全写盘至 `.workbench/skills/<slug>.md`。
+  - `project-architecture.ts` & `archived-sessions.ts`：在架构与任务视图叠出跨 Worktree `1 Base + N Overlays` 叠加与碰撞雷达，并接入 DSH 历史会话归档源替换 `withoutArchivedAt`。
   - `project-activity.ts` & `run-step-store.ts`：按时间轴汇集运行步骤与工具轨迹。
   - `trace-exporter.ts`：导出 `EpicEvalBundle`（双轨重组 Epic 尝试、`startTreeOid..endTreeOid` diffstat、门禁验证链与存取事件）并提取结构化 `EvalSkillCandidate`（`rework_pattern` / `unknown_side_effect` / `concurrency_overlap`）。
 - **SSE 实时变更流（`sse.ts` `WorkbenchChangeFeed`）**：
@@ -387,7 +388,7 @@ sequenceDiagram
 
 ## 7. 核心源码索引与演进入口
 
-> **下一步未落地特性规划**（Worktree 架构 Overlay、符号指纹与阶段收口 Scribe、DSH Host E2E、记忆与 Skill 闭环）统一维护于 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
+> **特性状态与后续演进**：Tracks 1–4（Worktree 架构 Overlay、符号指纹与阶段收口 Scribe、DSH Host E2E、FTS5+RRF 混合记忆与 Eval-to-Skill 闭环）已全部合入 `main`，进度与下一步优化规划统一维护于 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
 
 - **SQLite Schema 与知识编解码**：[schema.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/schema.ts)、[codec.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/codec.ts)、[service-types.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/service-types.ts)
 - **架构图构建、对比、对账与体检**：[architecture-bootstrap.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/architecture-bootstrap.ts)、[architecture-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/architecture-ops.ts)、[formal-diff.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/formal-diff.ts)、[reconcile-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/reconcile-ops.ts)、[reconcile-scheduler.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/reconcile-scheduler.ts)、[doc-linter.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/doc-linter.ts)、[semantic-links-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/semantic-links-ops.ts)、[query-ops.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/query-ops.ts)、[anchor.ts](file:///home/hyh001/projects/agent-platform/dsh-workbench/packages/workbench-graph/src/anchor.ts)

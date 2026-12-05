@@ -316,9 +316,11 @@ flowchart TB
    - 正式架构比较强制 `{ persistSnapshot: false, freshnessMode: 'strict' }`；重复检测强制 `{ includeDuplicates: true, freshnessMode: 'strict' }`。
    - 结构化判定 `GateCheckOutcome`（`disabled | not_applicable | passed | failed`）：依赖不可用、半初始化或 `HEAD` 曾提交 `architecture.json` 后被删一律判 `failed` 阻断；`tools/pre-execute` 遇中止返回 `{ kind: 'cancel' }`，不写入虚假失败记录。
 
-5. **M4 双轨增量 Eval Trace 与诚实 UI 投影（`workbench-ui`）**：
-   - **双轨增量导出**（`trace-exporter.ts` `exportEpicEvalBundle`）：无冗余汇集“项目侧”（`startTreeOid..endTreeOid` 经隔离 `getWorkspaceProbeGitEnv` 统计 diffstat + `compareArchitecture` 前后架构差异）与“Agent 侧”（`RunStepStore` + `unknownReviews` + DSH `session.v4.jsonl`），并抽取 `rework_pattern` / `unknown_side_effect` / `concurrency_overlap` 候选。
-   - **SSE 背压与状态诚实原则**：`WorkbenchChangeFeed`（512 条游标重放、最多 4 路流、`429` 限流、64 KiB 背压）；`lines/archived` 真实游标分页（1..200），尚未接入外部历史会话归档源的 `withoutArchivedAt` 明确返回 `{ status: 'unavailable', reason }`，绝不伪造 `exact: 0`。
+5. **M4 + Tracks 1–4 增量投影、记忆闭环与诚实 UI（`workbench-graph` / `roles-epic` / `workbench-ui`）**：
+   - **双轨增量导出与 Eval-to-Skill 闭环**（`trace-exporter.ts` `exportEpicEvalBundle`、`skill-candidates.ts`）：汇集“项目侧”（`startTreeOid..endTreeOid` 经隔离 `getWorkspaceProbeGitEnv` 统计 diffstat + `compareArchitecture` 前后架构差异）与“Agent 侧”（`RunStepStore` + `unknownReviews` + DSH `session.v4.jsonl`），抽取 `rework_pattern` / `unknown_side_effect` / `concurrency_overlap` 为 `skill_candidate` Decide 卡；审批通过后通过 `O_DIRECTORY | O_NOFOLLOW` + Linux `/proc/self/fd` 锚定写入 `.workbench/skills/<slug>.md`（`0o700` 目录 / `0o600` 原子替换），并在下一会话由 `registerWorkbenchSkillProvider` 自动发现（对 Reviewer 严格隔离）。
+   - **FTS5 + RRF(`k=60`) 混合记忆与阶段反思**（`memory-source.ts`、`reflection-ops.ts`）：内置 `createFtsKnowledgeMemorySource` 与 `createHybridRrfMemorySource`，在 `RoleContextProvider` 执行严格双显式 Reviewer 隔离与分页上限/中断 Fail-Closed（返回 `unavailable`）；`EpicDispatcher` 在 `epic_completed` 自动写入 `.workbench/notes/reflections/`（复用 `kind: 'reflection'`，不增加第 7 张表）。
+   - **符号指纹 Scribe 批失效与 Worktree Overlay**（`code-analysis/external-symbols.ts`、`scribe-invalidation.ts`、`workbench-ui/adapter/project-architecture.ts`）：通过 TS/JS/Python 声明级签名摘要与 1-hop suspect ledger 精准标脏并聚合 `<=16KiB` 批处理交由 Scribe 收口裁定；UI 支持多 Worktree `1 Base + N Overlays` 架构/任务图投影与碰撞雷达展示。
+   - **SSE 背压与状态诚实原则**：`WorkbenchChangeFeed`（512 条游标重放、最多 4 路流、`429` 限流、64 KiB 背压）；`lines/archived` 已接入 `createDshArchivedSessionsSource`（按游标扫描 `sessions/**/{session.v4.jsonl,meta.json}` 头信息并支持 `exact` / 扫描截断 `partial` / 无源 `unavailable`，绝不伪造 `exact: 0`）。
 
 ### 4.4 M3–M4 角色边界、上下文接力与 IDE 双面板定位
 - **角色的四维职责拆分（对抗 Context 暴增与 Lost-in-the-middle）**：
@@ -389,4 +391,4 @@ flowchart LR
 | **M3b** `quality-gate` | **三层 Eval 门禁 + 双轴状态归约核**：共享 `lifecycle × verification` 与 `canRelease`、确定性/可插拔领域检查器、K3 采集、独立 Reviewer 会话触发、最多 3 轮返工与两级 Rescue | 不改写 Epic 任务状态，不允许模型自评豁免确定性失败 |
 | **M4** `workbench-ui` | **IDE 四区弹性工作台**：承接 `refs/coding-platform`（`b297b2d0` 及后续优化）前端布局、`/workbench` 聚合 API/SSE、消费统一归约词典 | 不复制 `Superagent` `/orchestrator` 运维列表，前端不自造状态语义 |
 
-> **当前进展与下一阶段特性规划**（Worktree Overlay、符号指纹与阶段收口 Scribe、真实 DSH E2E、记忆与 Skill 闭环）统一维护在 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) 顶部的 Living Plan 清单中；模块级入门逻辑导读见 [docs/modules/](README.md)。
+> **当前进展与后续演进**：Tracks 1–4 已全部完成并合入 `main`（含 `tests/e2e` 真实 DSH Host CLI 验证），后续性能/复用优化清单与进展同步维护在 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) 顶部；模块级入门逻辑导读见 [docs/modules/](README.md)。

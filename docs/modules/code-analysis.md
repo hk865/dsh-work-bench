@@ -129,13 +129,16 @@ flowchart TD
 | [index.ts](../../packages/code-analysis/src/index.ts) | Cordis 插件入口、配置 Schema、事件监听（`tools/result` 失效与 `tools/pre-execute` 预热） |
 | [service.ts](../../packages/code-analysis/src/service.ts) | `CodeAnalysisService` 门面、L1/L2 缓存协调与失效代次控制 |
 | [tree-probe.ts](../../packages/code-analysis/src/tree-probe.ts) | 非破坏性临时 `GIT_OBJECT_DIRECTORY` 探针、`captureWorktreeTreeOid` 与脏路径识别 |
-| [symbol-query.ts](../../packages/code-analysis/src/symbol-query.ts) & [external-symbols.ts](../../packages/code-analysis/src/external-symbols.ts) | TS/Python/C++ 符号查询分路与跨模块外部引用聚合 |
+| [symbol-query.ts](../../packages/code-analysis/src/symbol-query.ts) & [external-symbols.ts](../../packages/code-analysis/src/external-symbols.ts) | TS/Python/C++ 符号查询分路、跨模块外部引用聚合与 TS/Python 声明签名摘要（含 `ParsedFileFacts` 有界缓存与 `diffSymbolSignatureMaps`） |
+| [python-symbol-signatures.py](../../packages/code-analysis/scripts/python-symbol-signatures.py) | Python AST 签名与导出边界提取（处理重绑定与缺失 `__all__` 末次绑定覆盖） |
 | [path-boundary.ts](../../packages/code-analysis/src/path-boundary.ts) | `realpath` 与拒绝前缀校验，防软链穿越与敏感路径读取 |
 | [tools.ts](../../packages/code-analysis/src/tools.ts) | 暴露扁平工具 `code_symbols` / `workspace_diff` 并绑定 Reviewer 隔离策略 |
 
 ### 当前真实边界与下一步演进
 
-- **已识别局限**：目前导出符号层面尚缺少稳定跨函数体改动的“声明签名哈希（`computeSymbolSignatureMap`）”，所以上游目前还只能凭整文件 `blob_sha` 判断源码是否变化。
-- **下一步计划**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
-  - `feat/graph-epic-ui-worktree-overlay`：复用 `captureFileGraph` 与 `listFileExternalSymbols` 支撑跨 Worktree 的零 Token 导出符号碰撞雷达；
-  - `feat/ca-graph-epic-scribe-invalidation`：在本包落地声明级签名指纹提取函数，消除“改注释也标脏笔记”的假阳性。
+- **Tracks 1–2 已落地边界**（单元测试 **24/24** 通过）：
+  - `listFileExternalSymbolsForWorkspace` 与 `captureFileGraph` 已支撑跨 Worktree 的导出符号碰撞雷达；
+  - `external-symbols.ts`（TS/JS 词法去注释归一化 + `python-symbol-signatures.py` AST 签名摘要、`ParsedFileFacts` 缓存上限 `8 MiB / 4,000 项`）配合 `diffSymbolSignatureMaps` 已支持“仅改函数体/注释不触发误失效”。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
+  - 在 `workspace/git-read.ts` 下沉受控 `git cat-file --batch` 批读接口供上游消除高频 `git show` 进程启动；
+  - 将语言识别与导入路径候选解析从 `workbench-graph` 收拢回 `code-analysis` 并对 `file-graph-cache` 复用。

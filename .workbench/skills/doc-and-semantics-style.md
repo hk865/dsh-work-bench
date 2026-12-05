@@ -16,7 +16,7 @@ description: dsh-workbench 文档分层、Mermaid 可视化与平实因果写作
 | **L1 模块逻辑导读**<br>`docs/modules/<pkg>.md` | 开发者 3–5 分钟建立单包心智模型 | 按「要做什么与为什么 → 内部数据结构 → 对外与跨包联动 → 标准主线图与行为（末尾引出不变量） → 源码入口」组织；**允许局部自洽复述，不堆底层常量与调优参数** |
 | **L1 全系统技术白皮书**<br>`docs/ARCHITECTURE.md` | 改底层机制或做评审的工程师 | 宿主非侵入接入点、SQLite 6 表 DDL 唯一真源、底层工程巧思、缓存/探针参数与轻量语言引擎选型 |
 | **L1 双图专题 & Living Plan**<br>`docs/ARCH-AND-TASK-GRAPH-DESIGN.md`、`docs/ROADMAP-NEXT-FEATURES.md` | 查双图联动与当前进度防走丢 | 架构图（Git `.workbench/`）与任务图（SQLite `workbench_epics`）联动状态机；顶部 Living Plan 防走丢待办清单与 Track 规划 |
-| **L2 语义注记**<br>`.workbench/notes/<module>/<id>.md` | 改具体文件前速查与 Agent 检索 | 自带 `basisHashes` 的原子卡片（`decision` / `tradeoff` / `pitfall` / `understanding` / `link` / `flow`） |
+| **L2 语义注记**<br>`.workbench/notes/<module>/<id>.md` | 改具体文件前速查与 Agent 检索 | 自带 `basisHashes` 的原子卡片（`decision` / `tradeoff` / `pitfall` / `understanding` / `link` / `flow` / `reflection` 等 `NOTE_KINDS`） |
 
 ## 2. 分支命名与包联动规范
 

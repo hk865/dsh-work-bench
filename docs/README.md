@@ -1,6 +1,6 @@
 # `dsh-workbench` 文档导航与模块地图（Diátaxis 指南）
 
-> **当前基线**：`main`（commit `4c5e0df`，SQLite `schema v3` 严格 6 张表）
+> **当前基线**：`main`（`ea717c8`，Tracks 1–4 已全部合入并推送，SQLite `schema v3` 严格 6 张表）
 >
 > **诚实声明**：本导航严格区分 **已实现并有测试覆盖** 的能力与 **待开发演进规划**；各篇文档均标明了面向读者与体裁，按需选读，**无需从头通读**。
 
@@ -56,14 +56,14 @@ flowchart TB
 
 为防止将路线图设计误当成现成能力，下表对照当前仓库实际交付边界：
 
-| 能力领域 | 当前状态（`main` @ `4c5e0df`） | 明确未覆盖 / 下一阶段分支 |
+| 能力领域 | 当前状态（`main` @ `ea717c8`，Tracks 1–4 已合入） | 明确未覆盖 / 下一阶段演进 |
 | :--- | :--- | :--- |
-| **静态分析与增量缓存** | **已实现（20 tests）**：TS / Python / C++ 符号、文件导入图、非破坏性 `GIT_OBJECT_DIRECTORY` Tree Probe | 声明级签名稳定哈希（`feat/ca-graph-epic-scribe-invalidation`） |
-| **架构图与语义笔记** | **已实现（30 tests）**：`.workbench/` 编解码、`bootstrapArchitecture`、2 层 `deepenArchitecture`、`formal-diff`、FTS5 `trigram`、中文适配 `P0/P1/P2` Doc Linter | 整文件 `blobSha` 升级为“符号指纹 + 1-hop 传播 + 阶段收口 Scribe 批裁定”（`feat/ca-graph-epic-scribe-invalidation`） |
-| **任务图与 Worktree 隔离** | **已实现（15 tests）**：`plan_only` 强制审批、`EpicDispatcher` 并发占位、`overlap_gate` / `worktree` 隔离、重启恢复 Fail-Closed、`12 KiB` 注水式上下文 | 多 Worktree `1 Base + N Overlays`、零 Token 碰撞雷达与 `epic_plan(steer_node)`（`feat/graph-epic-ui-worktree-overlay`） |
-| **质量门禁与盲审隔离** | **已实现（12 tests）**：`gh pr create` / `git push` 拦截、双轴归约 `reduceVerification`、`unknownCallReview`、Reviewer 四层隔离 | 真实 DSH Host CLI + `cordis.patch.yml` 全链进程 E2E（`feat/host-gate-dsh-e2e`） |
-| **UI 投影与 SSE 推流** | **已实现（6 tests + Playwright 9 页无错）**：Arch/Tasks/Decide/Track 等路由、`lines/archived` 真实分页与 `unavailable` 诚实态 | 外部 DSH 历史会话归档源（`withoutArchivedAt` 目前诚实报 `unavailable`）；Eval-to-Skill 候选确认落地（`feat/graph-ui-memory-skill-loop`） |
-| **A/B 评测基准工具** | **已实现（11 tests）**：`.eval-bench` 单变量提示、`cordis.patch.yml` Fail-Fast、分工具调用统计 | 大规模真实任务跑分调优与向量记忆融合（`feat/graph-ui-memory-skill-loop`） |
+| **静态分析与增量缓存** | **已实现（24 tests）**：TS / Python / C++ 符号、文件导入图、非破坏性 `GIT_OBJECT_DIRECTORY` Tree Probe、TS/JS + Python 声明级符号签名摘要与 `ParsedFileFacts` 缓存 | 将 `git cat-file --batch` 批读与路径导入解析收拢复用（Phase 5A P1）；增量签名计算峰值内存实测 |
+| **架构图与语义笔记** | **已实现（49 tests）**：`.workbench/` 编解码、`bootstrapArchitecture`、2 层 `deepenArchitecture`、`formal-diff`、FTS5 `trigram` + `RRF(k=60)` 混合记忆源（双显式 Reviewer 隔离与分页 Fail-Closed）、1-hop suspect ledger + `<=16KiB` Scribe 批处理队列、`kind=reflection` 反思笔记、中文适配 `P0/P1/P2` Doc Linter | FTS / `notes_digest` 分页查询下推至 SQL 读取端（Phase 5A P0）；接入外部向量/跨仓记忆后端 |
+| **任务图与 Worktree 隔离** | **已实现（22 tests）**：`plan_only` 强制审批、`EpicDispatcher` 并发占位、`overlap_gate` / `worktree` 隔离、重启恢复 Fail-Closed、`12 KiB` 注水式上下文、`upsertEpicContract`、`steer_node` 路由安全点、Worktree 碰撞雷达与 `epic_completed` Scribe/Reflection 收口 | 首次调度持久化基线 OID 返还与失败清理残留可观测性增强（Phase 5A P0）；独立仓准备有界并发 |
+| **质量门禁与盲审隔离** | **已实现（12 tests + 3 E2E tests）**：`gh pr create` / `git push` 拦截、双轴归约 `reduceVerification`、`unknownCallReview`、Reviewer 四层隔离、真实 `dsh` Host CLI + `cordis.patch.yml` 全链 E2E 验证（`pnpm test:e2e`） | 持续扩展真实模型触发的 K3 边界与跨插件长链路压测样本 |
+| **UI 投影与 SSE 推流** | **已实现（13 tests + 3 E2E tests）**：Arch/Tasks/Decide/Done/Settings 全套投影与 SSE ChangeFeed、Worktree Overlay（`1 Base + N Overlays`）、`skill_candidate` Decide 审批与 fd 锚定安全落盘 `.workbench/skills/`、DSH 历史归档会话源（支持 `exact` / 截断 `partial` / 无源 `unavailable`） | 归档小文件读取统一至同 fd `fstat` 边界原语、按修订复用投影索引（Phase 5A P0/P1）；本机开启 Chrome 远程调试后可复验最新真机全页面操作 |
+| **A/B 评测基准工具** | **已实现（11 tests）**：`.eval-bench` 单变量提示、`cordis.patch.yml` Fail-Fast、分工具调用统计，已适配 `dsh 0.2.1-rc.3` `--profile headless` CLI | 当前环境未配置 `DEEPSEEK_API_KEY`，待注入密钥后完成真实 LLM `--runner dsh` 留出集 A/B 跑分与 Eval-to-Skill 效果闭环 |
 
 ---
 
@@ -77,6 +77,6 @@ flowchart TB
 | `@dsh-workbench/workbench-graph` | [modules/workbench-graph.md](modules/workbench-graph.md) | 编解码、`hybrid` vs `strict` 设计取舍、2 层深化、Formal Diff、FTS5 与投影预算 |
 | `@dsh-workbench/roles-epic` | [modules/roles-epic.md](modules/roles-epic.md) | 9×5 正交状态、`overlap_gate` / `worktree` 双隔离、重启 Fail-Closed 与交互原语 |
 | `@dsh-workbench/quality-gate` | [modules/quality-gate.md](modules/quality-gate.md) | PR 拦截 waterfall、三层 Grader、双轴归约、`unknownCallReview` 与四层盲审防线 |
-| `@dsh-workbench/workbench-ui` | [modules/workbench-ui.md](modules/workbench-ui.md) | 领域投影、诚实 `unavailable` 分页、SSE 背压与双轨 Trace 导出 |
+| `@dsh-workbench/workbench-ui` | [modules/workbench-ui.md](modules/workbench-ui.md) | 领域投影、Worktree Overlay、DSH 历史归档源与 `skill_candidate` 审批、SSE 背压与 Trace 导出 |
 
 > **L2 语义层自举样板（Dogfood）**：本仓根目录 [`.workbench/`](../.workbench/architecture.json) 已按「微型 ADR (`decision`) / 设计目标代价 (`tradeoff`) / 排雷卡 (`pitfall`) / 信息槽心智模型 (`understanding`) / 跨模块运行时边 (`link`)」写入 **7 条**示范注记（含 `code-analysis` 引擎选型与工具钩子维护注记），并经真实 `WorkbenchGraphService.lintKnowledge` 验证通过（`clean`）。

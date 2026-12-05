@@ -48,7 +48,7 @@
 ---
 
 ## 4. 铁律 4 — Prompt Prefix Cache 与角色/会话边界
-- **严格保护 KV Prefix Cache**：严禁在会话中途改写或重排静态 `ctx.systemPrompt.section()` 前缀；会变化的动态状态（如 `.workbench/` 标脏摘要、当前 Epic 节点状态）只能通过 `ctx.systemPrompt.context()` 以尾部 `user/message` 快照按需注入。
+- **严格保护 KV Prefix Cache**：严禁在会话中途改写或重排静态 `ctx.systemPrompt.section()` 前缀；会变化的动态状态（如 `.workbench/` 标脏摘要、当前 Epic 节点状态）只能通过 `ctx.systemPrompt.context()` 以尾部 `user/message` 快照按需注入（`domain_knowledge` / `project_memory` 外部 `KnowledgeMemorySource` 必须严格校验 `containsKnowledgeAssumptions === false` 与 `allowedRoles.includes('reviewer')` 双显式白名单后方可暴露给审阅者；Epic 收口反思笔记写入 `.workbench/notes/reflections/`，复用 `kind: 'reflection'`，绝不新增第 7 张表）。
 - **尊重 Router `complete: true` 约束**：`dsh-superagent` 主路由 Session (`masterId`) 在 `dsh-superagent-policy` 上设置了 `complete: true`，会丢弃外部追加的 `systemPrompt.section`。秘书 / 参谋 / 书记 / 审阅者必须作为独立 `dsh-workbench-*` Agent Preset（`order: 92–95`）注册，不强改 `masterId` 提示词。
 - **「问一问」只读派生**：基于 DSH append-only 会话事件日志通过 `ctx.sessions.fork` + 只读 `tools.restrict` 派生临时只读会话，严禁修改工作树文件或污染原会话前缀缓存。
 - **「直接干预」安全点优先**：优先通过 DSH 原生安全点（`agent.cancel` / `sessionController.prompt(..., 'steer')`）在 `preStep` / 流中断 / `ToolBatch` 边界停靠，中断或崩溃恢复后强制执行 K3 副作用核对。
@@ -73,7 +73,7 @@
 ## 7. 铁律 7 — 视觉规范与里程碑验收底线
 - **视觉与前端契约**：`workbench-ui` 严格采用 TypeScript + React + Vite 构建，像素级复刻 `kit.css` / `DESIGN.md` 黑灰极简色板 Token、双图方格树（每梳 `≤ 12` 格、纯色块映射状态）与纯 CSS 280ms 延迟 `.hcard` 悬停卡，后端收敛为 ~20 个聚合 API + 增量 SSE。
 - **代码质量**：严格 TS (`strict: true`, `noUncheckedIndexedAccess: true`)，禁止 `any` 逃逸与空 `catch`；不重复造轮子，抽离共享纯函数。
-- **里程碑验收门禁**：每个里程碑（M1–M4）必须同时满足：
-  1. `pnpm typecheck && pnpm build && pnpm test` 全绿（含 `:memory:` SQLite 确定性测试）；
-  2. **真模型端到端跑通**并留下可复验输出；
+- **里程碑验收门禁**：每个里程碑（M1–M4）及后续 Track 合入 `main` 必须同时满足：
+  1. `pnpm -r build && pnpm -r typecheck && pnpm -r --workspace-concurrency=1 test` 全绿（含 `:memory:` SQLite 确定性测试）且 `pnpm test:e2e`（真实 DSH Host CLI + `cordis.patch.yml`）全通过；
+  2. 需要真模型验证的任务跑通真实模型闭环（`.eval-bench --runner dsh` 需在环境提供 `DEEPSEEK_API_KEY`）并留下可复验输出；
   3. 确认 `../refs/*` 保持 `dirty=0`，无残留后台监听进程。

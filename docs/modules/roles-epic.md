@@ -133,10 +133,13 @@ flowchart LR
 | [worktree-manager.ts](../../packages/roles-epic/src/worktree-manager.ts) | 受管 Worktree 建树、checkpoint、`--no-ff` 合入、冲突回滚与分支未合入核验 |
 | [presets.ts](../../packages/roles-epic/src/presets.ts) & [role-skills.ts](../../packages/roles-epic/src/role-skills.ts) | 4 个结构化角色白名单（6–10 工具）、通讯策略与 5 角色中文行动/写作规程 |
 | [interaction.ts](../../packages/roles-epic/src/interaction.ts) | `askReadOnly` 只读追问与 `interveneSafepoint` 安全点干预原语 |
-| [tools.ts](../../packages/roles-epic/src/tools.ts) | Advisor 唯一聚合工具 `epic_plan`（`propose` / `revise` / `inspect` / `list`） |
+| [tools.ts](../../packages/roles-epic/src/tools.ts) | Advisor 唯一聚合工具 `epic_plan`（`propose` / `revise` / `inspect` / `list` / `steer_node` 安全点路由） |
 
 ### 当前真实边界与下一步演进
 
-- **已识别局限**：多 Worktree 并行改同一个公开导出符号时还缺少碰撞雷达通知；`interveneSafepoint` 目前只作为服务函数存在，尚未收口进 Advisor 的 `epic_plan` 工具动作里。
-- **下一步计划**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
-  - `feat/graph-epic-ui-worktree-overlay`：接入 `OverlayCollisionEvent` 监听、在 `epic_plan` 内补齐 `action: 'steer_node'` 封装 `interveneSafepoint`（不突破 `<= 10` 工具预算），并更新 Worker/Advisor 协同规程。
+- **Tracks 1–4 已落地边界**（单元测试 **22/22** 通过）：
+  - **Track 1**：已补齐 `upsertEpicContract`（契约版本号递增，复用 6 张表 `contracts_json`）、`epic_plan(steer_node)`（保持 Advisor `<= 10` 工具预算并校验跨区/已结算节点保护）、事件驱动 `checkOverlayCollisions` 碰撞雷达与 worktree 合入联动、`shared_contracts` 切片隔离；
+  - **Track 2 & 4**：已接线 Scribe 在阶段收口 / `epic_completed` / Pre-PR 批整理唤醒，并在 `epic_completed` 时自动触发 `workbench-graph` 的 `recordEpicReflection` 写入 `kind=reflection` 反思笔记。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
+  - 让 `setBaseCommitOidIfUnset` 直接返回持久化 OID 并丰富 worktree 启动清理失败的残留恢复诊断；
+  - 为 `dispatchRunnable` 增加 `nodeId -> node` 索引并对独立仓 Worktree 准备实施有界并发。

@@ -16,15 +16,17 @@ node -v
 pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench -r build
 pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench -r typecheck
 
-# 2. 五包 Vitest 回归（预期全部通过，共 11 个文件 / 80 用例）
-for pkg in code-analysis workbench-graph quality-gate roles-epic workbench-ui; do
-  pnpm --dir "/home/hyh001/projects/agent-platform/dsh-workbench/packages/$pkg" test
-done
+# 2. 五包 Vitest 回归（串行防内存抖动，预期全部通过：共 120 用例 = 24+49+12+22+13）
+pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench -r --workspace-concurrency=1 test
 
-# 3. 仓外 A/B 评测工具自检（预期 11 用例通过）+ Diff 格式校验
+# 3. 真实 DSH Host CLI + cordis.patch.yml 端到端测试（预期 3 用例通过）
+pnpm --dir /home/hyh001/projects/agent-platform/dsh-workbench test:e2e
+
+# 4. 仓外 A/B 评测工具自检（预期 11 用例通过）+ Diff / refs 只读边界校验
 pnpm --dir /home/hyh001/projects/agent-platform/.eval-bench typecheck
 pnpm --dir /home/hyh001/projects/agent-platform/.eval-bench test
 git -C /home/hyh001/projects/agent-platform/dsh-workbench diff --check
+git -C /home/hyh001/projects/agent-platform/dsh-workbench status --short refs/
 ```
 
 ---
@@ -92,18 +94,18 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench diff --check
 
 ---
 
-### 故障卡 5：DSH 沙箱报 `bwrap: Permission denied` 或外网/Codex 命令行代理超时
+### 故障卡 5：DSH 沙箱 / `codex` 报 `bwrap` 失败或外网代理超时
 
-- **现象**：① Linux 宿主执行沙箱命令报 `bwrap: setting up uid map: Permission denied`；② 调用 `codex` 或拉取 npm 包时因 `socks5h://127.0.0.1:10808` 报错/卡死；③ `git push` 挂起。
-- **根因**：Ubuntu 24 AppArmor 限制非特权 userns；默认环境变量设置了不可达的 SOCKS 代理。
+- **现象**：① Linux 宿主执行沙箱命令报 `bwrap: setting up uid map: Permission denied` 或 `loopback: Failed RTM_NEWADDR`；② 调用 `codex` 或拉取 npm 包时因 `socks5h://127.0.0.1:10808` 报错/卡死；③ `git push` 挂起。
+- **根因**：Ubuntu 24 AppArmor / 容器策略限制非特权 userns（`codex exec -s workspace-write` 无法在沙箱内写文件或跑 shell）；默认环境变量设置了不可达的 SOCKS 代理。
 - **排查命令**：
   ```bash
   env | grep -i proxy
   find / -name "landlock-run" 2>/dev/null
   ```
 - **恢复动作**：
-  - DSH 沙箱：正常部署应由 `@deepseek-ai/dsh` 自动回退至 `landlock-run`（可用 `landlock-run --probe` 验证 `landlock: fully enforced`）。
-  - 网络代理与本地 Codex CLI（如 `gpt-6.2-astra`）：在需要出网或调 Codex CLI 时显式覆盖全部代理与 `NO_PROXY` 变量为本地 HTTP 代理：
+  - DSH 沙箱：正常部署应由 `@deepseek-ai/dsh` 自动回退至 `landlock-run`（可用 `landlock-run --probe` 验证 `landlock: fully enforced`）；在独立 `$DSH_HOME` 跑无交互测试时加 `DSH_TELEMETRY_MODE=DISABLED`（注意真实 `dsh` 无密钥运行 `--profile headless` 时会明确报 `MISSING_CREDENTIAL`）。
+  - 网络代理与本地 Codex CLI（如 `gpt-6.2-astra`）：在需要出网或调 Codex CLI 时显式覆盖全部代理与 `NO_PROXY` 变量为本地 HTTP 代理；审查代码时使用 `-s read-only` 并通过 stdin 传入完整 diff/源码片段（无需沙箱写盘）：
     ```bash
     proxy=http://127.0.0.1:7890
     env HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
@@ -111,7 +113,7 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench diff --check
       NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1 \
       "$HOME/.local/bin/codex" exec -m gpt-6.2-astra --ephemeral -s read-only \
       -C /home/hyh001/projects/agent-platform/dsh-workbench \
-      '<prompt>'
+      - < prompt.txt
     ```
   - Git SSH 推送：添加非交互参数防卡住：
     ```bash
@@ -120,16 +122,16 @@ git -C /home/hyh001/projects/agent-platform/dsh-workbench diff --check
 
 ---
 
-### 故障卡 6：`.eval-bench` A/B 运行器直接报错退出
+### 故障卡 6：`.eval-bench` A/B 运行器报错退出或报 `MISSING_CREDENTIAL`
 
-- **现象**：运行 `run-ab` 时立即抛出未找到 `cordis.patch.yml`，或拒绝 `codex` runner。
-- **根因**：`.eval-bench` 修复了隐式静默降级 Bug——① 默认 `--runner dsh` 时 `treatment` 组必须能解析到 `dsh-workbench/cordis.patch.yml`（或 `--patch <path>`）；② `codex` CLI 无法加载 Workbench Cordis 插件，默认阻止其假冒 Workbench A/B 实验组。
+- **现象**：运行 `run-ab` 时抛出未找到 `cordis.patch.yml`、拒绝 `codex` runner，或真实 `dsh 0.2.1-rc.3` 报 `MISSING_CREDENTIAL` / CLI 参数错误。
+- **根因**：① `.eval-bench` 修复了隐式静默降级 Bug——默认 `--runner dsh` 时 `treatment` 组必须能解析到 `dsh-workbench/cordis.patch.yml`，且 `codex` CLI 默认不可冒充 Workbench 实验组；② `dsh 0.2.1-rc.3` 使用 `--profile headless [--patch <path>] --json -` 并从 stdin 读取 Prompt，且调用真实 LLM 必须在环境中配置 `DEEPSEEK_API_KEY`。
 - **排查命令**：
   ```bash
   ls -la /home/hyh001/projects/agent-platform/dsh-workbench/cordis.patch.yml
   pnpm --dir /home/hyh001/projects/agent-platform/.eval-bench test
   ```
 - **恢复动作**：
-  - 测 Workbench 插件真实效果：使用默认 `--runner dsh` 并确认 `dsh-workbench/cordis.patch.yml` 存在；
+  - 测 Workbench 插件真实效果：导出 `DEEPSEEK_API_KEY` 后使用默认 `--runner dsh` 并确认 `dsh-workbench/cordis.patch.yml` 存在；
   - 仅作纯模型基线对照：显式传 `--runner codex --allow-codex-baseline`；
   - 用 Codex 作第三方 Diff 质量裁判：保持 `--runner dsh --judge`。
