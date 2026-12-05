@@ -51,13 +51,27 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await execFileAsync(
     'git',
     ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args],
-    { timeout: GIT_TIMEOUT_MS, encoding: 'utf8' },
+    { timeout: GIT_TIMEOUT_MS, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } },
   );
   return stdout.trim();
 }
 
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 仅把 Git 明确报告的“引用不存在”视为缺失；基础设施错误必须向上传播。 */
+function isMissingRevisionError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { code?: unknown }).code;
+    if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES' || code === 'EPERM') return false;
+  }
+  return /fatal:\s*(not a git repository|needed a single revision|ambiguous argument|bad revision|invalid object name)|unknown revision/i
+    .test(errorDetail(error));
+}
+
 async function listRegisteredWorktreePaths(resolvedRoot: string): Promise<Set<string>> {
-  const raw = await runGit(resolvedRoot, ['worktree', 'list', '--porcelain']).catch(() => '');
+  const raw = await runGit(resolvedRoot, ['worktree', 'list', '--porcelain']);
   const paths = new Set<string>();
   for (const line of raw.split(/\r?\n/)) {
     if (!line.startsWith('worktree ')) continue;
@@ -157,7 +171,8 @@ export class GitWorktreeManager {
     try {
       await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branchName}^{commit}`]);
       branchExists = true;
-    } catch {
+    } catch (error) {
+      if (!isMissingRevisionError(error)) throw error;
       branchExists = false;
     }
 
@@ -324,8 +339,8 @@ export class GitWorktreeManager {
     try {
       await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branchName}^{commit}`]);
       branchExists = true;
-    } catch {
-      branchExists = false;
+    } catch (error) {
+      if (!isMissingRevisionError(error)) throw error;
     }
 
     if (!branchExists) {
@@ -366,13 +381,34 @@ export class GitWorktreeManager {
       if (!registered.has(realWorktreePath)) {
         throw new Error(`Refusing to remove unregistered directory outside git worktree list: ${worktreePath}`);
       }
-      await runGit(realRoot, ['worktree', 'remove', '--force', worktreePath]);
+      try {
+        await runGit(realRoot, ['worktree', 'remove', '--force', worktreePath]);
+      } catch (error) {
+        throw new Error(`Git worktree remove failed for ${worktreePath}: ${errorDetail(error)}`, { cause: error });
+      }
     } else {
-      await runGit(realRoot, ['worktree', 'prune']).catch(() => undefined);
+      try {
+        await runGit(realRoot, ['worktree', 'prune']);
+      } catch (error) {
+        throw new Error(`Git worktree prune failed for ${realRoot}: ${errorDetail(error)}`, { cause: error });
+      }
     }
 
     if (opts.deleteBranch) {
-      await runGit(realRoot, ['branch', '-D', branchName]).catch(() => undefined);
+      let branchExists = false;
+      try {
+        await runGit(realRoot, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branchName}^{commit}`]);
+        branchExists = true;
+      } catch (error) {
+        if (!isMissingRevisionError(error)) throw error;
+      }
+      if (branchExists) {
+        try {
+          await runGit(realRoot, ['branch', '-D', branchName]);
+        } catch (error) {
+          throw new Error(`Git branch delete failed for ${branchName}: ${errorDetail(error)}`, { cause: error });
+        }
+      }
     }
     this.leases.delete(key);
   }

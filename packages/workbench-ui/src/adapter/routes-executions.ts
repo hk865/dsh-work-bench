@@ -161,7 +161,9 @@ export async function handleExecutionsRoute(
               ? archivedRes.incomplete
                 ? {
                     status: 'partial',
-                    atLeast: archivedRes.withoutArchivedAtCount,
+                    // 未读/损坏的同名会话副本可能提供有效 archivedAt，使完整去重后的缺失数降为 0；
+                    // 因此部分扫描唯一无条件成立的下界是 0，不能把已见缺失数冒充下界。
+                    atLeast: 0,
                     reason: archivedRes.incompleteReason ?? '历史会话目录扫描未完全覆盖，仅反映已扫描部分',
                   }
                 : { status: 'exact', value: archivedRes.withoutArchivedAtCount }

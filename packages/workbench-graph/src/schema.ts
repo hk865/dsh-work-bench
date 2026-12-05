@@ -244,25 +244,48 @@ function migrateKnowledgeFilesV1ToV2(db: DatabaseSync): void {
 let savepointCounter = 0;
 
 /**
- * Wrap a `node:sqlite` `DatabaseSync` with nested `SAVEPOINT` transaction support.
+ * Wrap a `node:sqlite` `DatabaseSync` with nested transaction support.
+ *
+ * 最外层事务必须使用 `BEGIN IMMEDIATE`：WAL 下若先用延迟 `BEGIN`/`SAVEPOINT`
+ * 读取再写入，两个独立连接可能分别持有旧快照并在后写方触发
+ * `SQLITE_BUSY_SNAPSHOT`。先取得写锁可让并发调用方在 SQLite busy timeout 内
+ * 排队，而不是在读到陈旧快照后失败。调用方已处于事务内时仍使用嵌套 SAVEPOINT。
  */
 export function wrapDatabaseSync(db: DatabaseSync): WorkbenchSqlStore {
+  // node:sqlite 默认 busy timeout 为 0；独立文件库连接需要给 BEGIN IMMEDIATE 的排队窗口。
+  db.exec('PRAGMA busy_timeout = 5000;');
   return {
     db,
     atomic<T>(operation: () => T): T {
-      savepointCounter += 1;
-      const sp = `wb_sp_${savepointCounter}`;
-      db.exec(`SAVEPOINT ${sp}`);
+      if (db.isTransaction) {
+        savepointCounter += 1;
+        const sp = `wb_sp_${savepointCounter}`;
+        db.exec(`SAVEPOINT ${sp}`);
+        try {
+          const result = operation();
+          db.exec(`RELEASE SAVEPOINT ${sp}`);
+          return result;
+        } catch (error) {
+          try {
+            db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+            db.exec(`RELEASE SAVEPOINT ${sp}`);
+          } catch {
+            // 数据库已关闭或外层已回滚时仅尽力恢复，原始错误必须保留。
+          }
+          throw error;
+        }
+      }
+
+      db.exec('BEGIN IMMEDIATE');
       try {
         const result = operation();
-        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        db.exec('COMMIT');
         return result;
       } catch (error) {
         try {
-          db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-          db.exec(`RELEASE SAVEPOINT ${sp}`);
+          db.exec('ROLLBACK');
         } catch {
-          // Best-effort rollback if DB is already closing or rolled back.
+          // 数据库已关闭或 SQLite 已自动回滚时仅尽力恢复，原始错误必须保留。
         }
         throw error;
       }

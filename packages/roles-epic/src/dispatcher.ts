@@ -214,6 +214,8 @@ export type EpicLifecycleEvent =
   | { type: 'node_dispatched'; epicId: string; nodeId: string; run: EpicNodeRun }
   | { type: 'node_settled'; epicId: string; nodeId: string; runId: string; outcome: EpicNodeRunOutcome }
   | { type: 'node_escalated'; epicId: string; nodeId: string; runId: string; summary?: string }
+  | { type: 'worker_launch_failed'; epicId: string; nodeId: string; runId?: string; diagnostic: WorktreeLaunchFailureDiagnostic }
+  | WorktreeCleanupFailureDiagnostic
   | { type: 'epic_completed'; epicId: string }
   | OverlayCollisionEvent
   | ScribeBatchReadyEvent;
@@ -256,6 +258,95 @@ export interface DispatchRunnableResult {
   epicId: string;
   launched: Array<{ nodeId: string; runId: string; sessionId: string | null; ticketId: string; worktreePath?: string; branchName?: string }>;
   skippedReason?: string;
+}
+
+/** Worker 启动失败时的结构化工作树残留诊断，供日志与调用方恢复审计。 */
+export interface WorktreeLaunchFailureDiagnostic {
+  readonly type: 'worker_launch_failed';
+  readonly epicId: string;
+  readonly nodeId: string;
+  readonly leaseId: string;
+  readonly worktreeId: string;
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+  readonly cleanupStatus: 'succeeded' | 'failed' | 'skipped_protected';
+  readonly cleanupError?: string;
+  readonly persistenceError?: string;
+}
+
+/** 合入或取消后的工作树清理失败诊断，不回滚已经完成的主结果。 */
+export interface WorktreeCleanupFailureDiagnostic {
+  readonly type: 'worktree_cleanup_failed';
+  readonly epicId: string;
+  readonly nodeId: string;
+  readonly runId: string;
+  readonly leaseId: string;
+  readonly worktreeId: string;
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+  readonly error: string;
+}
+
+const worktreeLaunchFailureDiagnostics = new WeakMap<object, WorktreeLaunchFailureDiagnostic>();
+
+/** 读取附着在原始启动错误上的结构化工作树诊断，不改变错误身份或消息。 */
+export function getWorktreeLaunchFailureDiagnostic(error: unknown): WorktreeLaunchFailureDiagnostic | null {
+  if ((typeof error !== 'object' || error === null) && typeof error !== 'function') return null;
+  return worktreeLaunchFailureDiagnostics.get(error) ?? null;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function summarizeError(error: unknown): string {
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.length > 500 ? `${message.slice(0, 497)}...` : message;
+  } catch {
+    // 错误对象自身序列化失败时仍须保留原始启动错误。
+    return '未知错误';
+  }
+}
+
+// 同进程所有 Dispatcher 共享的工作树互斥锁：从复用检查、创建到 attempt 落库
+// 必须作为一段临界区，回滚清理才能在锁内再次确认没有活跃 attempt 后删除。
+const worktreeOperationTails = new Map<string, Promise<void>>();
+
+function acquireWorktreeOperationLock(repoRoot: string, worktreeId: string): Promise<() => void> {
+  // 与 GitWorktreeManager 的租约身份一致：符号链接入口与物理仓库必须共享同一把锁。
+  const key = `${resolveCanonicalWorkspaceRoot(repoRoot)}\0${worktreeId}`;
+  const previous = worktreeOperationTails.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolveRelease => {
+    release = resolveRelease;
+  });
+  const tail = previous.then(() => current);
+  worktreeOperationTails.set(key, tail);
+  return previous.then(() => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      release();
+      void tail.then(() => {
+        if (worktreeOperationTails.get(key) === tail) worktreeOperationTails.delete(key);
+      });
+    };
+  });
+}
+
+function isMissingGitHeadError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { code?: unknown }).code;
+    if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES' || code === 'EPERM') return false;
+    if ((error as { killed?: unknown }).killed === true) return false;
+    const signal = (error as { signal?: unknown }).signal;
+    if (signal === 'SIGTERM' || signal === 'SIGKILL') return false;
+  }
+  const detail = summarizeError(error);
+  return /fatal:\s*(not a git repository|needed a single revision|ambiguous argument ['"]HEAD['"]|bad revision ['"]HEAD['"]|invalid object name ['"]HEAD['"])|unknown revision ['"]HEAD['"]/i
+    .test(detail);
 }
 
 interface DshSessionControllerCreateLike {
@@ -741,6 +832,112 @@ export class EpicDispatcher {
     return all;
   }
 
+  /** 重启恢复时以持久化运行记录识别仍有效的工作树租约，避免回滚清理误删活跃成果。 */
+  private hasActiveWorktreeAttempt(epicId: string, worktreeId: string, exceptRunId?: string): boolean {
+    try {
+      const epic = this.epics.getEpic(epicId);
+      return epic?.nodes.some(node =>
+        (node.attempts ?? []).some(attempt =>
+          attempt.status === 'running'
+          && attempt.worktreeId === worktreeId
+          && attempt.runId !== exceptRunId,
+        ),
+      ) ?? false;
+    } catch {
+      // 活跃租约状态读取失败时按受保护处理，宁可残留也不误删。
+      return true;
+    }
+  }
+
+  /**
+   * 在共享工作树锁内复查持久化租约：同一 ID 或路径被其他活跃 attempt 复用时保护现场。
+   * 读取失败同样返回保护原因，宁可保留工作树也不误合入或误删新派发成果。
+   */
+  private getActiveWorktreeAttemptProtectionReason(
+    input: { worktreeId: string; worktreePath: string },
+    exceptRunId?: string,
+  ): string | undefined {
+    try {
+      const canonicalWorktreePath = resolveCanonicalWorkspaceRoot(input.worktreePath);
+      const activeAttempt = this.epics.listEpics()
+        .flatMap(epic => epic.nodes.flatMap(node => node.attempts ?? []))
+        .find(attempt =>
+          attempt.status === 'running'
+          && attempt.runId !== exceptRunId
+          && (
+            attempt.worktreeId === input.worktreeId
+            || (Boolean(attempt.worktreePath)
+              && resolveCanonicalWorkspaceRoot(attempt.worktreePath!) === canonicalWorktreePath)
+          ),
+        );
+      return activeAttempt
+        ? `同一工作树已被活跃 attempt ${activeAttempt.runId} 复用`
+        : undefined;
+    } catch {
+      return '活跃租约状态读取失败，按保守策略保留工作树';
+    }
+  }
+
+  /** 仅追加失败审计记录，绝不通过 attempt 启动流程改写节点会话、工作区或活跃租约。 */
+  private persistWorktreeLaunchFailureDiagnostic(
+    epic: EpicRecord,
+    node: EpicDagNode,
+    diagnostic: WorktreeLaunchFailureDiagnostic,
+  ): { runId?: string; persistenceError?: string } {
+    try {
+      const run = this.epics.recordNodeLaunchFailure(epic.id, node.id, {
+        repoRoot: diagnostic.repoRoot,
+        worktreeId: diagnostic.worktreeId,
+        worktreePath: diagnostic.worktreePath,
+        summary: JSON.stringify(diagnostic),
+      });
+      return { runId: run.runId };
+    } catch (error) {
+      return { persistenceError: summarizeError(error) };
+    }
+  }
+
+  /**
+   * 调用方必须已持有同一工作树互斥锁；活跃租约检查与删除不得拆到锁外。
+   * 返回可并入 attempt.summary 的故障摘要，绝不覆盖合入或取消主结果。
+   */
+  private async removeWorktreeAfterSettlementLocked(input: {
+    epicId: string;
+    nodeId: string;
+    runId: string;
+    repoRoot: string;
+    worktreeId: string;
+    worktreePath: string;
+  }): Promise<string | undefined> {
+    const protectionReason = this.getActiveWorktreeAttemptProtectionReason(input, input.runId);
+    if (protectionReason) {
+      return `工作树清理跳过: ${protectionReason}`;
+    }
+    try {
+      await this.worktreeManager.removeWorktree(input.repoRoot, input.worktreeId, { deleteBranch: true });
+      return undefined;
+    } catch (error) {
+      const diagnostic: WorktreeCleanupFailureDiagnostic = {
+        type: 'worktree_cleanup_failed',
+        epicId: input.epicId,
+        nodeId: input.nodeId,
+        runId: input.runId,
+        leaseId: input.worktreeId,
+        worktreeId: input.worktreeId,
+        repoRoot: input.repoRoot,
+        worktreePath: input.worktreePath,
+        error: summarizeError(error),
+      };
+      try {
+        console.error('[roles-epic] 工作树清理失败', diagnostic);
+      } catch {
+        // 诊断日志故障不得覆盖已经完成的合入或取消结果。
+      }
+      this.emitEvent(diagnostic);
+      return `工作树清理失败: ${diagnostic.error}`;
+    }
+  }
+
   getWorktreeManager(): GitWorktreeManager {
     return this.worktreeManager;
   }
@@ -855,7 +1052,7 @@ export class EpicDispatcher {
     epicId: string,
     opts: { workspaceRoot?: string; isolationMode?: EpicIsolationMode; signal?: AbortSignal } = {},
   ): Promise<DispatchRunnableResult> {
-    const epic = this.epics.getEpic(epicId);
+    let epic = this.epics.getEpic(epicId);
     if (!epic) throw new Error(`Epic not found: ${epicId}`);
     if (epic.mode !== 'execute' || epic.status === 'awaiting_confirm' || epic.status === 'draft') {
       return { status: 'awaiting_confirm', epicId, launched: [] };
@@ -930,31 +1127,43 @@ export class EpicDispatcher {
       };
     }
 
-    // 当 Epic 尚未持久记录 baseCommitOid 时，在首个节点启动前持久化当时 HEAD 到 SQLite（仅对 git rev-parse 捕获异常，不吞 SQLite 写入失败）。
-    if (!epic.baseCommitOid?.trim()) {
-      const baseRoot = resolveCanonicalWorkspaceRoot(reserved[0]!.baseWorkspaceRoot);
-      let oid = '';
-      try {
-        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-          cwd: baseRoot,
-          timeout: 3000,
-          maxBuffer: 16 * 1024,
-          ...(opts.signal ? { signal: opts.signal } : {}),
-        });
-        oid = stdout.trim();
-      } catch {
-        // 非 Git 仓库或尚无 HEAD 提交时保留为空（默认回退 HEAD）。
-      }
-      if (oid) {
+    // 即使内存快照没有 OID，也必须先重读 DB：另一并发调用方可能已经写入权威基准。
+    try {
+      opts.signal?.throwIfAborted();
+      epic = this.epics.getEpic(epic.id) ?? epic;
+      if (!epic.baseCommitOid?.trim()) {
+        const baseRoot = resolveCanonicalWorkspaceRoot(reserved[0]!.baseWorkspaceRoot);
+        let oid = '';
         try {
-          this.epics.setBaseCommitOidIfUnset(epic.id, oid);
-        } catch (err) {
-          for (const item of reserved) {
-            this.claimedNodeKeys.delete(item.claimKey);
+          const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', 'HEAD'], {
+            cwd: baseRoot,
+            timeout: 3000,
+            maxBuffer: 16 * 1024,
+            env: { ...process.env, LC_ALL: 'C' },
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          });
+          oid = stdout.trim();
+          if (!oid) throw new Error('git rev-parse HEAD 返回空 OID');
+        } catch (error) {
+          if (opts.signal?.aborted || isAbortError(error)) throw error;
+          // 必须先分类：ENOENT/超时/权限等基础设施失败即使并发方已写入 DB OID，
+          // 也绝不能被数据库中的已有值掩盖后继续派发。
+          if (!isMissingGitHeadError(error)) throw error;
+          // 仅“非 Git 仓库/尚无 HEAD”允许重读 DB，覆盖等待 git 期间另一调用方已提交 OID 的竞态。
+          epic = this.epics.getEpic(epic.id) ?? epic;
+        }
+        if (!epic.baseCommitOid?.trim() && oid) {
+          const authoritativeOid = this.epics.setBaseCommitOidIfUnset(epic.id, oid);
+          if (authoritativeOid) {
+            epic = { ...epic, baseCommitOid: authoritativeOid };
           }
-          throw err;
         }
       }
+    } catch (error) {
+      for (const item of reserved) {
+        this.claimedNodeKeys.delete(item.claimKey);
+      }
+      throw error;
     }
 
     const launched: DispatchRunnableResult['launched'] = [];
@@ -969,13 +1178,24 @@ export class EpicDispatcher {
       let allocatedWorktreePath: string | undefined;
       let allocatedBranchName: string | undefined;
       let worktreePreexisted = false;
+      let releaseWorktreeLock: (() => void) | undefined;
 
       try {
         if (effectiveIsolation === 'worktree') {
           const wtId = `${epic.id.slice(0, 8)}-${node.id}`;
-          worktreePreexisted = this.worktreeManager.getLease(wtId, baseWorkspaceRoot) !== null;
+          releaseWorktreeLock = await acquireWorktreeOperationLock(baseWorkspaceRoot, wtId);
+          // 等待锁期间另一调度器可能已落库权威 OID；加锁后必须重读，
+          // 确保 ensureWorktree 的 baseRef 与随后构建请求都不回退到陈旧内存快照/当前 HEAD。
+          epic = this.epics.getEpic(epic.id) ?? epic;
+          const worktreesRoot = resolve(baseWorkspaceRoot, '.workbench', 'local', 'worktrees');
+          const managedWorktreePath = resolve(worktreesRoot, wtId);
+          // 重启后租约 Map 虽为空，但已存在的受管工作树仍可能保有活跃成果，必须先按磁盘现场保护。
+          worktreePreexisted = this.worktreeManager.getLease(wtId, baseWorkspaceRoot) !== null
+            || (managedWorktreePath.startsWith(worktreesRoot + sep) && existsSync(managedWorktreePath));
           try {
-            const lease = await this.worktreeManager.ensureWorktree(baseWorkspaceRoot, wtId);
+            const lease = await this.worktreeManager.ensureWorktree(baseWorkspaceRoot, wtId, {
+              ...(epic.baseCommitOid?.trim() ? { baseRef: epic.baseCommitOid.trim() } : {}),
+            });
             allocatedWorktreeId = wtId;
             workspaceRoot = lease.worktreePath;
             lineRef = lease.branchName;
@@ -1010,8 +1230,53 @@ export class EpicDispatcher {
             opts.signal,
           );
         } catch (launchError) {
-          if (allocatedWorktreeId && !worktreePreexisted) {
-            await this.worktreeManager.removeWorktree(baseWorkspaceRoot, allocatedWorktreeId, { deleteBranch: true }).catch(() => {});
+          if (allocatedWorktreeId && allocatedWorktreePath) {
+            const protectedWorktree = worktreePreexisted || this.hasActiveWorktreeAttempt(epic.id, allocatedWorktreeId);
+            let cleanupStatus: WorktreeLaunchFailureDiagnostic['cleanupStatus'] = 'skipped_protected';
+            let cleanupErrorSummary: string | undefined;
+            if (!protectedWorktree) {
+              try {
+                await this.worktreeManager.removeWorktree(baseWorkspaceRoot, allocatedWorktreeId, { deleteBranch: true });
+                cleanupStatus = 'succeeded';
+              } catch (cleanupError) {
+                cleanupStatus = 'failed';
+                cleanupErrorSummary = summarizeError(cleanupError);
+              }
+            }
+            const baseDiagnostic: WorktreeLaunchFailureDiagnostic = {
+              type: 'worker_launch_failed',
+              epicId: epic.id,
+              nodeId: node.id,
+              leaseId: allocatedWorktreeId,
+              worktreeId: allocatedWorktreeId,
+              repoRoot: baseWorkspaceRoot,
+              worktreePath: allocatedWorktreePath,
+              cleanupStatus,
+              ...(cleanupErrorSummary !== undefined ? { cleanupError: cleanupErrorSummary } : {}),
+            };
+            const persisted = this.persistWorktreeLaunchFailureDiagnostic(epic, node, baseDiagnostic);
+            const diagnostic: WorktreeLaunchFailureDiagnostic = {
+              ...baseDiagnostic,
+              ...(persisted.persistenceError !== undefined ? { persistenceError: persisted.persistenceError } : {}),
+            };
+            if ((typeof launchError === 'object' && launchError !== null) || typeof launchError === 'function') {
+              worktreeLaunchFailureDiagnostics.set(launchError, diagnostic);
+            }
+            try {
+              console.error('[roles-epic] Worker 启动失败', diagnostic);
+            } catch {
+              // 诊断日志故障不得覆盖原始启动错误。
+            }
+            this.emitEvent({
+              type: 'worker_launch_failed',
+              epicId: epic.id,
+              nodeId: node.id,
+              ...(persisted.runId !== undefined ? { runId: persisted.runId } : {}),
+              diagnostic,
+            });
+          }
+          for (const reservedItem of reserved) {
+            this.claimedNodeKeys.delete(reservedItem.claimKey);
           }
           throw launchError;
         }
@@ -1040,6 +1305,9 @@ export class EpicDispatcher {
             worktreePath: allocatedWorktreePath,
           });
         }
+        // attempt 已落库后其他调度器才能复用；清理方会在同一锁内看到该活跃记录。
+        releaseWorktreeLock?.();
+        releaseWorktreeLock = undefined;
 
         launched.push({
           nodeId: node.id,
@@ -1080,6 +1348,7 @@ export class EpicDispatcher {
             .catch(() => undefined);
         }
       } finally {
+        releaseWorktreeLock?.();
         this.claimedNodeKeys.delete(claimKey);
       }
     }
@@ -1205,83 +1474,109 @@ export class EpicDispatcher {
         : undefined;
 
     let mergeSummaryNote: string | undefined;
+    let worktreeCleanupSummary: string | undefined;
     let effectiveOutcome: EpicNodeRunOutcome = input.outcome;
     let pendingMergeCollision: OverlayCollisionEvent | null = null;
     if (binding) {
-      const worktreeLineRef = `wb/${binding.worktreeId}`;
-      if (input.outcome === 'passed') {
-        if (existsSync(binding.worktreePath)) {
-          const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
-          if (mergeRes.status === 'merged') {
-            await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
-            this.worktreeBindingsByRun.delete(runId);
-            // 合入成功后清理对应 `wb/` 覆盖层并触发行级对账，避免残留已合入分支的覆盖状态。
-            try {
-              this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
-            } catch {
-              // 覆盖层清理异常不回滚已合入的主干提交。
-            }
-            if (typeof this.overlayService?.reconcile === 'function') {
-              await this.overlayService
-                .reconcile(binding.repoRoot, { lineRef: worktreeLineRef, trigger: 'line_merged' }, input.signal)
-                .catch(() => undefined);
-            }
-          } else {
-            // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
+      // 合入、活跃 attempt 复查与成功后的清理必须共享同一工作树锁，
+      // 防止并发调度器在合入完成与删除之间复用同一工作树。
+      const releaseSettlementLock = await acquireWorktreeOperationLock(binding.repoRoot, binding.worktreeId);
+      try {
+          const worktreeLineRef = `wb/${binding.worktreeId}`;
+        if (input.outcome === 'passed') {
+          const protectionReason = this.getActiveWorktreeAttemptProtectionReason(binding, runId);
+          if (protectionReason) {
+            // 复用派发可能先在锁内落库新活跃 attempt；旧结算随后获锁时必须让出工作树。
             effectiveOutcome = 'escalated';
-            mergeSummaryNote = `worktree merge ${mergeRes.status}: ${mergeRes.reason ?? mergeRes.conflictingPaths?.join(', ') ?? 'conflict'}`;
-            if (mergeRes.status === 'conflict' || (mergeRes.conflictingPaths && mergeRes.conflictingPaths.length > 0)) {
-              const conflictTargets =
-                mergeRes.conflictingPaths && mergeRes.conflictingPaths.length > 0
-                  ? mergeRes.conflictingPaths
-                  : [worktreeLineRef];
-              pendingMergeCollision = {
-                type: 'overlay_collision',
+            mergeSummaryNote = `工作树合入跳过: ${protectionReason}`;
+          } else if (existsSync(binding.worktreePath)) {
+            const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
+            if (mergeRes.status === 'merged') {
+              worktreeCleanupSummary = await this.removeWorktreeAfterSettlementLocked({
                 epicId,
-                trigger: 'worktree_merge_conflict',
-                affectedNodeIds: [nodeId],
-                collisions: conflictTargets.map(target => ({
-                  kind: 'boundary_file_conflict' as const,
-                  lineRefs: [worktreeLineRef],
-                  nodeIds: [nodeId],
-                  target,
-                  reason: mergeRes.reason ?? `worktree merge conflict on ${target}`,
-                })),
-                detectedAt: new Date().toISOString(),
-              };
+                nodeId,
+                runId,
+                repoRoot: binding.repoRoot,
+                worktreeId: binding.worktreeId,
+                worktreePath: binding.worktreePath,
+              });
+              this.worktreeBindingsByRun.delete(runId);
+              // 合入成功后清理对应 `wb/` 覆盖层并触发行级对账，避免残留已合入分支的覆盖状态。
+              try {
+                this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
+              } catch {
+                // 覆盖层清理异常不回滚已合入的主干提交。
+              }
+              if (typeof this.overlayService?.reconcile === 'function') {
+                await this.overlayService
+                  .reconcile(binding.repoRoot, { lineRef: worktreeLineRef, trigger: 'line_merged' }, input.signal)
+                  .catch(() => undefined);
+              }
+            } else {
+              // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
+              effectiveOutcome = 'escalated';
+              mergeSummaryNote = `worktree merge ${mergeRes.status}: ${mergeRes.reason ?? mergeRes.conflictingPaths?.join(', ') ?? 'conflict'}`;
+              if (mergeRes.status === 'conflict' || (mergeRes.conflictingPaths && mergeRes.conflictingPaths.length > 0)) {
+                const conflictTargets =
+                  mergeRes.conflictingPaths && mergeRes.conflictingPaths.length > 0
+                    ? mergeRes.conflictingPaths
+                    : [worktreeLineRef];
+                pendingMergeCollision = {
+                  type: 'overlay_collision',
+                  epicId,
+                  trigger: 'worktree_merge_conflict',
+                  affectedNodeIds: [nodeId],
+                  collisions: conflictTargets.map(target => ({
+                    kind: 'boundary_file_conflict' as const,
+                    lineRefs: [worktreeLineRef],
+                    nodeIds: [nodeId],
+                    target,
+                    reason: mergeRes.reason ?? `worktree merge conflict on ${target}`,
+                  })),
+                  detectedAt: new Date().toISOString(),
+                };
+              }
             }
-          }
-        } else {
-          // 工作树目录缺失时必须核验对应分支是否已合入或已不存在，严禁静默标记为 done。
-          const branchStatus = await this.worktreeManager.isBranchMergedOrAbsent(binding.repoRoot, binding.worktreeId);
-          if (!branchStatus.mergedOrAbsent) {
-            effectiveOutcome = 'escalated';
-            mergeSummaryNote = branchStatus.reason
-              ? `工作树缺失且分支尚未合入主干（${branchStatus.reason}）`
-              : '工作树缺失且分支尚未合入主干';
           } else {
-            this.worktreeBindingsByRun.delete(runId);
-            try {
-              this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
-            } catch {
-              // 忽略缺失工作树分支已合入时的覆盖层清理异常。
+            // 工作树目录缺失时必须核验对应分支是否已合入或已不存在，严禁静默标记为 done。
+            const branchStatus = await this.worktreeManager.isBranchMergedOrAbsent(binding.repoRoot, binding.worktreeId);
+            if (!branchStatus.mergedOrAbsent) {
+              effectiveOutcome = 'escalated';
+              mergeSummaryNote = branchStatus.reason
+                ? `工作树缺失且分支尚未合入主干（${branchStatus.reason}）`
+                : '工作树缺失且分支尚未合入主干';
+            } else {
+              this.worktreeBindingsByRun.delete(runId);
+              try {
+                this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
+              } catch {
+                // 忽略缺失工作树分支已合入时的覆盖层清理异常。
+              }
             }
           }
+        } else if (input.outcome === 'cancelled') {
+          worktreeCleanupSummary = await this.removeWorktreeAfterSettlementLocked({
+            epicId,
+            nodeId,
+            runId,
+            repoRoot: binding.repoRoot,
+            worktreeId: binding.worktreeId,
+            worktreePath: binding.worktreePath,
+          });
+          this.worktreeBindingsByRun.delete(runId);
+          try {
+            this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
+          } catch {
+            // 忽略节点取消时的覆盖层清理异常。
+          }
         }
-      } else if (input.outcome === 'cancelled') {
-        await this.worktreeManager.removeWorktree(binding.repoRoot, binding.worktreeId, { deleteBranch: true }).catch(() => {});
-        this.worktreeBindingsByRun.delete(runId);
-        try {
-          this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
-        } catch {
-          // 忽略节点取消时的覆盖层清理异常。
-        }
+      } finally {
+        releaseSettlementLock();
       }
     }
 
-    const summary = mergeSummaryNote
-      ? [input.summary, mergeSummaryNote].filter(Boolean).join('\n')
-      : input.summary;
+    const summaryParts = [input.summary, mergeSummaryNote, worktreeCleanupSummary].filter(Boolean);
+    const summary = summaryParts.length > 0 ? summaryParts.join('\n') : undefined;
 
     const updated = this.epics.recordNodeAttemptFinish(epicId, nodeId, runId, {
       outcome: effectiveOutcome,
