@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { compareUtf8 } from './note-helpers.js';
 import type { LoadedArchitectureCatalog, SharedContractNoteRecord, VerifyState } from './service-types.js';
 
 export type RoleKind = 'secretary' | 'advisor' | 'scribe' | 'reviewer' | 'worker';
@@ -105,6 +106,22 @@ export interface NoteDigestProjectionRow {
   readonly verifyState: VerifyState;
 }
 
+export type BuiltinSliceKind = 'architecture_summary' | 'stale_knowledge' | 'notes_digest' | 'shared_contracts';
+/** architecture_summary 必须走磁盘目录加载器；仅其余切片允许 SQLite 窗口投影。 */
+export type IncrementalBuiltinSliceKind = Exclude<BuiltinSliceKind, 'architecture_summary'>;
+
+/** 增量后端返回的当前窗口；隐藏异常数不包含窗口最后一条，由投影层按码元偏移补齐。 */
+export interface BuiltinSlicePage {
+  readonly status: 'ready' | 'empty' | 'stale' | 'unavailable';
+  readonly sourceId: string;
+  readonly sourceVersion: string;
+  readonly items: readonly KnowledgeMemoryItem[];
+  readonly totalItems: number;
+  readonly hiddenAnomalyCount: number;
+  readonly extraAnomalies: readonly string[];
+  readonly reason?: string;
+}
+
 export interface ContextProjectionBackend {
   readonly defaultLineRef: string;
   loadArchitectureForProjection(workspaceRoot: string, lineRef: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog>;
@@ -113,6 +130,10 @@ export interface ContextProjectionBackend {
   /** 可选读取当前作用域下对非 Reviewer 可见的共享契约笔记切片。 */
   listSharedContractsForProjection?(repoKey: string, lineRef: string, query?: string): readonly SharedContractNoteRecord[];
   listKnowledgeSources(): readonly KnowledgeMemorySource[];
+  /** 可选轻量作用域版本；续页先校验它，避免变化后仍查询当前页窗口与异常统计。 */
+  loadBuiltinSliceRevision?(repoKey: string, lineRef: string, slice: IncrementalBuiltinSliceKind): string;
+  /** 可选同步增量能力；旧后端省略时继续使用原有全量接口，保持向后兼容。 */
+  loadBuiltinSlicePage?(repoKey: string, lineRef: string, slice: IncrementalBuiltinSliceKind, query: string | undefined, itemIndex: number, charOffset: number, budgetBytes?: number): BuiltinSlicePage;
 }
 
 export const MAX_CONTEXT_PROJECTION_BYTES = 65_536;
@@ -219,7 +240,7 @@ export function sliceUtf8ByCodePoints(
   };
 }
 
-function formatRenderedItem(item: KnowledgeMemoryItem): string {
+export function formatKnowledgeMemoryItem(item: KnowledgeMemoryItem): string {
   const pathPart = item.path ? ` (${item.path})` : '';
   const anomalyTag = item.anomaly ? '[异常] ' : '';
   const body = item.summary.trim();
@@ -272,7 +293,7 @@ function appendItemsWithinBudget(
   let stoppedByBudget = false;
 
   while (itemIndex < items.length && remaining > 0) {
-    const formatted = formatRenderedItem(items[itemIndex]!);
+    const formatted = formatKnowledgeMemoryItem(items[itemIndex]!);
     if (charOffset >= formatted.length) {
       itemIndex += 1;
       charOffset = 0;
@@ -429,7 +450,7 @@ async function loadBuiltinSlice(
 
   if (req.slice === 'stale_knowledge') {
     const rows = [...backend.listStaleKnowledgeForProjection(binding.repoKey, lineRef)]
-      .sort((a, b) => a.path.localeCompare(b.path));
+      .sort((a, b) => compareUtf8(a.path, b.path));
     if (rows.length === 0) {
       return {
         status: 'empty',
@@ -468,7 +489,7 @@ async function loadBuiltinSlice(
       };
     }
     const contracts = [...backend.listSharedContractsForProjection(binding.repoKey, lineRef, req.query)]
-      .sort((a, b) => a.contractId.localeCompare(b.contractId) || a.lineRef.localeCompare(b.lineRef));
+      .sort((a, b) => compareUtf8(a.contractId, b.contractId) || compareUtf8(a.lineRef, b.lineRef));
     if (contracts.length === 0) {
       return {
         status: 'empty',
@@ -500,7 +521,7 @@ async function loadBuiltinSlice(
 
   // notes_digest
   const rows = [...backend.listNotesForProjection(binding.repoKey, lineRef, req.query)]
-    .sort((a, b) => a.path.localeCompare(b.path));
+    .sort((a, b) => compareUtf8(a.path, b.path));
   if (rows.length === 0) {
     return {
       status: 'empty',
@@ -611,6 +632,77 @@ export function createWorkbenchContextProvider(
         || req.slice === 'notes_digest'
         || req.slice === 'shared_contracts'
       ) {
+        // architecture_summary 必须复用磁盘目录加载器，才能与旧路径在冲突/解析异常/空目录上完全等价。
+        const incrementalSlice = req.slice;
+        if (backend.loadBuiltinSlicePage && incrementalSlice !== 'architecture_summary') {
+          // 权限门禁已先于本分支执行；续页先做轻量版本校验，变化时不读取当前页窗口与异常统计。
+          let itemIndex = parsedCursor?.itemIndex ?? 0;
+          const charOffset = parsedCursor?.charOffset ?? 0;
+          if (parsedCursor && backend.loadBuiltinSliceRevision) {
+            const sourceId = `builtin:${req.slice}`;
+            const currentVersion = backend.loadBuiltinSliceRevision(frozenBinding.repoKey, resolvedLineRef, incrementalSlice);
+            if (parsedCursor.sourceVersions[sourceId] !== currentVersion) {
+              return { slice: req.slice, availability: 'stale', text: '', byteLength: 0, sourceVersion: currentVersion, truncated: false, reason: 'scope revision changed before cursor continuation' };
+            }
+          }
+          let page = backend.loadBuiltinSlicePage(frozenBinding.repoKey, resolvedLineRef, incrementalSlice, normalizedQuery || undefined, itemIndex, charOffset, budgetBytes);
+          if (parsedCursor && parsedCursor.sourceVersions[page.sourceId] !== page.sourceVersion) {
+            return { slice: req.slice, availability: 'stale', text: '', byteLength: 0, sourceVersion: page.sourceVersion, truncated: false, reason: 'scope revision changed before cursor continuation' };
+          }
+          if (page.status !== 'ready') {
+            return { slice: req.slice, availability: page.status, text: '', byteLength: 0, sourceVersion: page.sourceVersion, truncated: false, ...(page.reason ? { reason: page.reason } : {}) };
+          }
+          if (itemIndex >= page.totalItems) {
+            return { slice: req.slice, availability: 'stale', text: '', byteLength: 0, sourceVersion: page.sourceVersion, truncated: false, reason: 'cursor offset exceeded available items' };
+          }
+          let out = '';
+          let remaining = budgetBytes;
+          let nextItemIndex = itemIndex;
+          let nextCharOffset = charOffset;
+          let stoppedByBudget = false;
+          let hiddenAnomalyCount = 0;
+          const extraAnomalies = [...page.extraAnomalies];
+          // 每个 SQL 窗口仍有 <=128 行上限；未耗尽预算时继续取下一窗口，
+          // 避免 129 条短记录在单页被 128 行窗口提前截断（包括条间换行）。
+          while (!stoppedByBudget && remaining > 0 && nextItemIndex < page.totalItems) {
+            signal?.throwIfAborted();
+            const appendRes = appendItemsWithinBudget(page.items, 0, nextCharOffset, out, remaining);
+            if (appendRes.tooSmallForFirstChar) {
+              return { slice: req.slice, availability: 'unavailable', text: '', byteLength: 0, sourceVersion: page.sourceVersion, truncated: false, reason: 'maxBytes too small for next Unicode code point' };
+            }
+            out = appendRes.out;
+            remaining = appendRes.remaining;
+            nextItemIndex = itemIndex + appendRes.itemIndex;
+            nextCharOffset = appendRes.charOffset;
+            stoppedByBudget = appendRes.stoppedByBudget;
+            const windowEnd = itemIndex + page.items.length;
+            hiddenAnomalyCount = page.hiddenAnomalyCount + page.items.slice(appendRes.itemIndex).filter(i => i.anomaly).length;
+            if (!stoppedByBudget && remaining > 0 && windowEnd < page.totalItems) {
+              const nextPage = backend.loadBuiltinSlicePage!(frozenBinding.repoKey, resolvedLineRef, incrementalSlice, normalizedQuery || undefined, windowEnd, 0, remaining);
+              if (nextPage.sourceVersion !== page.sourceVersion) {
+                return { slice: req.slice, availability: 'stale', text: '', byteLength: 0, sourceVersion: nextPage.sourceVersion, truncated: false, reason: 'scope revision changed during window continuation' };
+              }
+              if (nextPage.status !== 'ready') {
+                return { slice: req.slice, availability: nextPage.status, text: '', byteLength: 0, sourceVersion: nextPage.sourceVersion, truncated: false, ...(nextPage.reason ? { reason: nextPage.reason } : {}) };
+              }
+              if (nextPage.items.length === 0 || nextItemIndex !== windowEnd || nextCharOffset !== 0) {
+                return { slice: req.slice, availability: 'stale', text: '', byteLength: 0, sourceVersion: nextPage.sourceVersion, truncated: false, reason: 'invalid incremental window continuation' };
+              }
+              extraAnomalies.push(...nextPage.extraAnomalies);
+              page = nextPage;
+              itemIndex = windowEnd;
+            }
+          }
+          const hasMore = nextItemIndex < page.totalItems;
+          if (!hasMore) hiddenAnomalyCount = 0;
+          const anomalySummary = buildAnomalySummary(hasMore ? page.totalItems - nextItemIndex : 0, hiddenAnomalyCount, extraAnomalies);
+          return {
+            slice: req.slice, availability: 'ready', text: out, byteLength: Buffer.byteLength(out, 'utf8'),
+            sourceVersion: page.sourceVersion, truncated: hasMore, totalItems: page.totalItems,
+            ...(hasMore ? { nextCursor: encodeCursor({ v: 1, repoKey: frozenBinding.repoKey, lineRef: resolvedLineRef, slice: req.slice, query: normalizedQuery, sourceIndex: 0, itemIndex: nextItemIndex, charOffset: nextCharOffset, sourceVersions: { [page.sourceId]: page.sourceVersion } }) } : {}),
+            ...(anomalySummary ? { hiddenAnomalySummary: anomalySummary } : {}),
+          };
+        }
         const builtin = await loadBuiltinSlice(backend, frozenBinding, resolvedLineRef, req, signal);
         if (parsedCursor) {
           const prevVer = parsedCursor.sourceVersions[builtin.sourceId];

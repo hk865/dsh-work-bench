@@ -1,210 +1,187 @@
-/**
- * `@dsh-workbench/workbench-graph` 混合记忆检索适配器：
- * 1. 基于 SQLite FTS5 (`workbench_notes_fts` + `workbench_knowledge_files`) 构建只读内置记忆源；
- * 2. 支持将内置 FTS 源与外部向量/语义检索适配器通过 Reciprocal Rank Fusion (RRF) 融合重排；
- * 3. 严格延续 Reviewer 双重白名单隔离红线，禁止向 Reviewer 泄露任何记忆假设。
- */
+/** 内置 SQLite 记忆检索：常规/空查询 SQL 分页，短词有界游标扫描，真实 FTS 故障直接传播。 */
 import { createHash } from 'node:crypto';
-import type {
-  KnowledgeMemoryItem,
-  KnowledgeMemoryQueryRequest,
-  KnowledgeMemoryQueryResult,
-  KnowledgeMemorySource,
-  RoleKind,
-} from './context-projection.js';
-import { compareAscii, hasDecodeError, parseMetaJson } from './note-helpers.js';
+import type { KnowledgeMemoryItem, KnowledgeMemoryQueryRequest, KnowledgeMemoryQueryResult, KnowledgeMemorySource, RoleKind } from './context-projection.js';
+import { compareAscii, hasDecodeError, parseMetaJson, unicodeCaseFold, unicodeFtsRequiresExactScan } from './note-helpers.js';
 import type { WorkbenchSqlStore } from './schema.js';
+import { ensureSqliteScopeHash, inSqliteReadSnapshot } from './sqlite-hash.js';
 import type { VerifyState } from './service-types.js';
 
 export const BUILTIN_FTS_MEMORY_SOURCE_ID = 'builtin:fts_notes_memory';
 export const DEFAULT_RRF_K = 60;
 const NON_REVIEWER_ROLES: readonly RoleKind[] = ['secretary', 'advisor', 'scribe', 'worker'];
+const SCAN_CHUNK_SIZE = 128;
 
-export interface BuiltinFtsMemorySourceOptions {
-  readonly id?: string;
-  readonly slice?: 'project_memory' | 'domain_knowledge';
-  readonly defaultLimit?: number;
-}
-
-export interface HybridRrfMemorySourceOptions {
-  readonly id?: string;
-  readonly slice?: 'project_memory' | 'domain_knowledge';
-  readonly rrfK?: number;
-  readonly weights?: Readonly<Record<string, number>>;
-  readonly defaultLimit?: number;
-}
+export interface BuiltinFtsMemorySourceOptions { readonly id?: string; readonly slice?: 'project_memory' | 'domain_knowledge'; readonly defaultLimit?: number; }
+export interface HybridRrfMemorySourceOptions { readonly id?: string; readonly slice?: 'project_memory' | 'domain_knowledge'; readonly rrfK?: number; readonly weights?: Readonly<Record<string, number>>; readonly defaultLimit?: number; }
 
 interface JoinedNoteRow {
-  path: string;
-  blob_sha: string;
-  verify_state: VerifyState;
-  updated_at: string;
-  entity_id: string | null;
-  meta_json: string;
-  note_id: string | null;
-  topic: string | null;
-  conclusion: string | null;
-  body: string | null;
-  rank_score?: number;
+  path: string; blob_sha: string; verify_state: VerifyState; updated_at: string;
+  entity_id: string | null; meta_json: string; note_id: string | null;
+  topic: string | null; conclusion: string | null; body?: string | null; anchor?: string | null; priority_rank?: number;
 }
+interface ScanCursor { offset: number; priority: number; updatedAt: string; path: string; version: string; query: string; repoKey: string; lineRef: string }
+interface OffsetCursor { offset: number; version: string; query: string; repoKey: string; lineRef: string }
 
-function hashSourceVersion(parts: readonly string[]): string {
-  return createHash('sha256').update(parts.join('\0'), 'utf8').digest('hex').slice(0, 16);
-}
-
+function hashSourceVersion(parts: readonly string[]): string { return createHash('sha256').update(parts.join('\0'), 'utf8').digest('hex').slice(0, 16); }
 function parseOffsetCursor(raw: string | undefined): number {
   if (!raw || !/^\d+$/.test(raw.trim())) return 0;
-  const n = Number.parseInt(raw.trim(), 10);
-  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  const n = Number.parseInt(raw.trim(), 10); return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
-
-/** 构造安全的 FTS5 trigram MATCH 查询串；若所有词元均不足 3 字符则回退为空（交由子串扫表处理）。 */
-function buildTrigramFtsQuery(rawQuery: string): string | null {
-  const tokens = rawQuery
-    .trim()
-    .split(/\s+/)
-    .map(t => t.trim())
-    .filter(t => [...t].length >= 3);
-  if (tokens.length === 0) return null;
-  return tokens.map(t => `"${t.replace(/"/g, '""')}"`).join(' OR ');
+function encodeOffsetCursor(cursor: OffsetCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
 }
+function parseVersionedOffsetCursor(raw: string | undefined, version: string, query: string, repoKey: string, lineRef: string): number | null {
+  if (raw === undefined) return 0;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<OffsetCursor>;
+    if (typeof parsed.offset === 'number' && Number.isSafeInteger(parsed.offset) && parsed.offset >= 0
+      && parsed.version === version && parsed.query === query && parsed.repoKey === repoKey && parsed.lineRef === lineRef) return parsed.offset;
+  } catch { /* 非法游标按 stale 处理。 */ }
+  return null;
+}
+type MemoryQueryPlan =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'fts'; readonly ftsMatch: string; readonly foldedQuery: string }
+  | { readonly kind: 'exact_scan'; readonly needles: readonly string[]; readonly foldedQuery: string };
 
-function rowToMemoryItem(row: JoinedNoteRow, score?: number): KnowledgeMemoryItem | null {
-  const meta = parseMetaJson(row.meta_json);
-  if (hasDecodeError(meta)) return null;
+/** 显式词元保持 OR 语义；不能安全交给 trigram 的组合序列使用有界精确扫描。 */
+function planMemoryQuery(rawQuery: string): MemoryQueryPlan {
+  if (rawQuery.length === 0) return { kind: 'empty' };
+  const foldedQuery = unicodeCaseFold(rawQuery);
+  if (rawQuery.includes('\0')) return { kind: 'exact_scan', needles: [foldedQuery], foldedQuery };
+  const tokens = rawQuery.split(/\s+/).filter(Boolean);
+  const longTokens = tokens.filter(t => [...t].length >= 3 || [...unicodeCaseFold(t)].length >= 3);
+  if (longTokens.length === 0) return { kind: 'exact_scan', needles: [foldedQuery], foldedQuery };
+  if (longTokens.some(t => unicodeFtsRequiresExactScan(t) || unicodeFtsRequiresExactScan(unicodeCaseFold(t)) || [...t].length < 3)) {
+    return { kind: 'exact_scan', needles: [...new Set(longTokens.map(t => unicodeCaseFold(t)))], foldedQuery };
+  }
+  return { kind: 'fts', ftsMatch: longTokens.map(t => `"${t.replace(/"/g, '""')}"`).join(' OR '), foldedQuery };
+}
+function rowToMemoryItem(row: JoinedNoteRow): KnowledgeMemoryItem | null {
+  const meta = parseMetaJson(row.meta_json); if (hasDecodeError(meta)) return null;
   const noteId = row.note_id || row.entity_id || row.path;
   const topic = row.topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
   const conclusion = row.conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
-  const kind = typeof meta['kind'] === 'string' ? meta['kind'] : '';
-  const prefix = kind === 'reflection' ? '[反思] ' : '';
-  return {
-    id: noteId,
-    title: `${prefix}${topic}`,
-    summary: conclusion,
-    path: row.path,
-    anomaly: row.verify_state === 'needs_verification',
-    ...(score !== undefined && Number.isFinite(score) ? { score } : {}),
-  };
+  return { id: noteId, title: `${meta['kind'] === 'reflection' ? '[反思] ' : ''}${topic}`, summary: conclusion, path: row.path, anomaly: row.verify_state === 'needs_verification' };
+}
+const VALID_META_SQL = `json_valid(kf.meta_json) AND wb_has_decode_error(kf.meta_json) = 0`;
+const PROJECTION_COLUMNS = `kf.path, kf.blob_sha, kf.verify_state, kf.updated_at, kf.entity_id, kf.meta_json, f.note_id, f.topic, f.conclusion`;
+const PRIORITY_SQL = `CASE WHEN json_extract(kf.meta_json,'$.kind')='reflection' THEN 0 WHEN json_extract(kf.meta_json,'$.kind')='decision' AND kf.verify_state IS NOT 'needs_verification' THEN 1 WHEN kf.verify_state IS NOT 'needs_verification' THEN 2 ELSE 3 END`;
+/** 版本只读取本作用域元数据与 FTS 摘要列；规范写入会同步更新 blob_sha/write_rev/updated_at。 */
+function scopeVersion(store: WorkbenchSqlStore, repoKey: string, lineRef: string, query: string): string {
+  ensureSqliteScopeHash(store.db);
+  const scoped = store.db.prepare(`SELECT wb_scope_hash(?, ?, ?, 's', kf.doc_id, kf.line_ref, kf.path, kf.kind, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json, kf.updated_at, kf.entity_id, kf.write_rev, f.rowid, f.repo_key, f.note_id, f.anchor, f.topic, f.conclusion) AS sig
+    FROM workbench_knowledge_files kf LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+    WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note' ORDER BY kf.path`).get(repoKey, lineRef, query, repoKey, lineRef) as { sig: string };
+  return hashSourceVersion([query, scoped.sig]);
+}
+interface MemoryPageRequest {
+  readonly store: WorkbenchSqlStore;
+  readonly req: KnowledgeMemoryQueryRequest;
+  readonly rawQuery: string;
+  readonly plan: MemoryQueryPlan;
+  readonly sourceVersion: string;
+  readonly maxItems: number;
 }
 
-/**
- * 创建基于已有 6 张表（`workbench_notes_fts` + `workbench_knowledge_files`）的内置 FTS 记忆源。
- * 默认显式声明 `containsKnowledgeAssumptions: true` 且仅允许非 Reviewer 角色读取。
- */
-export function createFtsKnowledgeMemorySource(
-  store: WorkbenchSqlStore,
-  opts: BuiltinFtsMemorySourceOptions = {},
-): KnowledgeMemorySource {
+/** 三条 SQL 路径共用有界分页：多取一项判断是否有后续，游标只落在本页最后一条匹配项。 */
+function listMemoriesPaged(page: MemoryPageRequest): Pick<KnowledgeMemoryQueryResult, 'status' | 'items' | 'nextCursor'> {
+  const { store, req, rawQuery, plan, sourceVersion, maxItems } = page;
+  const foldedQuery = plan.kind === 'empty' ? '' : plan.foldedQuery;
+  const items: KnowledgeMemoryItem[] = [];
+  if (plan.kind === 'exact_scan') {
+    let cursor: ScanCursor | null = null;
+    if (req.cursor) {
+      try {
+        const parsed = JSON.parse(Buffer.from(req.cursor, 'base64url').toString('utf8')) as Partial<ScanCursor>;
+        if (typeof parsed.offset === 'number' && Number.isSafeInteger(parsed.offset) && parsed.offset >= 0
+          && typeof parsed.priority === 'number' && Number.isSafeInteger(parsed.priority) && parsed.priority >= 0 && parsed.priority <= 3
+          && typeof parsed.updatedAt === 'string' && typeof parsed.path === 'string' && parsed.version === sourceVersion && parsed.query === rawQuery
+          && parsed.repoKey === req.repoKey && parsed.lineRef === req.lineRef) cursor = parsed as ScanCursor;
+        else return { status: 'stale', items: [] };
+      } catch { return { status: 'stale', items: [] }; }
+    }
+    let offset = cursor?.offset ?? 0;
+    let hasMore = false;
+    let pageEndCursor: ScanCursor | null = null;
+    const where = cursor ? `AND ((${PRIORITY_SQL}) > ? OR ((${PRIORITY_SQL}) = ? AND kf.updated_at < ?) OR ((${PRIORITY_SQL}) = ? AND kf.updated_at = ? AND kf.path > ?))` : '';
+    const args = cursor ? [req.repoKey, req.lineRef, cursor.priority, cursor.priority, cursor.updatedAt, cursor.priority, cursor.updatedAt, cursor.path] : [req.repoKey, req.lineRef];
+    const stmt = store.db.prepare(`SELECT ${PROJECTION_COLUMNS}, f.body, f.anchor, ${PRIORITY_SQL} AS priority_rank FROM workbench_knowledge_files kf LEFT JOIN workbench_notes_fts f ON f.rowid=kf.doc_id WHERE kf.repo_key=? AND kf.line_ref=? AND kf.kind='note' AND ${VALID_META_SQL} ${where} ORDER BY priority_rank ASC, kf.updated_at DESC, kf.path ASC`);
+    for (const rawRow of stmt.iterate(...args)) {
+      const row = rawRow as unknown as JoinedNoteRow;
+      offset += 1;
+      const item = rowToMemoryItem(row);
+      const hay = unicodeCaseFold(`${row.entity_id ?? ''}\0${row.anchor ?? ''}\0${row.path}\0${row.topic ?? ''}\0${row.conclusion ?? ''}\0${row.body ?? ''}`);
+      if (item && plan.needles.some(needle => hay.includes(needle))) {
+        if (items.length < maxItems) {
+          items.push(item);
+          if (items.length === maxItems) pageEndCursor = { offset, priority: row.priority_rank!, updatedAt: row.updated_at, path: row.path, version: sourceVersion, query: rawQuery, repoKey: req.repoKey, lineRef: req.lineRef };
+        } else {
+          hasMore = true;
+          break;
+        }
+      }
+    }
+    const nextCursor = hasMore && pageEndCursor ? Buffer.from(JSON.stringify(pageEndCursor), 'utf8').toString('base64url') : undefined;
+    return { status: items.length > 0 ? 'ready' : 'empty', items, ...(nextCursor ? { nextCursor } : {}) };
+  }
+
+  // 路径 A/B：只读取有界窗口，用一条前瞻项区分末页与后续匹配页。
+  const ftsMatch = plan.kind === 'fts' ? plan.ftsMatch : undefined;
+  const order = ftsMatch
+    ? `ORDER BY ${PRIORITY_SQL} ASC, CASE WHEN instr(wb_unicode_lower(COALESCE(f.topic,'')), ?) > 0 THEN 0 WHEN instr(wb_unicode_lower(COALESCE(f.conclusion,'')), ?) > 0 THEN 1 ELSE 2 END ASC, kf.updated_at DESC, kf.path ASC, f.rowid ASC`
+    : `ORDER BY ${PRIORITY_SQL} ASC, kf.updated_at DESC, kf.path ASC`;
+  const from = ftsMatch
+    ? `FROM workbench_notes_fts f JOIN workbench_knowledge_files kf ON kf.doc_id=f.rowid WHERE workbench_notes_fts MATCH ? AND kf.repo_key=? AND kf.line_ref=? AND kf.kind='note' AND ${VALID_META_SQL}`
+    : `FROM workbench_knowledge_files kf LEFT JOIN workbench_notes_fts f ON f.rowid=kf.doc_id WHERE kf.repo_key=? AND kf.line_ref=? AND kf.kind='note' AND ${VALID_META_SQL}`;
+  const offset = parseVersionedOffsetCursor(req.cursor, sourceVersion, rawQuery, req.repoKey, req.lineRef);
+  if (offset === null) return { status: 'stale', items: [] };
+  let scanned = offset;
+  let pageEndOffset: number | null = null;
+  let hasMore = false;
+  while (items.length <= maxItems) {
+    const batchSize = Math.min(SCAN_CHUNK_SIZE, maxItems + 1 - items.length);
+    const args = ftsMatch ? [ftsMatch, req.repoKey, req.lineRef, foldedQuery, foldedQuery] : [req.repoKey, req.lineRef];
+    const rows = store.db.prepare(`SELECT ${PROJECTION_COLUMNS} ${from} ${order} LIMIT ? OFFSET ?`).all(...args, batchSize, scanned) as unknown as JoinedNoteRow[];
+    for (const row of rows) {
+      scanned += 1;
+      const item = rowToMemoryItem(row); if (!item) continue;
+      if (items.length < maxItems) {
+        items.push(item);
+        if (items.length === maxItems) pageEndOffset = scanned;
+      } else {
+        hasMore = true;
+        break;
+      }
+    }
+    if (hasMore || rows.length < batchSize) break;
+  }
+  const nextCursor = hasMore && pageEndOffset !== null
+    ? encodeOffsetCursor({ offset: pageEndOffset, version: sourceVersion, query: rawQuery, repoKey: req.repoKey, lineRef: req.lineRef }) : undefined;
+  return { status: items.length > 0 ? 'ready' : 'empty', items, ...(nextCursor ? { nextCursor } : {}) };
+}
+
+/** 创建严格只读的内置 FTS 记忆源，禁止 Reviewer 读取。 */
+export function createFtsKnowledgeMemorySource(store: WorkbenchSqlStore, opts: BuiltinFtsMemorySourceOptions = {}): KnowledgeMemorySource {
   const id = opts.id?.trim() || BUILTIN_FTS_MEMORY_SOURCE_ID;
   const slice = opts.slice ?? 'project_memory';
   const defaultLimit = Math.max(1, Math.min(opts.defaultLimit ?? 20, 100));
-
   return {
-    id,
-    slice,
-    containsKnowledgeAssumptions: true,
-    allowedRoles: [...NON_REVIEWER_ROLES],
-    async query(req: KnowledgeMemoryQueryRequest, signal?: AbortSignal): Promise<KnowledgeMemoryQueryResult> {
+    id, slice, containsKnowledgeAssumptions: true, allowedRoles: [...NON_REVIEWER_ROLES],
+    async query(req, signal) {
       signal?.throwIfAborted();
+      return inSqliteReadSnapshot(store.db, () => {
       const rawQuery = req.query?.trim() ?? '';
-      const ftsMatch = rawQuery.length > 0 ? buildTrigramFtsQuery(rawQuery) : null;
       const maxItems = Math.max(1, Math.min(req.maxItems ?? defaultLimit, 100));
-      const offset = parseOffsetCursor(req.cursor);
-
-      let matchedRows: JoinedNoteRow[] = [];
-      let usedFts = false;
-
-      if (ftsMatch) {
-        try {
-          matchedRows = store.db
-            .prepare(
-              `SELECT kf.path, kf.blob_sha, kf.verify_state, kf.updated_at, kf.entity_id, kf.meta_json,
-                      f.note_id, f.topic, f.conclusion, f.body,
-                      bm25(workbench_notes_fts) AS rank_score
-               FROM workbench_notes_fts AS f
-               JOIN workbench_knowledge_files AS kf
-                 ON kf.doc_id = f.rowid
-               WHERE workbench_notes_fts MATCH ?
-                 AND kf.repo_key = ?
-                 AND kf.line_ref = ?
-                 AND kf.kind = 'note'
-               ORDER BY rank_score ASC, kf.updated_at DESC, kf.path ASC`,
-            )
-            .all(ftsMatch, req.repoKey, req.lineRef) as unknown as JoinedNoteRow[];
-          usedFts = true;
-        } catch {
-          usedFts = false;
-        }
-      }
-
-      if (!usedFts) {
-        const allRows = store.db
-          .prepare(
-            `SELECT kf.path, kf.blob_sha, kf.verify_state, kf.updated_at, kf.entity_id, kf.meta_json,
-                    f.note_id, f.topic, f.conclusion, f.body
-             FROM workbench_knowledge_files AS kf
-             LEFT JOIN workbench_notes_fts AS f
-               ON f.rowid = kf.doc_id
-             WHERE kf.repo_key = ?
-               AND kf.line_ref = ?
-               AND kf.kind = 'note'
-             ORDER BY kf.updated_at DESC, kf.path ASC`,
-          )
-          .all(req.repoKey, req.lineRef) as unknown as JoinedNoteRow[];
-
-        const needle = rawQuery.toLowerCase();
-        const filtered = needle
-          ? allRows.filter(r => {
-              const hay = `${r.entity_id ?? ''}\0${r.path}\0${r.topic ?? ''}\0${r.conclusion ?? ''}\0${r.body ?? ''}`.toLowerCase();
-              return hay.includes(needle);
-            })
-          : allRows;
-
-        // 空查询或短词降级时优先置顶周期反思（reflection）与已核实核心决策，再按更新时间降序。
-        matchedRows = [...filtered].sort((a, b) => {
-          const metaA = parseMetaJson(a.meta_json);
-          const metaB = parseMetaJson(b.meta_json);
-          const weightOf = (r: JoinedNoteRow, meta: Record<string, unknown>): number => {
-            if (meta['kind'] === 'reflection') return 0;
-            if (meta['kind'] === 'decision' && r.verify_state !== 'needs_verification') return 1;
-            if (r.verify_state !== 'needs_verification') return 2;
-            return 3;
-          };
-          const diff = weightOf(a, metaA) - weightOf(b, metaB);
-          if (diff !== 0) return diff;
-          return compareAscii(b.updated_at, a.updated_at) || compareAscii(a.path, b.path);
-        });
-      }
-
-      const rankedItems: Array<{ item: KnowledgeMemoryItem; verPart: string }> = [];
-      for (const row of matchedRows) {
-        // SQLite FTS5 bm25() 通常返回负值（越负越相关），转换为严格正单调递增分值（分值越高越相关）。
-        const score =
-          typeof row.rank_score === 'number' && Number.isFinite(row.rank_score)
-            ? Number((row.rank_score <= 0 ? 1 + Math.abs(row.rank_score) : 1 / (1 + row.rank_score)).toFixed(6))
-            : undefined;
-        const item = rowToMemoryItem(row, score);
-        if (!item) continue;
-        rankedItems.push({ item, verPart: `${item.id}:${row.blob_sha}:${row.updated_at}` });
-      }
-
-      if (rankedItems.length === 0) {
-        return {
-          status: 'empty',
-          sourceVersion: 'empty',
-          items: [],
-        };
-      }
-
-      const sourceVersion = hashSourceVersion(rankedItems.map(r => r.verPart));
-      const sliceItems = rankedItems.slice(offset, offset + maxItems).map(r => r.item);
-      const nextOffset = offset + sliceItems.length;
-      return {
-        status: 'ready',
-        sourceVersion,
-        items: sliceItems,
-        ...(nextOffset < rankedItems.length ? { nextCursor: String(nextOffset) } : {}),
-      };
+      const plan = planMemoryQuery(rawQuery);
+      const sourceVersion = scopeVersion(store, req.repoKey, req.lineRef, rawQuery);
+      const result = listMemoriesPaged({ store, req, rawQuery, plan, sourceVersion, maxItems });
+      if (result.status === 'stale') return { status: 'stale', sourceVersion, items: [] };
+      if (result.items.length === 0) return { status: 'empty', sourceVersion, items: [] };
+      const items = result.items.slice(0, maxItems);
+      const { nextCursor } = result;
+      return { status: 'ready', sourceVersion, items, ...(nextCursor ? { nextCursor } : {}) };
+      });
     },
   };
 }

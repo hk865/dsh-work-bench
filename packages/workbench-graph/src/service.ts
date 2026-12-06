@@ -18,6 +18,8 @@ import {
   type StaleKnowledgeProjectionRow,
 } from './context-projection.js';
 import { probeGitStatusV2 } from './git-probe.js';
+import { loadSqlBuiltinSlicePage, sqlScopeRevision } from './projection-sql.js';
+import { inSqliteReadSnapshot } from './sqlite-hash.js';
 import {
   listIndexedNotes as runListIndexedNotes,
   listStaleRows as runListStaleRows,
@@ -28,7 +30,7 @@ import {
   upsertKnowledgeAndSyncFts as runUpsertKnowledgeAndSyncFts,
 } from './knowledge-store-ops.js';
 import { runGetStaleSummary, runLintKnowledge } from './lint-ops.js';
-import { hasDecodeError, parseMetaJson, repoKeyFor } from './note-helpers.js';
+import { hasDecodeError, parseMetaJson, repoKeyFor, unicodeCaseFold } from './note-helpers.js';
 import { runArchiveNote, runRecordNote, runVerifyNote } from './note-ops.js';
 import { runFind, runLook } from './query-ops.js';
 import {
@@ -281,16 +283,16 @@ export class WorkbenchGraphService {
             fts_topic: string;
             fts_conclusion: string;
           }>;
-        const q = query?.trim().toLowerCase() ?? '';
+        const q = query === undefined ? '' : unicodeCaseFold(query.trim());
         const out: NoteDigestProjectionRow[] = [];
         for (const r of rows) {
           const meta = parseMetaJson(r.meta_json);
           if (hasDecodeError(meta)) continue;
           const noteId = r.entity_id ?? noteRefFromFilePath(r.path)?.noteId ?? r.path;
-          const topic = r.fts_topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
+          const topic = r.fts_topic || (typeof meta['topic'] === 'string' && meta['topic'].length > 0 ? meta['topic'] : noteId);
           const conclusion = r.fts_conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
           if (q.length > 0) {
-            const hay = `${noteId}\0${topic}\0${conclusion}\0${r.path}`.toLowerCase();
+            const hay = unicodeCaseFold(`${noteId}\0${topic}\0${conclusion}\0${r.path}`);
             if (!hay.includes(q)) continue;
           }
           out.push({
@@ -307,6 +309,10 @@ export class WorkbenchGraphService {
       listSharedContractsForProjection: (repoKey, lineRef, query): readonly SharedContractNoteRecord[] =>
         runListSharedContractsForProjection(this.asHost(), repoKey, lineRef, query),
       listKnowledgeSources: () => this.listKnowledgeSources(),
+      loadBuiltinSliceRevision: (repoKey, lineRef, slice) =>
+        inSqliteReadSnapshot(this.store.db, () => sqlScopeRevision(this.store, repoKey, lineRef, slice, this.defaultLineRef)),
+      loadBuiltinSlicePage: (repoKey, lineRef, slice, query, itemIndex, charOffset, budgetBytes) =>
+        inSqliteReadSnapshot(this.store.db, () => loadSqlBuiltinSlicePage(this.store, repoKey, lineRef, this.defaultLineRef, slice, query, itemIndex, charOffset, budgetBytes)),
     };
     return createWorkbenchContextProvider(backend, binding);
   }
