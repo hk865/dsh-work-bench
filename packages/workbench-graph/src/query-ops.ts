@@ -8,7 +8,9 @@ import { promisify } from 'node:util';
 import {
   CodeAnalysisService,
   PathBoundary,
+  computeSymbolSignatureMapFromBytes,
   gitBlobId,
+  type FileSymbolSignatureMapResult,
   type FreshnessMode,
   type ProjectFileGraphV1,
   type SymbolQueryResult,
@@ -103,11 +105,11 @@ import {
 
 const execFileAsync = promisify(execFile);
 const {
-  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, escapeSqlLike, extractTextSnippet,
-  extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
-  matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
-  repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
-  validateSafeRelativeSegment, writeFileAtomicUnderRoot,
+  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, escapeSqlLike,
+  evaluateNoteBasisFreshness, extractTextSnippet, extractVerifyReasons, finalizeLookResult, formatFreshnessBadge,
+  ftsTrigramPhrase, hasDecodeError, isPathDeletable, matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath,
+  parseMetaJson, projectVerifyState, readGitHeadOid, repoKeyFor, resolveContainment, sanitizeModuleId, slugify,
+  toRoutingCard, truncateMarkdown, truncateUtf8, validateSafeRelativeSegment, writeFileAtomicUnderRoot,
 } = helpers;
 
 
@@ -361,13 +363,14 @@ export async function runLook(
       const noteId = trimmed.slice('note:'.length).trim();
       const indexedRows = host.store.db
         .prepare(
-          `SELECT path, verify_state, verify_reason, meta_json
+          `SELECT path, blob_sha, verify_state, verify_reason, meta_json
            FROM workbench_knowledge_files
            WHERE repo_key = ? AND line_ref = ? AND kind = 'note' AND entity_id = ?
            ORDER BY path ASC`,
         )
         .all(repoKey, lineRef, noteId) as Array<{
           path: string;
+          blob_sha: string;
           verify_state: VerifyState;
           verify_reason: VerifyReason;
           meta_json: string;
@@ -375,56 +378,58 @@ export async function runLook(
 
       const formatNoteLookText = async (
         decoded: NoteFileV1,
-        verifyState: VerifyState,
-        verifyReason: VerifyReason,
-        storedHashes: Record<string, string>,
-      ): Promise<{
-        text: string;
-        effectiveFreshness: string;
-        basisStatus: Record<string, 'ok' | 'changed' | 'missing' | 'unbaselined' | 'error'>;
-      }> => {
-        const effectiveHashes =
-          Object.keys(storedHashes).length > 0 ? storedHashes : (decoded.basisHashes ?? {});
-        const liveBasis = await computeBasisHashes(realRoot, decoded.basisFiles);
-        const missingSet = new Set(liveBasis.missing);
-        const errorMap = new Map(liveBasis.errors.map(e => [e.path, e.reason]));
-        const basisStatus: Record<string, 'ok' | 'changed' | 'missing' | 'unbaselined' | 'error'> = {};
-        let hasMissing = false;
-        let hasChanged = false;
-        let hasUnbaselined = false;
-        let hasError = false;
-
-        for (const bp of decoded.basisFiles) {
-          if (missingSet.has(bp)) {
-            basisStatus[bp] = 'missing';
-            hasMissing = true;
-          } else if (errorMap.has(bp)) {
-            basisStatus[bp] = 'error';
-            hasError = true;
-          } else if (typeof effectiveHashes[bp] !== 'string') {
-            basisStatus[bp] = 'unbaselined';
-            hasUnbaselined = true;
-          } else if (liveBasis.hashes[bp] !== undefined && liveBasis.hashes[bp] !== effectiveHashes[bp]) {
-            basisStatus[bp] = 'changed';
-            hasChanged = true;
-          } else {
-            basisStatus[bp] = 'ok';
+        effectiveHashes: Record<string, string>,
+        effectiveSymbolDigests: Record<string, Record<string, string>>,
+        existingReasons: ReadonlySet<PendingVerifyReason>,
+      ) => {
+        const liveSigCache = new Map<string, FileSymbolSignatureMapResult | null>();
+        const liveBasis = await computeBasisHashes(realRoot, decoded.basisFiles, {
+          onFileBytes: (relPath, basisBytes, sha1) => {
+            const baselineSyms = effectiveSymbolDigests[relPath];
+            const expectedHash = effectiveHashes[relPath];
+            if (
+              typeof expectedHash !== 'string'
+              || expectedHash === sha1
+              || !baselineSyms
+              || Object.keys(baselineSyms).length === 0
+            ) {
+              return;
+            }
+            try {
+              liveSigCache.set(relPath, computeSymbolSignatureMapFromBytes(relPath, basisBytes));
+            } catch {
+              liveSigCache.set(relPath, null);
+            }
+          },
+        });
+        const resolveLiveSymbolMap = async (relPath: string): Promise<FileSymbolSignatureMapResult | null> => {
+          if (liveSigCache.has(relPath)) return liveSigCache.get(relPath)!;
+          const codeAnalysis = host.getCodeAnalysis();
+          if (typeof codeAnalysis.computeSymbolSignatureMap === 'function') {
+            try {
+              const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
+              liveSigCache.set(relPath, res);
+              return res;
+            } catch {
+              liveSigCache.set(relPath, null);
+              return null;
+            }
           }
-        }
-
-        // 实时检测到的缺依据/漂移/访问异常优先于历史 verified 标签，防止同卡出现互相矛盾的结论。
-        let effectiveFreshness: string;
-        if (hasMissing) {
-          effectiveFreshness = 'stale:basis_missing';
-        } else if (hasChanged) {
-          effectiveFreshness = 'stale:basis_changed';
-        } else if (hasError) {
-          effectiveFreshness = 'stale:basis_access_error';
-        } else if (hasUnbaselined) {
-          effectiveFreshness = 'stale:basis_unbaselined';
-        } else {
-          effectiveFreshness = formatFreshnessBadge(decoded.trustState, verifyState, verifyReason);
-        }
+          return null;
+        };
+        const evaluated = await evaluateNoteBasisFreshness({
+          basisFiles: decoded.basisFiles,
+          basisHashes: effectiveHashes,
+          basisSymbolDigests: effectiveSymbolDigests,
+          liveBasis,
+          existingReasons,
+          resolveLiveSymbolMap,
+        });
+        const effectiveFreshness = formatFreshnessBadge(
+          decoded.trustState,
+          evaluated.verifyState,
+          evaluated.verifyReason,
+        );
 
         const extraStr =
           decoded.extraAnchors.length > 0
@@ -432,7 +437,7 @@ export async function runLook(
             : '(none)';
         const basisStr =
           decoded.basisFiles.length > 0
-            ? decoded.basisFiles.map(bp => `${bp} [${basisStatus[bp]}]`).join(', ')
+            ? decoded.basisFiles.map(bp => `${bp} [${evaluated.basisStatus[bp]}]`).join(', ')
             : '(none)';
         const headerLines = [
           `# Note: ${decoded.topic}`,
@@ -450,7 +455,7 @@ export async function runLook(
           '',
           decoded.body,
         ];
-        return { text: headerLines.join('\n'), effectiveFreshness, basisStatus };
+        return { text: headerLines.join('\n'), effectiveFreshness, evaluated };
       };
 
       if (indexedRows.length > 0) {
@@ -459,43 +464,118 @@ export async function runLook(
           maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
         });
         for (const row of indexedRows) {
+          const rowMeta = parseMetaJson(row.meta_json);
+          let bytes: Uint8Array;
           try {
             const buf = await boundary.readRaw(row.path, MAX_KNOWLEDGE_FILE_BYTES);
-            const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-            const decoded = decodeNoteFile(row.path, bytes);
-            if (typeof decoded !== 'string') {
-              const rowMeta = parseMetaJson(row.meta_json);
-              const rawHashes = rowMeta['basisHashes'];
-              const storedHashes =
-                rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
-                  ? (rawHashes as Record<string, string>)
-                  : {};
-              const rendered = await formatNoteLookText(
-                decoded,
-                row.verify_state,
-                row.verify_reason,
-                storedHashes,
-              );
-              const bounded = truncateMarkdown(rendered.text);
-              return finalizeLookResult({
-                status: 'ready',
-                target,
-                resolvedKind: 'note',
-                data: {
-                  path: row.path,
-                  note: decoded,
-                  verifyState: row.verify_state,
-                  verifyReason: row.verify_reason,
-                  effectiveFreshness: rendered.effectiveFreshness,
-                  basisStatus: rendered.basisStatus,
-                },
-                summary: bounded.text,
-                truncated: bounded.truncated,
-              });
-            }
-          } catch {
-            // Try next matching candidate or return not_found below.
+            bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          } catch (error) {
+            const errKind = classifyFsReadError(error);
+            host.scheduler.markDirtyForObservation(
+              realRoot,
+              repoKey,
+              lineRef,
+              `note-read-err:${row.path}:${row.blob_sha}:${errKind}`,
+            );
+            continue;
           }
+
+          const liveNoteBlobSha = gitBlobId(bytes, 'sha1');
+          const noteBlobDrifted = liveNoteBlobSha !== row.blob_sha;
+          const decoded = decodeNoteFile(row.path, bytes);
+          if (typeof decoded === 'string') {
+            const recordedReasons = extractVerifyReasons(rowMeta, row.verify_state, row.verify_reason);
+            const alreadyRecordedDecodeErr =
+              hasDecodeError(rowMeta)
+              && !noteBlobDrifted
+              && recordedReasons.has('decode_error');
+            if (!alreadyRecordedDecodeErr) {
+              host.scheduler.markDirtyForObservation(
+                realRoot,
+                repoKey,
+                lineRef,
+                `note-decode-err:${row.path}:${liveNoteBlobSha}`,
+              );
+            }
+            continue;
+          }
+
+          const rawHashes = rowMeta['basisHashes'];
+          const metaHashes =
+            rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
+              ? (rawHashes as Record<string, string>)
+              : {};
+          const rawSymDigests = rowMeta['basisSymbolDigests'];
+          const metaSymDigests =
+            rawSymDigests && typeof rawSymDigests === 'object' && !Array.isArray(rawSymDigests)
+              ? (rawSymDigests as Record<string, Record<string, string>>)
+              : {};
+
+          // 磁盘笔记内容已相对索引漂移时，严禁将旧行 meta 中的陈旧 basisHashes 拼接到新笔记上。
+          const effectiveHashes = noteBlobDrifted
+            ? (decoded.basisHashes ?? {})
+            : Object.keys(metaHashes).length > 0
+              ? metaHashes
+              : (decoded.basisHashes ?? {});
+          const effectiveSymDigests = noteBlobDrifted
+            ? (decoded.basisSymbolDigests ?? {})
+            : Object.keys(metaSymDigests).length > 0
+              ? metaSymDigests
+              : (decoded.basisSymbolDigests ?? {});
+
+          const existingReasons = extractVerifyReasons(rowMeta, row.verify_state, row.verify_reason);
+          if (noteBlobDrifted) {
+            // 与 reconcile-ops pass 1 一致：磁盘笔记改动保留既往非解码待核验状态，叠加 external_edit 并清掉旧 decode_error。
+            existingReasons.add('external_edit');
+            existingReasons.delete('decode_error');
+          }
+
+          const rendered = await formatNoteLookText(
+            decoded,
+            effectiveHashes,
+            effectiveSymDigests,
+            existingReasons,
+          );
+
+          const indexedProjected = projectVerifyState(
+            extractVerifyReasons(rowMeta, row.verify_state, row.verify_reason),
+          );
+          const indexedImplOnlyPaths = Array.isArray(rowMeta['implOnlyChangedPaths'])
+            ? rowMeta['implOnlyChangedPaths'].filter((x): x is string => typeof x === 'string').sort()
+            : [];
+          const needsReadRepair =
+            noteBlobDrifted
+            || JSON.stringify(rendered.evaluated.verifyReasons) !== JSON.stringify(indexedProjected.verifyReasons)
+            || rendered.evaluated.verifyState !== row.verify_state
+            || rendered.evaluated.verifyReason !== row.verify_reason
+            || JSON.stringify(rendered.evaluated.implOnlyChangedPaths) !== JSON.stringify(indexedImplOnlyPaths);
+          if (needsReadRepair) {
+            // 只读查询绝不直接 mutate SQLite；按观测指纹去重标脏，防止重复查看反复推进代次。
+            const obsKey = `note:${row.path}:${liveNoteBlobSha}:${JSON.stringify(rendered.evaluated.verifyReasons)}:${JSON.stringify(rendered.evaluated.implOnlyChangedPaths)}`;
+            host.scheduler.markDirtyForObservation(realRoot, repoKey, lineRef, obsKey);
+          }
+
+          const bounded = truncateMarkdown(rendered.text);
+          return finalizeLookResult({
+            status: 'ready',
+            target,
+            resolvedKind: 'note',
+            data: {
+              path: row.path,
+              note: decoded,
+              verifyState: row.verify_state,
+              verifyReason: row.verify_reason,
+              effectiveVerifyState: rendered.evaluated.verifyState,
+              effectiveVerifyReason: rendered.evaluated.verifyReason,
+              effectiveFreshness: rendered.effectiveFreshness,
+              basisStatus: rendered.evaluated.basisStatus,
+              ...(rendered.evaluated.implOnlyChangedPaths.length > 0
+                ? { implOnlyChangedPaths: rendered.evaluated.implOnlyChangedPaths }
+                : {}),
+            },
+            summary: bounded.text,
+            truncated: bounded.truncated,
+          });
         }
         return finalizeLookResult({
           status: 'not_found',
@@ -517,7 +597,19 @@ export async function runLook(
           if (file.kind !== 'note') continue;
           const decoded = decodeNoteFile(file.relPath, file.bytes);
           if (typeof decoded !== 'string' && decoded.id === noteId) {
-            const rendered = await formatNoteLookText(decoded, null, null, decoded.basisHashes ?? {});
+            const rendered = await formatNoteLookText(
+              decoded,
+              decoded.basisHashes ?? {},
+              decoded.basisSymbolDigests ?? {},
+              new Set<PendingVerifyReason>(),
+            );
+            // 冷库回退直接命中磁盘笔记时去重标脏，促使后续 hybrid 查询收敛建库。
+            host.scheduler.markDirtyForObservation(
+              realRoot,
+              repoKey,
+              lineRef,
+              `cold-note:${file.relPath}:${file.blobSha}:${JSON.stringify(rendered.evaluated.verifyReasons)}`,
+            );
             const bounded = truncateMarkdown(rendered.text);
             return finalizeLookResult({
               status: 'ready',
@@ -526,8 +618,13 @@ export async function runLook(
               data: {
                 path: file.relPath,
                 note: decoded,
+                effectiveVerifyState: rendered.evaluated.verifyState,
+                effectiveVerifyReason: rendered.evaluated.verifyReason,
                 effectiveFreshness: rendered.effectiveFreshness,
-                basisStatus: rendered.basisStatus,
+                basisStatus: rendered.evaluated.basisStatus,
+                ...(rendered.evaluated.implOnlyChangedPaths.length > 0
+                  ? { implOnlyChangedPaths: rendered.evaluated.implOnlyChangedPaths }
+                  : {}),
               },
               summary: bounded.text,
               truncated: bounded.truncated,
@@ -547,9 +644,9 @@ export async function runLook(
     }
 
     const catalog = await host.loadArchitecture(realRoot, signal);
-    const staleRows = host.listStaleRows(repoKey, lineRef);
 
     if (trimmed === '' || trimmed === 'architecture' || trimmed === 'overview' || trimmed === '.') {
+      const staleRows = host.listStaleRows(repoKey, lineRef);
       const lines = [
         `## Architecture Overview (${catalog.status})`,
         `- Modules: ${catalog.modules.length}`,
@@ -600,13 +697,14 @@ export async function runLook(
           truncated: false,
         });
       }
-      const relatedNotes = await host.find(realRoot, `module:${matchedModule.id}`, { kind: 'note', limit: 20, lineRef });
-      const allIndexedNotes = host.listIndexedNotes(repoKey, lineRef);
-      const linkedNotes = allIndexedNotes.filter(
-        note =>
-          anchorMatchesModuleId(note.anchorStr, matchedModule.id)
-          || note.extraAnchors.some(extra => anchorMatchesModuleId(extra, matchedModule.id)),
+      // 外层 runLook 已按 mode 执行 ensureFresh，内部复用同一快照走 cache_first 避免 strict 重复全库对账。
+      const relatedNotes = await host.find(
+        realRoot,
+        `module:${matchedModule.id}`,
+        { kind: 'note', limit: 20, lineRef, freshnessMode: 'cache_first' },
+        signal,
       );
+      const linkedNotes = host.listNotesLinkedToModule(repoKey, lineRef, matchedModule.id);
 
       const lines = [
         `## Module \`${matchedModule.id}\` (${matchedModule.name})`,
@@ -686,14 +784,13 @@ export async function runLook(
       filePath,
       catalog.modules.map(m => ({ value: m, paths: m.paths })),
     );
-    const notes = await host.find(realRoot, filePath, { kind: 'note', limit: 10, lineRef });
-    const fileAnchor = `file:${filePath}`;
-    const referencedByNotes = host.listIndexedNotes(repoKey, lineRef).filter(
-      note =>
-        note.basisFiles.includes(filePath)
-        || note.anchorStr === fileAnchor
-        || note.extraAnchors.includes(fileAnchor),
+    const notes = await host.find(
+      realRoot,
+      filePath,
+      { kind: 'note', limit: 10, lineRef, freshnessMode: 'cache_first' },
+      signal,
     );
+    const referencedByNotes = host.listNotesLinkedToFile(repoKey, lineRef, filePath);
     const symbols = await host.getCodeAnalysis().querySymbols(
       realRoot,
       { path: filePath, limit: 30, freshnessMode: mode },

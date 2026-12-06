@@ -497,104 +497,315 @@ export function upsertCleanKnowledgeRow(
   }
 
 
+const INDEXED_NOTE_SELECT_COLS = `
+  kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json, kf.entity_id,
+  COALESCE(f.anchor, '') AS fts_anchor,
+  COALESCE(f.topic, '') AS fts_topic,
+  COALESCE(f.conclusion, '') AS fts_conclusion
+`;
+
+type IndexedNoteDbRow = {
+  doc_id: number | bigint;
+  path: string;
+  blob_sha: string;
+  verify_state: VerifyState;
+  verify_reason: VerifyReason;
+  meta_json: string;
+  entity_id: string | null;
+  fts_anchor: string;
+  fts_topic: string;
+  fts_conclusion: string;
+};
+
+function mapKnowledgeRowToIndexedNoteSummary(r: IndexedNoteDbRow): IndexedNoteSummary | null {
+  const meta = parseMetaJson(r.meta_json);
+  if (hasDecodeError(meta)) return null;
+  const noteId = r.entity_id ?? noteRefFromFilePath(r.path)?.noteId ?? r.path;
+  const rawKind = meta['noteKind'];
+  const kind: NoteKindV1 = typeof rawKind === 'string' ? (rawKind as NoteKindV1) : 'understanding';
+  const anchorStr = r.fts_anchor || (typeof meta['anchor'] === 'string' ? meta['anchor'] : '');
+  const anchor = parseAnchorString(anchorStr);
+  const extraAnchors = Array.isArray(meta['extraAnchors'])
+    ? meta['extraAnchors'].filter((x): x is string => typeof x === 'string')
+    : [];
+  const topic = r.fts_topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
+  const conclusion = r.fts_conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
+  const basisFiles = Array.isArray(meta['basisFiles'])
+    ? meta['basisFiles'].filter((x): x is string => typeof x === 'string' && isSafeCatalogPath(x))
+    : [];
+  const rawHashes = meta['basisHashes'];
+  const basisHashes =
+    rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
+      ? (rawHashes as Record<string, string>)
+      : {};
+  const rawSymDigests = meta['basisSymbolDigests'];
+  const basisSymbolDigests =
+    rawSymDigests && typeof rawSymDigests === 'object' && !Array.isArray(rawSymDigests)
+      ? (rawSymDigests as Record<string, Record<string, string>>)
+      : undefined;
+  const implOnlyChangedPaths = Array.isArray(meta['implOnlyChangedPaths'])
+    ? meta['implOnlyChangedPaths'].filter((x): x is string => typeof x === 'string')
+    : undefined;
+  const hasBasisBaseline = basisFiles.every(bp => typeof basisHashes[bp] === 'string');
+  const rawTrust = meta['trustState'];
+  const trustState: NoteTrustState | undefined =
+    rawTrust === 'observed' || rawTrust === 'verified' ? rawTrust : undefined;
+  const updatedBy = typeof meta['updatedBy'] === 'string' ? meta['updatedBy'] : undefined;
+  const updatedAt = typeof meta['updatedAt'] === 'string' ? meta['updatedAt'] : undefined;
+  const supersedes = typeof meta['supersedes'] === 'string' ? meta['supersedes'] : undefined;
+  const bodyBytes =
+    typeof meta['bodyBytes'] === 'number' && Number.isFinite(meta['bodyBytes'])
+      ? meta['bodyBytes']
+      : 0;
+  const verifyReasons = [...extractVerifyReasons(meta, r.verify_state, r.verify_reason)];
+
+  return {
+    docId: Number(r.doc_id),
+    path: r.path,
+    blobSha: r.blob_sha,
+    noteId,
+    kind,
+    anchorStr,
+    anchor,
+    extraAnchors,
+    topic,
+    conclusion,
+    basisFiles,
+    basisHashes,
+    ...(basisSymbolDigests && Object.keys(basisSymbolDigests).length > 0 ? { basisSymbolDigests } : {}),
+    ...(implOnlyChangedPaths && implOnlyChangedPaths.length > 0 ? { implOnlyChangedPaths } : {}),
+    hasBasisBaseline,
+    ...(trustState !== undefined ? { trustState } : {}),
+    ...(updatedBy !== undefined ? { updatedBy } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+    ...(supersedes !== undefined ? { supersedes } : {}),
+    bodyBytes,
+    verifyState: r.verify_state,
+    verifyReason: r.verify_reason,
+    verifyReasons,
+  };
+}
+
 export function listIndexedNotes(
-  host: GraphServiceHost,repoKey: string, lineRef: string): IndexedNoteSummary[] {
-    // 仅从元信息与 FTS 摘要字段投影轻量结构，禁止全表加载 f.body 正文。
-    const rows = host.store.db
-      .prepare(
-        `SELECT kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json, kf.entity_id,
-                COALESCE(f.anchor, '') AS fts_anchor,
-                COALESCE(f.topic, '') AS fts_topic,
-                COALESCE(f.conclusion, '') AS fts_conclusion
-         FROM workbench_knowledge_files kf
-         LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
-         WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'
-         ORDER BY kf.path ASC`,
-      )
-      .all(repoKey, lineRef) as Array<{
-        doc_id: number | bigint;
-        path: string;
-        blob_sha: string;
-        verify_state: VerifyState;
-        verify_reason: VerifyReason;
-        meta_json: string;
-        entity_id: string | null;
-        fts_anchor: string;
-        fts_topic: string;
-        fts_conclusion: string;
-      }>;
+  host: GraphServiceHost,
+  repoKey: string,
+  lineRef: string,
+): IndexedNoteSummary[] {
+  // 仅从元信息与 FTS 摘要字段投影轻量结构，禁止全表加载 f.body 正文。
+  const rows = host.store.db
+    .prepare(
+      `SELECT ${INDEXED_NOTE_SELECT_COLS}
+       FROM workbench_knowledge_files kf
+       LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+       WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'
+       ORDER BY kf.path ASC`,
+    )
+    .all(repoKey, lineRef) as IndexedNoteDbRow[];
 
-    const out: IndexedNoteSummary[] = [];
-    for (const r of rows) {
-      const meta = parseMetaJson(r.meta_json);
-      if (hasDecodeError(meta)) continue;
-      const noteId = r.entity_id ?? noteRefFromFilePath(r.path)?.noteId ?? r.path;
-      const rawKind = meta['noteKind'];
-      const kind: NoteKindV1 = typeof rawKind === 'string' ? (rawKind as NoteKindV1) : 'understanding';
-      const anchorStr = r.fts_anchor || (typeof meta['anchor'] === 'string' ? meta['anchor'] : '');
-      const anchor = parseAnchorString(anchorStr);
-      const extraAnchors = Array.isArray(meta['extraAnchors'])
-        ? meta['extraAnchors'].filter((x): x is string => typeof x === 'string')
-        : [];
-      const topic = r.fts_topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
-      const conclusion = r.fts_conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
-      const basisFiles = Array.isArray(meta['basisFiles'])
-        ? meta['basisFiles'].filter((x): x is string => typeof x === 'string' && isSafeCatalogPath(x))
-        : [];
-      const rawHashes = meta['basisHashes'];
-      const basisHashes =
-        rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)
-          ? (rawHashes as Record<string, string>)
-          : {};
-      const rawSymDigests = meta['basisSymbolDigests'];
-      const basisSymbolDigests =
-        rawSymDigests && typeof rawSymDigests === 'object' && !Array.isArray(rawSymDigests)
-          ? (rawSymDigests as Record<string, Record<string, string>>)
-          : undefined;
-      const implOnlyChangedPaths = Array.isArray(meta['implOnlyChangedPaths'])
-        ? meta['implOnlyChangedPaths'].filter((x): x is string => typeof x === 'string')
-        : undefined;
-      const hasBasisBaseline = basisFiles.every(bp => typeof basisHashes[bp] === 'string');
-      const rawTrust = meta['trustState'];
-      const trustState: NoteTrustState | undefined =
-        rawTrust === 'observed' || rawTrust === 'verified' ? rawTrust : undefined;
-      const updatedBy = typeof meta['updatedBy'] === 'string' ? meta['updatedBy'] : undefined;
-      const updatedAt = typeof meta['updatedAt'] === 'string' ? meta['updatedAt'] : undefined;
-      const supersedes = typeof meta['supersedes'] === 'string' ? meta['supersedes'] : undefined;
-      const bodyBytes =
-        typeof meta['bodyBytes'] === 'number' && Number.isFinite(meta['bodyBytes'])
-          ? meta['bodyBytes']
-          : 0;
-      const verifyReasons = [...extractVerifyReasons(meta, r.verify_state, r.verify_reason)];
-
-      out.push({
-        docId: Number(r.doc_id),
-        path: r.path,
-        blobSha: r.blob_sha,
-        noteId,
-        kind,
-        anchorStr,
-        anchor,
-        extraAnchors,
-        topic,
-        conclusion,
-        basisFiles,
-        basisHashes,
-        ...(basisSymbolDigests && Object.keys(basisSymbolDigests).length > 0 ? { basisSymbolDigests } : {}),
-        ...(implOnlyChangedPaths && implOnlyChangedPaths.length > 0 ? { implOnlyChangedPaths } : {}),
-        hasBasisBaseline,
-        ...(trustState !== undefined ? { trustState } : {}),
-        ...(updatedBy !== undefined ? { updatedBy } : {}),
-        ...(updatedAt !== undefined ? { updatedAt } : {}),
-        ...(supersedes !== undefined ? { supersedes } : {}),
-        bodyBytes,
-        verifyState: r.verify_state,
-        verifyReason: r.verify_reason,
-        verifyReasons,
-      });
-    }
-    return out;
+  const out: IndexedNoteSummary[] = [];
+  for (const r of rows) {
+    const mapped = mapKnowledgeRowToIndexedNoteSummary(r);
+    if (mapped) out.push(mapped);
   }
+  return out;
+}
+
+/** SQL 下推查询引用指定文件（`basisFiles` / `anchor` / `extraAnchors`）的笔记，使用 json_each 兼容重复 JSON 键并避免全表物化。 */
+export function listNotesLinkedToFile(
+  host: GraphServiceHost,
+  repoKey: string,
+  lineRef: string,
+  filePath: string,
+): IndexedNoteSummary[] {
+  const fileAnchor = `file:${filePath}`;
+  const rows = host.store.db
+    .prepare(
+      `WITH params AS (
+         SELECT ? AS rk, ? AS lr, ? AS file_anchor, ? AS file_path
+       )
+       SELECT ${INDEXED_NOTE_SELECT_COLS}
+       FROM workbench_knowledge_files kf
+       CROSS JOIN params p
+       LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+       WHERE kf.repo_key = p.rk
+         AND kf.line_ref = p.lr
+         AND kf.kind = 'note'
+         AND (
+           (f.anchor IS NOT NULL AND f.anchor != '' AND f.anchor = p.file_anchor)
+           OR (
+             json_valid(kf.meta_json) = 1
+             AND json_type(kf.meta_json) = 'object'
+             AND (
+               (
+                 (f.anchor IS NULL OR f.anchor = '')
+                 AND EXISTS (
+                   SELECT 1 FROM json_each(kf.meta_json) top
+                   WHERE top.key = 'anchor' AND top.type = 'text' AND top.value = p.file_anchor
+                 )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM json_each(kf.meta_json) top
+                 WHERE top.key = 'extraAnchors' AND top.type = 'array'
+                   AND EXISTS (
+                     SELECT 1 FROM json_each(top.value) je
+                     WHERE je.type = 'text' AND je.value = p.file_anchor
+                   )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM json_each(kf.meta_json) top
+                 WHERE top.key = 'basisFiles' AND top.type = 'array'
+                   AND EXISTS (
+                     SELECT 1 FROM json_each(top.value) je
+                     WHERE je.type = 'text' AND je.value = p.file_path
+                   )
+               )
+             )
+           )
+         )
+       ORDER BY kf.path ASC`,
+    )
+    .all(repoKey, lineRef, fileAnchor, filePath) as IndexedNoteDbRow[];
+
+  const out: IndexedNoteSummary[] = [];
+  for (const r of rows) {
+    const mapped = mapKnowledgeRowToIndexedNoteSummary(r);
+    if (!mapped) continue;
+    if (
+      mapped.basisFiles.includes(filePath)
+      || mapped.anchorStr === fileAnchor
+      || mapped.extraAnchors.includes(fileAnchor)
+    ) {
+      out.push(mapped);
+    }
+  }
+  return out;
+}
+
+/** SQL 下推查询锚定或交叉引用指定模块（`module:<id>` / `interface:<id>/*`）的笔记；使用 json_each + substr 防重复键与 LIKE 通配误匹配。 */
+export function listNotesLinkedToModule(
+  host: GraphServiceHost,
+  repoKey: string,
+  lineRef: string,
+  moduleId: string,
+): IndexedNoteSummary[] {
+  const modAnchor = `module:${moduleId}`;
+  const ifacePrefix = `interface:${moduleId}/`;
+  const rows = host.store.db
+    .prepare(
+      `WITH params AS (
+         SELECT ? AS rk, ? AS lr, ? AS mod_anchor, ? AS iface_prefix, length(?) AS iface_len
+       )
+       SELECT ${INDEXED_NOTE_SELECT_COLS}
+       FROM workbench_knowledge_files kf
+       CROSS JOIN params p
+       LEFT JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+       WHERE kf.repo_key = p.rk
+         AND kf.line_ref = p.lr
+         AND kf.kind = 'note'
+         AND (
+           (
+             f.anchor IS NOT NULL
+             AND f.anchor != ''
+             AND (
+               f.anchor = p.mod_anchor
+               OR (length(f.anchor) >= p.iface_len AND substr(f.anchor, 1, p.iface_len) = p.iface_prefix)
+             )
+           )
+           OR (
+             json_valid(kf.meta_json) = 1
+             AND json_type(kf.meta_json) = 'object'
+             AND (
+               (
+                 (f.anchor IS NULL OR f.anchor = '')
+                 AND EXISTS (
+                   SELECT 1 FROM json_each(kf.meta_json) top
+                   WHERE top.key = 'anchor'
+                     AND top.type = 'text'
+                     AND (
+                       top.value = p.mod_anchor
+                       OR (length(top.value) >= p.iface_len AND substr(top.value, 1, p.iface_len) = p.iface_prefix)
+                     )
+                 )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM json_each(kf.meta_json) top
+                 WHERE top.key = 'extraAnchors'
+                   AND top.type = 'array'
+                   AND EXISTS (
+                     SELECT 1 FROM json_each(top.value) je
+                     WHERE je.type = 'text'
+                       AND (
+                         je.value = p.mod_anchor
+                         OR (length(je.value) >= p.iface_len AND substr(je.value, 1, p.iface_len) = p.iface_prefix)
+                       )
+                   )
+               )
+             )
+           )
+         )
+       ORDER BY kf.path ASC`,
+    )
+    .all(repoKey, lineRef, modAnchor, ifacePrefix, ifacePrefix) as IndexedNoteDbRow[];
+
+  const out: IndexedNoteSummary[] = [];
+  for (const r of rows) {
+    const mapped = mapKnowledgeRowToIndexedNoteSummary(r);
+    if (!mapped) continue;
+    if (
+      anchorMatchesModuleId(mapped.anchorStr, moduleId)
+      || mapped.extraAnchors.some(extra => anchorMatchesModuleId(extra, moduleId))
+    ) {
+      out.push(mapped);
+    }
+  }
+  return out;
+}
+
+/** 查询当前工作线已注册笔记引用的所有安全 `basisFiles` 路径集合，供调度器与写钩子识别相关源码改写。 */
+export function listRegisteredBasisFiles(
+  store: WorkbenchSqlStore,
+  repoKey: string,
+  lineRef: string,
+): Set<string> {
+  const rows = store.db
+    .prepare(
+      `SELECT meta_json
+       FROM workbench_knowledge_files
+       WHERE repo_key = ? AND line_ref = ? AND kind = 'note'`,
+    )
+    .all(repoKey, lineRef) as Array<{ meta_json: string }>;
+
+  const basis = new Set<string>();
+  for (const row of rows) {
+    const meta = parseMetaJson(row.meta_json);
+    if (hasDecodeError(meta)) continue;
+    const raw = meta['basisFiles'];
+    if (!Array.isArray(raw)) continue;
+    for (const p of raw) {
+      if (typeof p === 'string' && isSafeCatalogPath(p)) {
+        basis.add(p);
+      }
+    }
+  }
+  return basis;
+}
+
+/** 判断指定 `(repoKey, lineRef)` 是否已存在任何已索引知识库行，用于冷库写钩子保守降级探针。 */
+export function hasIndexedKnowledgeRows(
+  store: WorkbenchSqlStore,
+  repoKey: string,
+  lineRef: string,
+): boolean {
+  const row = store.db
+    .prepare(
+      `SELECT 1
+       FROM workbench_knowledge_files
+       WHERE repo_key = ? AND line_ref = ?
+       LIMIT 1`,
+    )
+    .get(repoKey, lineRef);
+  return row !== undefined;
+}
 
 
 export function listStaleRows(

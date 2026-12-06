@@ -34,9 +34,11 @@ export interface DshToolDefinition {
 export interface DshAgentLike {
   readonly id?: string;
   readonly preset?: string;
+  readonly lineRef?: string;
   readonly session?: {
     readonly header?: {
       readonly cwd?: string;
+      readonly lineRef?: string;
     };
   };
   readonly ctx: {
@@ -55,6 +57,7 @@ export interface DshAgentLike {
 
 export interface GraphToolBindingOptions {
   readonly actorRole?: string;
+  readonly resolveLineRef?: (exec: DshToolRunContext) => string | undefined;
 }
 
 /**
@@ -96,9 +99,18 @@ export function createWorkbenchGraphTools(
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
+      const lineRef = options.resolveLineRef?.(exec);
       const target = typeof args['target'] === 'string' ? args['target'] : 'architecture';
       const depth = typeof args['depth'] === 'number' ? args['depth'] : undefined;
-      const result = await service.look(root, target, depth !== undefined ? { depth } : {}, exec.signal);
+      const result = await service.look(
+        root,
+        target,
+        {
+          ...(depth !== undefined ? { depth } : {}),
+          ...(lineRef ? { lineRef } : {}),
+        },
+        exec.signal,
+      );
       return result as unknown as Record<string, unknown>;
     },
   };
@@ -135,12 +147,18 @@ export function createWorkbenchGraphTools(
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
+      const lineRef = options.resolveLineRef?.(exec);
       const query = typeof args['query'] === 'string' ? args['query'] : '';
       const rawKind = args['kind'];
       const kind =
         rawKind === 'module' || rawKind === 'file' || rawKind === 'note' || rawKind === 'all' ? rawKind : 'all';
       const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
-      const result = await service.find(root, query, { kind, limit }, exec.signal);
+      const result = await service.find(
+        root,
+        query,
+        { kind, limit, ...(lineRef ? { lineRef } : {}) },
+        exec.signal,
+      );
       return result as unknown as Record<string, unknown>;
     },
   };
@@ -258,6 +276,7 @@ export function createWorkbenchGraphTools(
           ? args['expected_write_rev']
           : undefined;
 
+      const lineRef = options.resolveLineRef?.(exec);
       const result = await service.recordNote(root, {
         ...(noteId !== undefined ? { noteId } : {}),
         anchor: typeof args['anchor'] === 'string' ? args['anchor'] : '',
@@ -272,7 +291,7 @@ export function createWorkbenchGraphTools(
         ...(supersedes !== undefined ? { supersedes } : {}),
         ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
         ...(boundRole !== undefined ? { actorRole: boundRole } : {}),
-      });
+      }, lineRef ? { lineRef } : {});
       return result as unknown as Record<string, unknown>;
     },
   };
@@ -286,6 +305,7 @@ export function createWorkbenchGraphTools(
 export function createScribeMaintenanceTools(
   service: WorkbenchGraphService,
   resolveWorkspaceRoot: (exec: DshToolRunContext) => string,
+  options: GraphToolBindingOptions = {},
 ): DshToolDefinition[] {
   const graphLint: DshToolDefinition = {
     name: 'graph_lint',
@@ -351,10 +371,12 @@ export function createScribeMaintenanceTools(
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
+      const lineRef = options.resolveLineRef?.(exec);
       const opts: KnowledgeLintOptions = {
         ...(typeof args['max_note_body_bytes'] === 'number' ? { maxNoteBodyBytes: args['max_note_body_bytes'] } : {}),
         ...(typeof args['max_module_notes'] === 'number' ? { maxModuleNotes: args['max_module_notes'] } : {}),
         ...(typeof args['max_module_total_bytes'] === 'number' ? { maxModuleTotalBytes: args['max_module_total_bytes'] } : {}),
+        ...(lineRef ? { lineRef } : {}),
       };
       const report = await service.lintKnowledge(root, opts, exec.signal);
       return report as unknown as Record<string, unknown>;
@@ -393,6 +415,7 @@ export function createScribeMaintenanceTools(
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
+      const lineRef = options.resolveLineRef?.(exec);
       const action = args['action'];
       const expectedWriteRev =
         typeof args['expected_write_rev'] === 'number' && Number.isSafeInteger(args['expected_write_rev'])
@@ -409,6 +432,7 @@ export function createScribeMaintenanceTools(
         return (await service.verifyNote(root, noteId, {
           updatedBy,
           ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
+          ...(lineRef ? { lineRef } : {}),
         })) as unknown as Record<string, unknown>;
       }
 
@@ -417,6 +441,7 @@ export function createScribeMaintenanceTools(
         if (!noteId) return { status: 'rejected', reason: 'note_id is required for archive_note' };
         return (await service.archiveNote(root, noteId, {
           ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
+          ...(lineRef ? { lineRef } : {}),
         })) as unknown as Record<string, unknown>;
       }
 
@@ -438,7 +463,7 @@ export function createScribeMaintenanceTools(
         if (typeof decoded === 'string') {
           return { status: 'rejected', reason: decoded };
         }
-        const res = await service.writeArchitecture(root, decoded as ArchitectureFileV1);
+        const res = await service.writeArchitecture(root, decoded as ArchitectureFileV1, lineRef ? { lineRef } : {});
         return { status: 'updated', ...res };
       }
 
@@ -464,7 +489,7 @@ export function createScribeMaintenanceTools(
         if (typeof decoded === 'string') {
           return { status: 'rejected', reason: decoded };
         }
-        const res = await service.writeModule(root, decoded as ModuleFileV1);
+        const res = await service.writeModule(root, decoded as ModuleFileV1, lineRef ? { lineRef } : {});
         return { status: 'updated', ...res };
       }
 
@@ -478,6 +503,7 @@ export function createScribeMaintenanceTools(
         const res = await service.deepenArchitecture(root, {
           ...(moduleId !== undefined ? { moduleId } : {}),
           ...(maxDepth !== undefined ? { maxDepth } : {}),
+          ...(lineRef ? { lineRef } : {}),
         });
         return { status: 'deepened', ...res };
       }

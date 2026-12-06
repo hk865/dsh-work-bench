@@ -2,7 +2,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import type { CodeAnalysisService, FreshnessMode } from '@dsh-workbench/code-analysis';
 import { SqlCodeIndexStore } from './code-index-store.js';
-import { isTrackedKnowledgePath } from './git-probe.js';
 import { resolveSharedSqlStore } from './schema.js';
 import { WorkbenchGraphService } from './service.js';
 import {
@@ -119,19 +118,67 @@ function resolveAgentWorkspaceRoot(
   return resolveAgentWorkspaceRootStrict(ctx, agent, fallbackRoot) ?? process.cwd();
 }
 
+function resolveAgentLineRef(ctx: Context, agent?: DshAgentLike): string | undefined {
+  if (typeof agent?.lineRef === 'string' && agent.lineRef.trim().length > 0) {
+    return agent.lineRef.trim();
+  }
+  const fromHeader = agent?.session?.header?.lineRef;
+  if (typeof fromHeader === 'string' && fromHeader.trim().length > 0) {
+    return fromHeader.trim();
+  }
+  const lineRefs = (ctx as unknown as { get?: (key: string) => unknown }).get?.('lineRefs') as
+    | { get?: (session: unknown) => string | undefined }
+    | undefined;
+  const fromCtx = agent?.session ? lineRefs?.get?.(agent.session) : undefined;
+  return typeof fromCtx === 'string' && fromCtx.trim().length > 0 ? fromCtx.trim() : undefined;
+}
+
+const CANDIDATE_PATH_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'target',
+  'old_path',
+  'new_path',
+  'source',
+  'destination',
+  'from',
+  'to',
+  'src',
+  'dest',
+] as const;
+
+function collectPathsFromRecord(rec: Record<string, unknown>, out: string[]): void {
+  for (const key of CANDIDATE_PATH_KEYS) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.length > 0) {
+      out.push(val);
+    }
+  }
+}
+
 function extractCandidatePaths(args: unknown): string[] {
   if (!args || typeof args !== 'object') return [];
   const rec = args as Record<string, unknown>;
   const out: string[] = [];
-  for (const key of ['path', 'file_path', 'filePath', 'target', 'old_path', 'new_path', 'source', 'destination']) {
-    if (typeof rec[key] === 'string' && rec[key].length > 0) out.push(rec[key]);
-  }
+  collectPathsFromRecord(rec, out);
   if (Array.isArray(rec['paths'])) {
     for (const item of rec['paths']) {
       if (typeof item === 'string' && item.length > 0) out.push(item);
     }
   }
-  return out;
+  for (const arrKey of ['edits', 'files', 'changes'] as const) {
+    const list = rec[arrKey];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item === 'string' && item.length > 0) {
+        out.push(item);
+      } else if (item && typeof item === 'object') {
+        collectPathsFromRecord(item as Record<string, unknown>, out);
+      }
+    }
+  }
+  return [...new Set(out)];
 }
 
 export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
@@ -171,7 +218,9 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
     if (config.registerTools !== false && typeof agent.ctx?.tools?.register === 'function') {
       const resolveRoot = (exec: DshToolRunContext): string =>
         resolveAgentWorkspaceRoot(ctx, exec.agent ?? agent, config.defaultWorkspaceRoot);
-      const baseTools = createWorkbenchGraphTools(service, resolveRoot, { actorRole: role });
+      const resolveLineRef = (exec: DshToolRunContext): string | undefined =>
+        resolveAgentLineRef(ctx, exec.agent ?? agent);
+      const baseTools = createWorkbenchGraphTools(service, resolveRoot, { actorRole: role, resolveLineRef });
       // 秘书保持只读（仅挂 graph_look / graph_find），不挂写笔记工具；Scribe 额外挂载维护工具；Worker 保持 3 个 M2 工具。
       const toolsToRegister =
         role === 'secretary'
@@ -181,7 +230,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
         agent.ctx.tools.register(tool);
       }
       if (role === 'scribe') {
-        for (const scribeTool of createScribeMaintenanceTools(service, resolveRoot)) {
+        for (const scribeTool of createScribeMaintenanceTools(service, resolveRoot, { resolveLineRef })) {
           agent.ctx.tools.register(scribeTool);
         }
       }
@@ -197,7 +246,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
         order: 90,
         text: async () => {
           const root = resolveAgentWorkspaceRoot(ctx, agent, config.defaultWorkspaceRoot);
-          return (await service.getStaleSummary(root)) ?? '';
+          return (await service.getStaleSummary(root, resolveAgentLineRef(ctx, agent))) ?? '';
         },
       });
     }
@@ -217,29 +266,56 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
     if (typeof offCreated === 'function') disposers.push(offCreated);
   }
 
-  // 事件监听独立于 registerTools，保证写入 .workbench/ 或运行 shell 后能异步合并触发对账。
+  // 事件监听独立于 registerTools，保证写入 .workbench/、依据源码或运行 shell 后能异步合并触发对账。
   const offToolResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
     const exec = rawExec as { name?: unknown; arguments?: unknown; args?: unknown; agent?: DshAgentLike } | undefined;
+    // Reviewer 四层盲审隔离：事件钩子最先拦截，禁止读取任何知识库元数据或触发对账探测。
+    if (isReviewerAgent(exec?.agent)) return;
+
     const result = rawResult as { isError?: unknown } | undefined;
     const toolName = typeof exec?.name === 'string' ? exec.name : '';
     const root = resolveAgentWorkspaceRootStrict(ctx, exec?.agent, config.defaultWorkspaceRoot);
     if (!root) return;
+    const lineRef = resolveAgentLineRef(ctx, exec?.agent);
 
     if (toolName === 'bash' || toolName === 'pwsh') {
-      void service.scheduleReconcile(root, { trigger: 'run_end', probeFirst: true }).catch(() => undefined);
+      void service
+        .scheduleReconcile(root, { trigger: 'run_end', probeFirst: true, ...(lineRef ? { lineRef } : {}) })
+        .catch(() => undefined);
       return;
     }
 
-    if (KNOWLEDGE_WRITE_TOOLS.has(toolName) && result?.isError !== true) {
-      const paths = extractCandidatePaths(exec?.arguments ?? exec?.args);
-      if (paths.length === 0) {
-        void service.scheduleReconcile(root, { trigger: 'run_end', probeFirst: true }).catch(() => undefined);
-      } else if (paths.some(p => isTrackedKnowledgePath(p))) {
+    if (KNOWLEDGE_WRITE_TOOLS.has(toolName)) {
+      const rawArgs = exec?.arguments ?? exec?.args;
+      const paths = extractCandidatePaths(rawArgs);
+      if (result?.isError === true || toolName === 'patch' || toolName === 'apply_patch' || paths.length === 0) {
         void service
-          .markDirty(root)
-          .then(() => service.scheduleReconcile(root, { trigger: 'run_end' }))
+          .scheduleReconcile(root, { trigger: 'run_end', probeFirst: true, ...(lineRef ? { lineRef } : {}) })
           .catch(() => undefined);
+        return;
       }
+      const argRec = rawArgs && typeof rawArgs === 'object' ? (rawArgs as Record<string, unknown>) : undefined;
+      const argCwd = typeof argRec?.['cwd'] === 'string' ? argRec['cwd'] : undefined;
+      void service
+        .isRelevantWriteTarget(root, paths, {
+          ...(argCwd ? { cwd: argCwd } : {}),
+          ...(lineRef ? { lineRef } : {}),
+        })
+        .then(relevance => {
+          if (relevance === 'matched') {
+            return (lineRef ? service.markDirty(root, lineRef) : service.markDirty(root))
+              .then(() => service.scheduleReconcile(root, { trigger: 'run_end', ...(lineRef ? { lineRef } : {}) }));
+          }
+          if (relevance === 'unknown') {
+            return service.scheduleReconcile(root, {
+              trigger: 'run_end',
+              probeFirst: true,
+              ...(lineRef ? { lineRef } : {}),
+            });
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
     }
   });
   if (typeof offToolResult === 'function') disposers.push(offToolResult);
@@ -251,7 +327,10 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
       if (isMasterAgent(payload.agent) || isReviewerAgent(payload.agent)) return;
       const root = resolveAgentWorkspaceRootStrict(ctx, payload.agent, config.defaultWorkspaceRoot);
       if (!root) return;
-      void service.scheduleReconcile(root, { trigger: 'run_end', probeFirst: true }).catch(() => undefined);
+      const lineRef = resolveAgentLineRef(ctx, payload.agent);
+      void service
+        .scheduleReconcile(root, { trigger: 'run_end', probeFirst: true, ...(lineRef ? { lineRef } : {}) })
+        .catch(() => undefined);
     });
     if (typeof offAgentStatus === 'function') disposers.push(offAgentStatus);
   }

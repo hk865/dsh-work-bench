@@ -3,7 +3,7 @@
  * 持有 SQLite Store、Reconcile 调度器与上下文投影绑定，将各领域操作委托至专用子模块。
  */
 import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, dirname, resolve, sep } from 'node:path';
 import { CodeAnalysisService, type FreshnessMode } from '@dsh-workbench/code-analysis';
 import { parseStoredAnchor, type SnapshotAnchors, type WorkspaceAnchor } from './anchor.js';
 import { runBootstrapArchitecture, runDeepenArchitecture } from './architecture-bootstrap.js';
@@ -17,11 +17,15 @@ import {
   type RoleContextProvider,
   type StaleKnowledgeProjectionRow,
 } from './context-projection.js';
-import { probeGitStatusV2 } from './git-probe.js';
+import { isTrackedKnowledgePath, probeGitStatusV2 } from './git-probe.js';
 import { loadSqlBuiltinSlicePage, sqlScopeRevision } from './projection-sql.js';
 import { inSqliteReadSnapshot } from './sqlite-hash.js';
 import {
+  hasIndexedKnowledgeRows,
   listIndexedNotes as runListIndexedNotes,
+  listNotesLinkedToFile as runListNotesLinkedToFile,
+  listNotesLinkedToModule as runListNotesLinkedToModule,
+  listRegisteredBasisFiles,
   listStaleRows as runListStaleRows,
   loadCatalogFromSqlCache as runLoadCatalogFromSqlCache,
   resolveUniqueNoteLocation as runResolveUniqueNoteLocation,
@@ -183,7 +187,10 @@ export class WorkbenchGraphService {
     this.defaultLineRef = options.defaultLineRef ?? 'main';
     this.defaultFreshnessMode = options.defaultFreshnessMode ?? 'hybrid';
     this.probeFn = options.probeFn ?? probeGitStatusV2;
-    this.scheduler = new ReconcileScheduler({ probeFn: this.probeFn });
+    this.scheduler = new ReconcileScheduler({
+      probeFn: this.probeFn,
+      getRegisteredBasisFiles: (repoKey, lineRef) => listRegisteredBasisFiles(this.store, repoKey, lineRef),
+    });
   }
 
   /** 注册可插拔领域知识 / 项目记忆只读源（按唯一 id 管理，返回幂等注销函数）。 */
@@ -353,6 +360,114 @@ export class WorkbenchGraphService {
     return this.scheduler;
   }
 
+  /** 判断写工具涉及的路径是否命中 `.workbench/`、已注册 `basisFiles` 或覆盖其目录前缀，冷库或无法解析时返回 `unknown`。 */
+  async isRelevantWriteTarget(
+    workspaceRoot: string,
+    rawPaths: readonly string[],
+    opts: { lineRef?: string; cwd?: string } = {},
+  ): Promise<'matched' | 'unmatched' | 'unknown'> {
+    if (rawPaths.length === 0) return 'unknown';
+
+    const resolvedWorkspaceRoot = resolve(workspaceRoot);
+    const realRoot = await realpath(resolvedWorkspaceRoot);
+    const repoKey = repoKeyFor(realRoot);
+    const lineRef = opts.lineRef ?? this.defaultLineRef;
+
+    const rawBaseDir = opts.cwd && opts.cwd.trim().length > 0
+      ? resolve(resolvedWorkspaceRoot, opts.cwd.trim().replace(/\\/g, '/'))
+      : resolvedWorkspaceRoot;
+    const realBaseDir = opts.cwd && opts.cwd.trim().length > 0
+      ? await realpath(rawBaseDir).catch(() => resolve(realRoot, opts.cwd!.trim().replace(/\\/g, '/')))
+      : realRoot;
+
+    const extractContainedRel = (absPath: string, rootDir: string): string | null => {
+      if (absPath === rootDir) return '.';
+      if (absPath.startsWith(rootDir + sep)) {
+        const rel = absPath.slice(rootDir.length + 1).split(sep).join('/').replace(/\/+$/, '');
+        return rel.length > 0 ? rel : '.';
+      }
+      return null;
+    };
+
+    const resolveTargetCandidates = async (raw: string): Promise<{ candidates: string[]; valid: boolean }> => {
+      if (typeof raw !== 'string') return { candidates: [], valid: false };
+      const trimmed = raw.trim();
+      if (trimmed.length === 0 || trimmed.includes('\0')) return { candidates: [], valid: false };
+      const slashPath = trimmed.replace(/\\/g, '/');
+      const candidates = new Set<string>();
+
+      const absFromReal = resolve(realBaseDir, slashPath);
+      const fromReal = extractContainedRel(absFromReal, realRoot);
+      if (fromReal !== null) candidates.add(fromReal);
+
+      const absFromRaw = resolve(rawBaseDir, slashPath);
+      const fromRaw = extractContainedRel(absFromRaw, resolvedWorkspaceRoot);
+      if (fromRaw !== null) candidates.add(fromRaw);
+
+      // 沿目标路径向上寻找最近存在的祖先目录做 realpath 归一化，覆盖工作区内符号链接目录（含尚未创建的子路径）。
+      const tryResolveRealAncestors = async (absPath: string): Promise<void> => {
+        const trailing: string[] = [];
+        let cur = absPath;
+        while (true) {
+          const realCur = await realpath(cur).catch(() => null);
+          if (realCur !== null) {
+            const mappedAbs = trailing.length > 0 ? resolve(realCur, ...trailing.reverse()) : realCur;
+            const mappedRel = extractContainedRel(mappedAbs, realRoot);
+            if (mappedRel !== null) candidates.add(mappedRel);
+            return;
+          }
+          const parent = dirname(cur);
+          if (parent === cur) return;
+          trailing.push(basename(cur));
+          cur = parent;
+        }
+      };
+
+      await tryResolveRealAncestors(absFromReal);
+      if (absFromRaw !== absFromReal) {
+        await tryResolveRealAncestors(absFromRaw);
+      }
+
+      return { candidates: [...candidates], valid: candidates.size > 0 };
+    };
+
+    const normalizedPaths: string[] = [];
+    let hasUnknown = false;
+    for (const raw of rawPaths) {
+      const resolved = await resolveTargetCandidates(raw);
+      if (!resolved.valid) {
+        hasUnknown = true;
+      } else {
+        normalizedPaths.push(...resolved.candidates);
+      }
+    }
+
+    for (const rel of normalizedPaths) {
+      if (rel === '.' || isTrackedKnowledgePath(rel)) {
+        return 'matched';
+      }
+    }
+
+    if (!hasIndexedKnowledgeRows(this.store, repoKey, lineRef)) {
+      return 'unknown';
+    }
+
+    const registeredBasis = listRegisteredBasisFiles(this.store, repoKey, lineRef);
+    for (const rel of normalizedPaths) {
+      if (registeredBasis.has(rel)) {
+        return 'matched';
+      }
+      const prefix = `${rel}/`;
+      for (const bp of registeredBasis) {
+        if (bp.startsWith(prefix)) {
+          return 'matched';
+        }
+      }
+    }
+
+    return hasUnknown ? 'unknown' : 'unmatched';
+  }
+
   /** 同步标脏或按已知根路径推进请求代次（供 write 工具事件调用）。 */
   async markDirty(workspaceRoot: string, lineRef?: string): Promise<void> {
     const realRoot = await realpath(resolve(workspaceRoot));
@@ -443,6 +558,10 @@ export class WorkbenchGraphService {
       loadCatalogFromSqlCache: (repoKey, lineRef) => runLoadCatalogFromSqlCache(this.asHost(), repoKey, lineRef),
       getVerifiedCatalogSnapshot: repoKey => this.verifiedCatalogCache.get(repoKey) ?? null,
       listIndexedNotes: (repoKey, lineRef) => runListIndexedNotes(this.asHost(), repoKey, lineRef),
+      listNotesLinkedToFile: (repoKey, lineRef, filePath) =>
+        runListNotesLinkedToFile(this.asHost(), repoKey, lineRef, filePath),
+      listNotesLinkedToModule: (repoKey, lineRef, moduleId) =>
+        runListNotesLinkedToModule(this.asHost(), repoKey, lineRef, moduleId),
       listStaleRows: (repoKey, lineRef) => runListStaleRows(this.asHost(), repoKey, lineRef),
       reconcile: (workspaceRoot, opts, signal) => this.reconcile(workspaceRoot, opts, signal),
       loadArchitecture: (workspaceRoot, signal) => this.loadArchitecture(workspaceRoot, signal),

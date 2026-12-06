@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import {
   CodeAnalysisService,
   PathBoundary,
-  diffSymbolSignatureMaps,
+  computeSymbolSignatureMapFromBytes,
   gitBlobId,
   type FileSymbolSignatureMapResult,
   type FreshnessMode,
@@ -35,6 +35,7 @@ import {
 import { probeGitStatusV2 } from './git-probe.js';
 import {
   ReconcileScheduler,
+  recordReconciledProbeObservation,
   type KnowledgeProbeFn,
 } from './reconcile-scheduler.js';
 import {
@@ -105,11 +106,11 @@ import {
 
 const execFileAsync = promisify(execFile);
 const {
-  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, extractTextSnippet,
-  extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
-  matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
-  repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
-  validateSafeRelativeSegment, writeFileAtomicUnderRoot,
+  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, evaluateNoteBasisFreshness,
+  extractTextSnippet, extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError,
+  isPathDeletable, matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState,
+  readGitHeadOid, repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown,
+  truncateUtf8, validateSafeRelativeSegment, writeFileAtomicUnderRoot,
 } = helpers;
 
 
@@ -258,14 +259,21 @@ export async function runReconcile(
       if (meta['decodeError']) {
         reasonsSet.add('decode_error');
       }
-      if (decodedNote && decodedNote.basisFiles.length > 0) {
-        const hasMissingBaseline = decodedNote.basisFiles.some(
-          bp => typeof decodedNote?.basisHashes?.[bp] !== 'string',
-        );
-        if (hasMissingBaseline) {
-          reasonsSet.add('basis_unbaselined');
+      if (decodedNote) {
+        if (decodedNote.basisFiles.length > 0) {
+          const hasMissingBaseline = decodedNote.basisFiles.some(
+            bp => typeof decodedNote?.basisHashes?.[bp] !== 'string',
+          );
+          if (hasMissingBaseline) {
+            reasonsSet.add('basis_unbaselined');
+          } else {
+            reasonsSet.delete('basis_unbaselined');
+          }
         } else {
-          reasonsSet.delete('basis_unbaselined');
+          // 笔记移除全部 basisFiles 后不会进入 pass 2，需在此同步清除历史依据类待核验标记。
+          for (const br of BASIS_PENDING_REASONS) {
+            reasonsSet.delete(br);
+          }
         }
       }
 
@@ -408,21 +416,70 @@ export async function runReconcile(
       parsedBasisRows.push({ row, meta, basisFiles, basisHashes, basisSymbolDigests, prevImplOnlyPaths });
     }
 
+    const basisTokens = new Map<string, string>();
     if (allBasisPaths.size > 0) {
-      const liveBasis = await computeBasisHashes(realRoot, [...allBasisPaths]);
-      const missingSet = new Set(liveBasis.missing);
-      const codeAnalysis = host.getCodeAnalysis();
-      const liveSigCache = new Map<string, FileSymbolSignatureMapResult>();
-      const getLiveSymbolMap = async (relPath: string): Promise<FileSymbolSignatureMapResult | null> => {
-        if (typeof codeAnalysis.computeSymbolSignatureMap !== 'function') return null;
-        if (liveSigCache.has(relPath)) return liveSigCache.get(relPath)!;
-        try {
-          const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
-          liveSigCache.set(relPath, res);
-          return res;
-        } catch {
-          return null;
+      // 预收集带声明指纹基线的历史预期哈希，仅在当前文件哈希与预期不符时按需流式提取符号，避免全量驻留字节。
+      const expectedHashesByPath = new Map<string, Set<string>>();
+      for (const item of parsedBasisRows) {
+        for (const bp of item.basisFiles) {
+          const expectedHash = item.basisHashes[bp];
+          const baselineSyms = item.basisSymbolDigests[bp];
+          if (typeof expectedHash === 'string' && baselineSyms && Object.keys(baselineSyms).length > 0) {
+            let set = expectedHashesByPath.get(bp);
+            if (!set) {
+              set = new Set<string>();
+              expectedHashesByPath.set(bp, set);
+            }
+            set.add(expectedHash);
+          }
         }
+      }
+
+      const codeAnalysis = host.getCodeAnalysis();
+      const liveSigCache = new Map<string, FileSymbolSignatureMapResult | null>();
+      const liveBasis = await computeBasisHashes(realRoot, [...allBasisPaths], {
+        onFileBytes: (relPath, bytes, sha1) => {
+          const expectedSet = expectedHashesByPath.get(relPath);
+          if (!expectedSet) return;
+          let anyDiff = false;
+          for (const exp of expectedSet) {
+            if (exp !== sha1) {
+              anyDiff = true;
+              break;
+            }
+          }
+          if (!anyDiff) return;
+          try {
+            liveSigCache.set(relPath, computeSymbolSignatureMapFromBytes(relPath, bytes));
+          } catch {
+            liveSigCache.set(relPath, null);
+          }
+        },
+      });
+      for (const bp of allBasisPaths) {
+        if (liveBasis.hashes[bp] !== undefined) {
+          basisTokens.set(bp, `hash:${liveBasis.hashes[bp]}`);
+        } else if (liveBasis.missing.includes(bp)) {
+          basisTokens.set(bp, 'missing');
+        } else {
+          const err = liveBasis.errors.find(e => e.path === bp);
+          basisTokens.set(bp, err ? `error:${err.reason}` : 'unknown');
+        }
+      }
+
+      const resolveLiveSymbolMap = async (relPath: string): Promise<FileSymbolSignatureMapResult | null> => {
+        if (liveSigCache.has(relPath)) return liveSigCache.get(relPath)!;
+        if (typeof codeAnalysis.computeSymbolSignatureMap === 'function') {
+          try {
+            const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
+            liveSigCache.set(relPath, res);
+            return res;
+          } catch {
+            liveSigCache.set(relPath, null);
+            return null;
+          }
+        }
+        return null;
       };
 
       const pendingBasisUpdates: Array<{
@@ -435,62 +492,36 @@ export async function runReconcile(
       }> = [];
 
       for (const item of parsedBasisRows) {
-        const hasMissing = item.basisFiles.some(bp => missingSet.has(bp));
-        const hasUnbaselined = item.basisFiles.some(bp => typeof item.basisHashes[bp] !== 'string');
-        let hasChanged = false;
-        const implOnlyPaths: string[] = [];
-
-        for (const bp of item.basisFiles) {
-          const expected = item.basisHashes[bp];
-          const actual = liveBasis.hashes[bp];
-          if (typeof expected !== 'string' || actual === undefined || actual === expected) {
-            continue;
-          }
-          // 依据文件 blobSha 改变时，若保存了公开导出声明指纹且实时声明表面一致，则降级记为 impl_only_changed 而非强标脏。
-          const baselineSyms = item.basisSymbolDigests[bp];
-          if (baselineSyms && Object.keys(baselineSyms).length > 0) {
-            const liveSymRes = await getLiveSymbolMap(bp);
-            if (liveSymRes?.status === 'ready') {
-              const diff = diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName);
-              if (!diff.changed) {
-                implOnlyPaths.push(bp);
-                continue;
-              }
-            }
-          }
-          hasChanged = true;
-        }
-        implOnlyPaths.sort();
-
-        const reasons = extractVerifyReasons(item.meta, item.row.verify_state, item.row.verify_reason);
-        const prevReasonsJson = JSON.stringify(projectVerifyState(reasons).verifyReasons);
+        const existingReasons = extractVerifyReasons(item.meta, item.row.verify_state, item.row.verify_reason);
+        const prevReasonsJson = JSON.stringify(projectVerifyState(existingReasons).verifyReasons);
         const prevImplJson = JSON.stringify(item.prevImplOnlyPaths);
-        const nextImplJson = JSON.stringify(implOnlyPaths);
 
-        for (const br of BASIS_PENDING_REASONS) {
-          reasons.delete(br);
-        }
-        if (hasMissing) reasons.add('basis_missing');
-        if (hasChanged) reasons.add('basis_changed');
-        if (hasUnbaselined) reasons.add('basis_unbaselined');
+        const evaluated = await evaluateNoteBasisFreshness({
+          basisFiles: item.basisFiles,
+          basisHashes: item.basisHashes,
+          basisSymbolDigests: item.basisSymbolDigests,
+          liveBasis,
+          existingReasons,
+          resolveLiveSymbolMap,
+        });
 
-        const projected = projectVerifyState(reasons);
-        const nextReasonsJson = JSON.stringify(projected.verifyReasons);
-        if (projected.verifyState === 'needs_verification') {
+        const nextReasonsJson = JSON.stringify(evaluated.verifyReasons);
+        const nextImplJson = JSON.stringify(evaluated.implOnlyChangedPaths);
+        if (evaluated.verifyState === 'needs_verification') {
           stalePathsSet.add(item.row.path);
         } else {
           stalePathsSet.delete(item.row.path);
         }
 
         if (
-          projected.verifyState !== item.row.verify_state
-          || projected.verifyReason !== item.row.verify_reason
+          evaluated.verifyState !== item.row.verify_state
+          || evaluated.verifyReason !== item.row.verify_reason
           || prevReasonsJson !== nextReasonsJson
           || prevImplJson !== nextImplJson
         ) {
-          const nextMeta: Record<string, unknown> = { ...item.meta, verifyReasons: projected.verifyReasons };
-          if (implOnlyPaths.length > 0) {
-            nextMeta['implOnlyChangedPaths'] = implOnlyPaths;
+          const nextMeta: Record<string, unknown> = { ...item.meta, verifyReasons: evaluated.verifyReasons };
+          if (evaluated.implOnlyChangedPaths.length > 0) {
+            nextMeta['implOnlyChangedPaths'] = evaluated.implOnlyChangedPaths;
           } else {
             delete nextMeta['implOnlyChangedPaths'];
           }
@@ -498,8 +529,8 @@ export async function runReconcile(
             docId: Number(item.row.doc_id),
             writeRev: item.row.write_rev,
             path: item.row.path,
-            nextState: projected.verifyState,
-            nextReason: projected.verifyReason,
+            nextState: evaluated.verifyState,
+            nextReason: evaluated.verifyReason,
             nextMetaJson: JSON.stringify(nextMeta),
           });
         }
@@ -507,6 +538,7 @@ export async function runReconcile(
 
       if (pendingBasisUpdates.length > 0) {
         const staleOverrides: Array<{ path: string; isStale: boolean }> = [];
+        let needsFollowupMarkDirty = false;
         host.store.atomic(() => {
           const updateStmt = host.store.db.prepare(
             `UPDATE workbench_knowledge_files
@@ -525,19 +557,25 @@ export async function runReconcile(
               upd.docId,
               upd.writeRev,
             );
-            // 若 CAS 竞争失败，重读已提交状态以决定 stalePathsSet，避免污染提示快照。
+            // 若 CAS 竞争失败，重读已提交状态以决定 stalePathsSet，并标脏促使后续轮次复核新提交行。
             if (Number(res.changes) === 0) {
               const latest = rereadStmt.get(upd.docId) as { verify_state: VerifyState } | undefined;
               staleOverrides.push({
                 path: upd.path,
                 isStale: latest?.verify_state === 'needs_verification',
               });
+              if (latest !== undefined) {
+                needsFollowupMarkDirty = true;
+              }
             }
           }
         });
         for (const ov of staleOverrides) {
           if (ov.isStale) stalePathsSet.add(ov.path);
           else stalePathsSet.delete(ov.path);
+        }
+        if (needsFollowupMarkDirty) {
+          host.scheduler.markDirty(realRoot, repoKey, lineRef);
         }
       }
     }
@@ -546,13 +584,11 @@ export async function runReconcile(
       probeFn: host.probeFn,
       signal,
     });
-    host.knowledgeAnchorsByScope.set(
-      `${repoKey}\0${lineRef}`,
-      reconcileCaptureWindowAnchor(beforeKnowledgeAnchor, afterKnowledgeAnchor),
-    );
+    const windowAnchor = reconcileCaptureWindowAnchor(beforeKnowledgeAnchor, afterKnowledgeAnchor);
+    host.knowledgeAnchorsByScope.set(`${repoKey}\0${lineRef}`, windowAnchor);
 
     const stalePaths = [...stalePathsSet].sort();
-    return {
+    const report: ReconcileReport = {
       repoKey,
       lineRef,
       trigger,
@@ -563,5 +599,10 @@ export async function runReconcile(
       stalePaths,
       issues,
     };
+    recordReconciledProbeObservation(report, {
+      basisTokens,
+      knowledgeDirFingerprint: windowAnchor.kind === 'dir' ? (windowAnchor.dirtyFingerprint ?? null) : null,
+    });
+    return report;
   }
 

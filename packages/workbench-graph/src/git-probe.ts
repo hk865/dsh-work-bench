@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -199,6 +199,161 @@ export async function gitHeadHasPath(
   } catch {
     return false;
   }
+}
+
+export type GitIgnoredProbeResult =
+  | { kind: 'ok'; ignored: Set<string> }
+  | { kind: 'not_git' }
+  | { kind: 'unknown'; reason: string };
+
+/**
+ * 批量检测给定相对路径是否被 `.gitignore` 等忽略规则命中，防止受忽略的 `basisFiles` 在 `git status` 探针中被静默跳过。
+ */
+export async function probeGitIgnoredPaths(
+  realRoot: string,
+  relPaths: readonly string[],
+  signal?: AbortSignal,
+): Promise<GitIgnoredProbeResult> {
+  if (relPaths.length === 0) {
+    return { kind: 'ok', ignored: new Set() };
+  }
+  if (signal?.aborted) {
+    return { kind: 'unknown', reason: 'git check-ignore aborted' };
+  }
+
+  return new Promise(resolveProbe => {
+    const child = spawn(
+      'git',
+      ['--no-optional-locks', '-C', realRoot, 'check-ignore', '-z', '--stdin'],
+      {
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', LANG: 'C', LANGUAGE: 'C' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
+
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+    let spawned = false;
+    let forcedErrorReason: string | null = null;
+    let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+
+    child.once('spawn', () => {
+      spawned = true;
+    });
+
+    const finish = (res: GitIgnoredProbeResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (sigkillTimer) {
+        clearTimeout(sigkillTimer);
+        sigkillTimer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      resolveProbe(res);
+    };
+
+    const terminateChild = (reason: string): void => {
+      if (forcedErrorReason === null) {
+        forcedErrorReason = reason;
+      }
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // 忽略已退出子进程信号异常。
+      }
+      if (!sigkillTimer) {
+        sigkillTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // 忽略已退出子进程信号异常。
+          }
+        }, 250);
+        sigkillTimer.unref?.();
+      }
+    };
+
+    const onAbort = (): void => {
+      terminateChild('git check-ignore aborted');
+    };
+
+    const timer = setTimeout(() => {
+      terminateChild('git check-ignore timed out');
+    }, GIT_TIMEOUT_MS);
+    timer.unref?.();
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      outBytes += chunk.length;
+      if (outBytes > GIT_MAX_BUFFER_BYTES) {
+        terminateChild('git check-ignore output exceeded max buffer');
+        return;
+      }
+      outChunks.push(chunk);
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (errBytes < 64 * 1024) {
+        errChunks.push(chunk);
+        errBytes += chunk.length;
+      }
+    });
+
+    child.stdin.on('error', () => undefined);
+    // 仅在未 spawn 成功或子进程 close 时落定 Promise；已 spawn 后的 error 仅记录原因并等 close 收尾，防止 close() 提前返回。
+    child.on('error', err => {
+      const reason = err instanceof Error ? err.message : 'git check-ignore spawn failed';
+      if (!spawned) {
+        finish({
+          kind: 'unknown',
+          reason: forcedErrorReason ?? reason,
+        });
+        return;
+      }
+      if (forcedErrorReason === null) {
+        forcedErrorReason = reason;
+      }
+    });
+
+    child.on('close', code => {
+      if (forcedErrorReason !== null) {
+        finish({ kind: 'unknown', reason: forcedErrorReason });
+        return;
+      }
+      if (code === 0) {
+        const raw = Buffer.concat(outChunks).toString('utf8');
+        const ignored = new Set(
+          raw
+            .split('\0')
+            .filter(Boolean)
+            .map(p => p.replace(/\\/g, '/')),
+        );
+        finish({ kind: 'ok', ignored });
+        return;
+      }
+      if (code === 1) {
+        finish({ kind: 'ok', ignored: new Set() });
+        return;
+      }
+      const stderr = Buffer.concat(errChunks).toString('utf8').trim();
+      if (/not a git repository|不是\s*git\s*仓库/i.test(stderr)) {
+        finish({ kind: 'not_git' });
+        return;
+      }
+      finish({
+        kind: 'unknown',
+        reason: stderr || `git check-ignore exited with code ${String(code)}`,
+      });
+    });
+
+    child.stdin.end(Buffer.from(`${relPaths.join('\0')}\0`, 'utf8'));
+  });
 }
 
 /**

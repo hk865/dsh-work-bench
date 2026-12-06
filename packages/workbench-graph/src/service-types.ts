@@ -23,6 +23,7 @@ export type VerifyReason =
   | 'joined_existing_checkout'
   | 'basis_changed'
   | 'basis_missing'
+  | 'basis_access_error'
   | 'basis_unbaselined'
   | 'decode_error'
   | null;
@@ -33,6 +34,7 @@ export type ReconcileTrigger = 'startup' | 'run_end' | 'joined' | 'line_merged' 
 export const VERIFY_REASON_PRIORITY: readonly PendingVerifyReason[] = [
   'basis_missing',
   'basis_changed',
+  'basis_access_error',
   'decode_error',
   'external_edit',
   'merged',
@@ -40,7 +42,12 @@ export const VERIFY_REASON_PRIORITY: readonly PendingVerifyReason[] = [
   'basis_unbaselined',
 ];
 
-export const BASIS_PENDING_REASONS = new Set<PendingVerifyReason>(['basis_changed', 'basis_missing', 'basis_unbaselined']);
+export const BASIS_PENDING_REASONS = new Set<PendingVerifyReason>([
+  'basis_changed',
+  'basis_missing',
+  'basis_access_error',
+  'basis_unbaselined',
+]);
 
 export const CURRENT_CODEC_REV = 5;
 
@@ -549,6 +556,8 @@ export interface GraphServiceHost {
   loadCatalogFromSqlCache(repoKey: string, lineRef: string): LoadedArchitectureCatalog | null;
   getVerifiedCatalogSnapshot(repoKey: string): LoadedArchitectureCatalog | null;
   listIndexedNotes(repoKey: string, lineRef: string): IndexedNoteSummary[];
+  listNotesLinkedToFile(repoKey: string, lineRef: string, filePath: string): IndexedNoteSummary[];
+  listNotesLinkedToModule(repoKey: string, lineRef: string, moduleId: string): IndexedNoteSummary[];
   listStaleRows(repoKey: string, lineRef: string): Array<{ path: string; kind: string; verifyReason: VerifyReason }>;
   reconcile(workspaceRoot: string, opts?: { lineRef?: string; trigger?: ReconcileTrigger }, signal?: AbortSignal): Promise<ReconcileReport>;
   loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog>;

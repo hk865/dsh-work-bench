@@ -10,7 +10,14 @@ import { join, posix, resolve, sep } from 'node:path';
 
 import { promisify } from 'node:util';
 
-import { PathBoundary, computeSymbolSurfaceDigest, gitBlobId, type CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import {
+  PathBoundary,
+  computeSymbolSurfaceDigest,
+  diffSymbolSignatureMaps,
+  gitBlobId,
+  type CodeAnalysisService,
+  type FileSymbolSignatureMapResult,
+} from '@dsh-workbench/code-analysis';
 
 import {
   ARCHITECTURE_FILE_PATH,
@@ -503,15 +510,38 @@ export async function writeFileAtomicUnderRoot(root: string, relPath: string, by
   return { realRoot };
 }
 
-interface BasisAccessFailure {
+export interface BasisAccessFailure {
   path: string;
   reason: 'too_large' | 'denied' | 'io_error';
 }
 
-interface BasisHashCheckResult {
+export interface BasisHashCheckResult {
   hashes: Record<string, string>;
   missing: string[];
   errors: BasisAccessFailure[];
+}
+
+export interface ComputeBasisHashesOptions {
+  onFileBytes?: (relPath: string, bytes: Uint8Array, sha1: string) => void | Promise<void>;
+}
+
+export type BasisPathStatus = 'ok' | 'changed' | 'missing' | 'unbaselined' | 'error';
+
+export interface EvaluateNoteBasisFreshnessInput {
+  basisFiles: readonly string[];
+  basisHashes: Record<string, string>;
+  basisSymbolDigests?: Record<string, Record<string, string>>;
+  liveBasis: BasisHashCheckResult;
+  existingReasons: ReadonlySet<PendingVerifyReason>;
+  resolveLiveSymbolMap?: (relPath: string) => Promise<FileSymbolSignatureMapResult | null>;
+}
+
+export interface EvaluateNoteBasisFreshnessResult {
+  basisStatus: Record<string, BasisPathStatus>;
+  implOnlyChangedPaths: string[];
+  verifyReasons: PendingVerifyReason[];
+  verifyState: VerifyState;
+  verifyReason: VerifyReason;
 }
 
 export function classifyFsReadError(error: unknown): 'missing' | 'too_large' | 'denied' | 'io_error' {
@@ -536,10 +566,11 @@ export function classifyFsReadError(error: unknown): 'missing' | 'too_large' | '
   return 'io_error';
 }
 
-/** 计算 `basisFiles` 指向的源码或既有文档的 SHA1 内容指纹，并严格区分不存在与超限/越权/IO 失败。 */
+/** 计算 `basisFiles` 指向的源码或既有文档的 SHA1 内容指纹，支持流式字节回调以免全盘缓冲驻留内存。 */
 export async function computeBasisHashes(
   realRoot: string,
   basisFiles: readonly string[],
+  opts: ComputeBasisHashesOptions = {},
 ): Promise<BasisHashCheckResult> {
   const hashes: Record<string, string> = {};
   const missing: string[] = [];
@@ -556,7 +587,11 @@ export async function computeBasisHashes(
     try {
       const buf = await boundary.readRaw(relPath, MAX_KNOWLEDGE_FILE_BYTES);
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      hashes[relPath] = gitBlobId(bytes, 'sha1');
+      const sha1 = gitBlobId(bytes, 'sha1');
+      hashes[relPath] = sha1;
+      if (opts.onFileBytes) {
+        await opts.onFileBytes(relPath, bytes, sha1);
+      }
     } catch (error) {
       const kind = classifyFsReadError(error);
       if (kind === 'missing') {
@@ -567,6 +602,90 @@ export async function computeBasisHashes(
     }
   }
   return { hashes, missing, errors };
+}
+
+/**
+ * 统一评估单条笔记的 `basisFiles` 新鲜度与待核验状态投影：
+ * - 独立校验缺失基线（`basis_unbaselined`），即使同一依据同时缺失或不可读也不丢失该标记；
+ * - 任一依据发生访问异常时保留既有的 `basis_changed` / `basis_missing`，绝不因瞬时读失败抹除历史漂移；
+ * - 保留所有非 `basis_*` 待核验原因（如 `external_edit`、`merged`、`joined_existing_checkout`、`decode_error`）。
+ */
+export async function evaluateNoteBasisFreshness(
+  input: EvaluateNoteBasisFreshnessInput,
+): Promise<EvaluateNoteBasisFreshnessResult> {
+  const missingSet = new Set(input.liveBasis.missing);
+  const errorSet = new Set(input.liveBasis.errors.map(e => e.path));
+  const basisStatus: Record<string, BasisPathStatus> = {};
+  const implOnlySet = new Set<string>();
+  let hasMissing = false;
+  let hasChanged = false;
+  let hasError = false;
+  let hasUnbaselined = false;
+
+  for (const bp of input.basisFiles) {
+    const expected = input.basisHashes[bp];
+    const isUnbaselined = typeof expected !== 'string';
+    if (isUnbaselined) {
+      hasUnbaselined = true;
+    }
+    if (missingSet.has(bp)) {
+      basisStatus[bp] = 'missing';
+      hasMissing = true;
+      continue;
+    }
+    if (errorSet.has(bp)) {
+      basisStatus[bp] = 'error';
+      hasError = true;
+      continue;
+    }
+    if (isUnbaselined) {
+      basisStatus[bp] = 'unbaselined';
+      continue;
+    }
+    const actual = input.liveBasis.hashes[bp];
+    if (actual === undefined) {
+      basisStatus[bp] = 'error';
+      hasError = true;
+      continue;
+    }
+    if (actual !== expected) {
+      basisStatus[bp] = 'changed';
+      const baselineSyms = input.basisSymbolDigests?.[bp];
+      if (baselineSyms && Object.keys(baselineSyms).length > 0 && input.resolveLiveSymbolMap) {
+        const liveSymRes = await input.resolveLiveSymbolMap(bp);
+        if (liveSymRes?.status === 'ready' && !diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName).changed) {
+          implOnlySet.add(bp);
+          continue;
+        }
+      }
+      hasChanged = true;
+      continue;
+    }
+    basisStatus[bp] = 'ok';
+  }
+
+  const reasons = new Set<PendingVerifyReason>(input.existingReasons);
+  if (hasError) {
+    // 读错误发生时不清除既有 basis_changed / basis_missing，防止暂态 I/O 异常覆盖真实漂移。
+    reasons.add('basis_access_error');
+    if (hasMissing) reasons.add('basis_missing');
+    if (hasChanged) reasons.add('basis_changed');
+    if (hasUnbaselined) reasons.add('basis_unbaselined');
+    else reasons.delete('basis_unbaselined');
+  } else {
+    for (const br of BASIS_PENDING_REASONS) {
+      reasons.delete(br);
+    }
+    if (hasMissing) reasons.add('basis_missing');
+    if (hasChanged) reasons.add('basis_changed');
+    if (hasUnbaselined) reasons.add('basis_unbaselined');
+  }
+
+  return {
+    basisStatus,
+    implOnlyChangedPaths: [...implOnlySet].sort(compareAscii),
+    ...projectVerifyState(reasons),
+  };
 }
 
 const MAX_PER_SYMBOL_DIGESTS_PER_FILE = 12;
