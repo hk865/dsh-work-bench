@@ -83,6 +83,93 @@ export function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** 与 SQLite BINARY 排序一致，按 UTF-8 字节比较字符串。 */
+export function compareUtf8(a: string, b: string): number {
+  return a === b ? 0 : Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+/** Unicode CaseFolding.txt（C/F full folding）中所有会扩展为多码点的映射。 */
+const UNICODE_CASE_FOLD_FULL: Readonly<Record<string, string>> = Object.freeze({
+  '\u00df': 'ss', '\u0130': 'i\u0307', '\u0149': '\u02bcn', '\u01f0': 'j\u030c',
+  '\u0390': '\u03b9\u0308\u0301', '\u03b0': '\u03c5\u0308\u0301', '\u0587': '\u0565\u0582',
+  '\u1e96': 'h\u0331', '\u1e97': 't\u0308', '\u1e98': 'w\u030a', '\u1e99': 'y\u030a', '\u1e9a': 'a\u02be', '\u1e9e': 'ss',
+  '\u1f50': '\u03c5\u0313', '\u1f52': '\u03c5\u0313\u0300', '\u1f54': '\u03c5\u0313\u0301', '\u1f56': '\u03c5\u0313\u0342',
+  '\u1f80': '\u1f00\u03b9', '\u1f81': '\u1f01\u03b9', '\u1f82': '\u1f02\u03b9', '\u1f83': '\u1f03\u03b9',
+  '\u1f84': '\u1f04\u03b9', '\u1f85': '\u1f05\u03b9', '\u1f86': '\u1f06\u03b9', '\u1f87': '\u1f07\u03b9',
+  '\u1f88': '\u1f00\u03b9', '\u1f89': '\u1f01\u03b9', '\u1f8a': '\u1f02\u03b9', '\u1f8b': '\u1f03\u03b9',
+  '\u1f8c': '\u1f04\u03b9', '\u1f8d': '\u1f05\u03b9', '\u1f8e': '\u1f06\u03b9', '\u1f8f': '\u1f07\u03b9',
+  '\u1f90': '\u1f20\u03b9', '\u1f91': '\u1f21\u03b9', '\u1f92': '\u1f22\u03b9', '\u1f93': '\u1f23\u03b9',
+  '\u1f94': '\u1f24\u03b9', '\u1f95': '\u1f25\u03b9', '\u1f96': '\u1f26\u03b9', '\u1f97': '\u1f27\u03b9',
+  '\u1f98': '\u1f20\u03b9', '\u1f99': '\u1f21\u03b9', '\u1f9a': '\u1f22\u03b9', '\u1f9b': '\u1f23\u03b9',
+  '\u1f9c': '\u1f24\u03b9', '\u1f9d': '\u1f25\u03b9', '\u1f9e': '\u1f26\u03b9', '\u1f9f': '\u1f27\u03b9',
+  '\u1fa0': '\u1f60\u03b9', '\u1fa1': '\u1f61\u03b9', '\u1fa2': '\u1f62\u03b9', '\u1fa3': '\u1f63\u03b9',
+  '\u1fa4': '\u1f64\u03b9', '\u1fa5': '\u1f65\u03b9', '\u1fa6': '\u1f66\u03b9', '\u1fa7': '\u1f67\u03b9',
+  '\u1fa8': '\u1f60\u03b9', '\u1fa9': '\u1f61\u03b9', '\u1faa': '\u1f62\u03b9', '\u1fab': '\u1f63\u03b9',
+  '\u1fac': '\u1f64\u03b9', '\u1fad': '\u1f65\u03b9', '\u1fae': '\u1f66\u03b9', '\u1faf': '\u1f67\u03b9',
+  '\u1fb2': '\u1f70\u03b9', '\u1fb3': '\u03b1\u03b9', '\u1fb4': '\u03ac\u03b9', '\u1fb6': '\u03b1\u0342', '\u1fb7': '\u03b1\u0342\u03b9', '\u1fbc': '\u03b1\u03b9',
+  '\u1fc2': '\u1f74\u03b9', '\u1fc3': '\u03b7\u03b9', '\u1fc4': '\u03ae\u03b9', '\u1fc6': '\u03b7\u0342', '\u1fc7': '\u03b7\u0342\u03b9', '\u1fcc': '\u03b7\u03b9',
+  '\u1fd2': '\u03b9\u0308\u0300', '\u1fd3': '\u03b9\u0308\u0301', '\u1fd6': '\u03b9\u0342', '\u1fd7': '\u03b9\u0308\u0342',
+  '\u1fe2': '\u03c5\u0308\u0300', '\u1fe3': '\u03c5\u0308\u0301', '\u1fe4': '\u03c1\u0313', '\u1fe6': '\u03c5\u0342', '\u1fe7': '\u03c5\u0308\u0342',
+  '\u1ff2': '\u1f7c\u03b9', '\u1ff3': '\u03c9\u03b9', '\u1ff4': '\u03ce\u03b9', '\u1ff6': '\u03c9\u0342', '\u1ff7': '\u03c9\u0342\u03b9', '\u1ffc': '\u03c9\u03b9',
+  '\ufb00': 'ff', '\ufb01': 'fi', '\ufb02': 'fl', '\ufb03': 'ffi', '\ufb04': 'ffl', '\ufb05': 'st', '\ufb06': 'st',
+  '\ufb13': '\u0574\u0576', '\ufb14': '\u0574\u0565', '\ufb15': '\u0574\u056b', '\ufb16': '\u057e\u0576', '\ufb17': '\u0574\u056d',
+});
+
+/** JS lower-case 与默认 full folding 不同的单码点特例（不含 Turkic 专用 T 映射）。 */
+const UNICODE_CASE_FOLD_SINGLE: Readonly<Record<string, string>> = Object.freeze({
+  '\u00b5': '\u03bc', '\u017f': 's', '\u0345': '\u03b9', '\u03c2': '\u03c3',
+  '\u03d0': '\u03b2', '\u03d1': '\u03b8', '\u03d5': '\u03c6', '\u03d6': '\u03c0', '\u03f0': '\u03ba',
+  '\u03f1': '\u03c1', '\u03f5': '\u03b5', '\u1c80': '\u0432', '\u1c81': '\u0434', '\u1c82': '\u043e',
+  '\u1c83': '\u0441', '\u1c84': '\u0442', '\u1c85': '\u0442', '\u1c86': '\u044a', '\u1c87': '\u0463',
+  '\u1c88': '\ua64b', '\u1e9b': '\u1e61', '\u1fbe': '\u03b9',
+});
+
+function foldCodePoint(cp: number): string {
+  const ch = String.fromCodePoint(cp);
+  // UCD C/F 条目的结果已经完整折叠；绝不能再次 lower-case Cherokee，
+  // 否则 JS 的 13A0 -> AB70 会与 UCD 的 AB70 -> 13A0 形成永久往返。
+  const explicit = UNICODE_CASE_FOLD_FULL[ch] ?? UNICODE_CASE_FOLD_SINGLE[ch];
+  if (explicit !== undefined) return explicit;
+  if (cp >= 0x13a0 && cp <= 0x13f5) return ch;
+  if (cp >= 0x13f8 && cp <= 0x13fd) return String.fromCodePoint(cp - 8);
+  if (cp >= 0xab70 && cp <= 0xabbf) return String.fromCodePoint(cp - 0xab70 + 0x13a0);
+  return ch.toLowerCase();
+}
+
+function caseFoldNfd(value: string): string {
+  let folded = '';
+  for (const ch of value.normalize('NFD')) folded += foldCodePoint(ch.codePointAt(0)!);
+  return folded.normalize('NFD');
+}
+
+/**
+ * Unicode §3.13.5 D145 的有界实现：NFD -> 全码点 C/F 折叠 -> NFD -> NFC。
+ * 第二轮仅处理首轮 NFC 组合后新引入的折叠字符；两步后确定性返回，绝不动点循环。
+ */
+export function unicodeCaseFold(value: string): string {
+  const first = caseFoldNfd(value).normalize('NFC');
+  return caseFoldNfd(first).normalize('NFC');
+}
+
+// 多码点 full folding 的输入与输出片段都不能交给 trigram MATCH：FTS 不会展开它们。
+const UNICODE_FTS_ASCII_EXPANSIONS = [...new Set(Object.values(UNICODE_CASE_FOLD_FULL).filter(v => /^[\x00-\x7f]+$/.test(v)))];
+const UNICODE_FTS_EXACT_CHARS = new Set<string>([
+  ...Object.keys(UNICODE_CASE_FOLD_FULL),
+  ...Object.keys(UNICODE_CASE_FOLD_SINGLE).filter(ch => ch.codePointAt(0)! > 0x7f),
+  ...Object.values(UNICODE_CASE_FOLD_SINGLE).filter(v => v.codePointAt(0)! > 0x7f),
+  ...[...Object.values(UNICODE_CASE_FOLD_FULL)].join(''),
+]);
+
+/** ASCII 与无折叠/组合附加符的中文仍走 MATCH；多字符折叠及组合序列走精确有界扫描。 */
+export function unicodeFtsRequiresExactScan(value: string): boolean {
+  const folded = unicodeCaseFold(value);
+  if (UNICODE_FTS_ASCII_EXPANSIONS.some(seq => folded.includes(seq))) return true;
+  for (const ch of value.normalize('NFD')) {
+    if (ch.codePointAt(0)! > 0x7f && (UNICODE_FTS_EXACT_CHARS.has(ch) || /\p{Mark}/u.test(ch))) return true;
+  }
+  return false;
+}
+
 // codec_rev=4 支持笔记头部 basisHashes 与独立待核验原因集合 verifyReasons。
 export function truncateUtf8(text: string, maxBytes: number, notice = '\n\n...(truncated to byte limit)'): { text: string; truncated: boolean } {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false };

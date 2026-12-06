@@ -9,7 +9,7 @@ import { posix, resolve } from 'node:path';
 import { gitBlobId, type ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import { isSafeNoteIdSegment } from './codec.js';
 import { pathOwnershipOf } from './formal-diff.js';
-import { compareAscii, readGitHeadOid, repoKeyFor } from './note-helpers.js';
+import { compareAscii, readGitHeadOid, repoKeyFor, unicodeCaseFold } from './note-helpers.js';
 import {
   CURRENT_CODEC_REV,
   type GraphServiceHost,
@@ -157,6 +157,7 @@ function parseSharedContractRecord(rawJson: string): SharedContractNoteRecord | 
       || typeof rec.lineRef !== 'string'
       || typeof rec.moduleId !== 'string'
       || typeof rec.summary !== 'string'
+      || rec.summary.trim().length === 0
       || typeof rec.version !== 'number'
     ) {
       return null;
@@ -971,7 +972,7 @@ export function runListSharedContractsForProjection(
           .all(repoKey, lineRef)
   ) as Array<{ meta_json: string }>;
 
-  const q = query?.trim().toLowerCase() ?? '';
+  const q = query === undefined ? '' : unicodeCaseFold(query.trim());
   const byContractId = new Map<string, SharedContractNoteRecord>();
 
   // 先确定每个 contractId 的有效胜出版本（工作线优先于主线，同线取最高 version），再按 query 过滤，防止被覆盖旧版本借搜索词复活。
@@ -993,7 +994,7 @@ export function runListSharedContractsForProjection(
   const winners = [...byContractId.values()];
   const filtered = q.length > 0
     ? winners.filter(rec => {
-        const hay = `${rec.contractId}\0${rec.moduleId}\0${rec.summary}\0${rec.epicId ?? ''}\0${rec.paths.join('\0')}`.toLowerCase();
+        const hay = unicodeCaseFold(`${rec.contractId}\0${rec.moduleId}\0${rec.summary}\0${rec.epicId ?? ''}\0${rec.paths.join('\0')}`);
         return hay.includes(q);
       })
     : winners;
