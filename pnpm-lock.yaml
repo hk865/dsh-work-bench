@@ -9,11 +9,11 @@ importers:
   .:
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: 4.0.5-alpha.1
-        version: 4.0.5-alpha.1
+        specifier: 4.2.0-alpha.3
+        version: 4.2.0-alpha.3
       '@deepseek-ai/schemastery':
-        specifier: 3.18.5-alpha.1
-        version: 3.18.5-alpha.1
+        specifier: 3.20.0-alpha.3
+        version: 3.20.0-alpha.3
       '@types/node':
         specifier: 22.20.0
         version: 22.20.0
@@ -31,11 +31,11 @@ importers:
         version: 6.0.3
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: 4.0.5-alpha.1
-        version: 4.0.5-alpha.1
+        specifier: 4.2.0-alpha.3
+        version: 4.2.0-alpha.3
       '@deepseek-ai/schemastery':
-        specifier: 3.18.5-alpha.1
-        version: 3.18.5-alpha.1
+        specifier: 3.20.0-alpha.3
+        version: 3.20.0-alpha.3
       '@types/node':
         specifier: 22.20.0
         version: 22.20.0
@@ -53,11 +53,11 @@ importers:
         version: link:../workbench-graph
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: 4.0.5-alpha.1
-        version: 4.0.5-alpha.1
+        specifier: 4.2.0-alpha.3
+        version: 4.2.0-alpha.3
       '@deepseek-ai/schemastery':
-        specifier: 3.18.5-alpha.1
-        version: 3.18.5-alpha.1
+        specifier: 3.20.0-alpha.3
+        version: 3.20.0-alpha.3
       '@types/node':
         specifier: 22.20.0
         version: 22.20.0
@@ -78,11 +78,11 @@ importers:
         version: link:../workbench-graph
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: 4.0.5-alpha.1
-        version: 4.0.5-alpha.1
+        specifier: 4.2.0-alpha.3
+        version: 4.2.0-alpha.3
       '@deepseek-ai/schemastery':
-        specifier: 3.18.5-alpha.1
-        version: 3.18.5-alpha.1
+        specifier: 3.20.0-alpha.3
+        version: 3.20.0-alpha.3
       '@types/node':
         specifier: 22.20.0
         version: 22.20.0
@@ -100,11 +100,11 @@ importers:
         version: link:../code-analysis
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: 4.0.5-alpha.1
-        version: 4.0.5-alpha.1
+        specifier: 4.2.0-alpha.3
+        version: 4.2.0-alpha.3
       '@deepseek-ai/schemastery':
-        specifier: 3.18.5-alpha.1
-        version: 3.18.5-alpha.1
+        specifier: 3.20.0-alpha.3
+        version: 3.20.0-alpha.3
       '@types/node':
         specifier: 22.20.0
         version: 22.20.0
@@ -149,11 +149,11 @@ importers:
         version: 8.5.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
     devDependencies:
       '@deepseek-ai/cordis':
-        specifier: 4.0.5-alpha.1
-        version: 4.0.5-alpha.1
+        specifier: 4.2.0-alpha.3
+        version: 4.2.0-alpha.3
       '@deepseek-ai/schemastery':
-        specifier: 3.18.5-alpha.1
-        version: 3.18.5-alpha.1
+        specifier: 3.20.0-alpha.3
+        version: 3.20.0-alpha.3
       '@types/node':
         specifier: 22.20.0
         version: 22.20.0
@@ -178,23 +178,23 @@ importers:
 
 packages:
 
-  '@deepseek-ai/cordis@4.0.5-alpha.1':
-    resolution: {integrity: sha512-I0akiPAK9EEWO+GMAO0YGbn3/rzg/yopaxohBaG9JHM8dDzGaCZNp3mehjeC66IQL0AyTyDwvgv7v1aB+eMnKQ==}
+  '@deepseek-ai/cordis@4.2.0-alpha.3':
+    resolution: {integrity: sha512-ouJHIPn844K9kHUsqy48NDlzdHjZtX+tOrqUkPVcNwo5MJ/p7K495Mc3/W3w491TlUlDKl42oFUoq4ykERnKnw==}
     hasBin: true
     peerDependencies:
-      '@deepseek-ai/cordis-plugin-include': ~1.0.10-alpha.1
-      '@deepseek-ai/cordis-plugin-loader': ~1.0.6-alpha.1
+      '@deepseek-ai/cordis-plugin-include': ~1.2.0-alpha.3
+      '@deepseek-ai/cordis-plugin-loader': ~1.2.0-alpha.3
     peerDependenciesMeta:
       '@deepseek-ai/cordis-plugin-include':
         optional: true
       '@deepseek-ai/cordis-plugin-loader':
         optional: true
 
-  '@deepseek-ai/cosmokit@1.8.6':
-    resolution: {integrity: sha512-ZSD/fN52L498LBIOYwjIOlaLv5veY6ZEwI2yzvZUKQtctn0QAPqu8tKdJ+OF5+Tv6NBq1U+wJWH+QI6OGy5EvQ==}
+  '@deepseek-ai/cosmokit@1.10.0-alpha.3':
+    resolution: {integrity: sha512-QA2nUuwjTq+K5898sZ3N3xSyxXRX2Skr00saAKTpFF9Vk0WlT5xD8TxntW5Ic2LY1jm7kovfqwG6kEiwy8/kDA==}
 
-  '@deepseek-ai/schemastery@3.18.5-alpha.1':
-    resolution: {integrity: sha512-HojoBv1wMQn6N8nDgTgWbc/f4EFAlg/ZsIYN2AChnEDoFOmcWd3+MDzhozNffmywywzV7pcouHRR4x37YZfcjA==}
+  '@deepseek-ai/schemastery@3.20.0-alpha.3':
+    resolution: {integrity: sha512-Apa5biZZmQZHonNcq1FRCotLjf6tNPspgbfSl8uqJXL4jJ5oXO9HNkzbgH+7S5C0n9nM3zjOSH8UOJ/OYe4dAQ==}
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -736,16 +736,16 @@ packages:
 
 snapshots:
 
-  '@deepseek-ai/cordis@4.0.5-alpha.1':
+  '@deepseek-ai/cordis@4.2.0-alpha.3':
     dependencies:
-      '@deepseek-ai/cosmokit': 1.8.6
+      '@deepseek-ai/cosmokit': 1.10.0-alpha.3
       '@standard-schema/spec': 1.1.0
 
-  '@deepseek-ai/cosmokit@1.8.6': {}
+  '@deepseek-ai/cosmokit@1.10.0-alpha.3': {}
 
-  '@deepseek-ai/schemastery@3.18.5-alpha.1':
+  '@deepseek-ai/schemastery@3.20.0-alpha.3':
     dependencies:
-      '@deepseek-ai/cosmokit': 1.8.6
+      '@deepseek-ai/cosmokit': 1.10.0-alpha.3
       '@standard-schema/spec': 1.1.0
 
   '@emnapi/core@2.0.0-beta.2':

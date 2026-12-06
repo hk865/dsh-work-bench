@@ -211,6 +211,18 @@ async function openBoundedFileInDirectory(
   }
 }
 
+/** 在已持有目录 fd 上校验目标为非符号链接普通文件（如 DSH 0.2.3 SQLite 会话库），校验后立即关闭句柄。 */
+export async function assertRegularFileInDirectory(
+  directory: ArchivedDirectoryFd,
+  fileName: string,
+): Promise<void> {
+  if (!fileName || fileName === '.' || fileName === '..' || fileName.includes('/') || fileName.includes('\\')) {
+    throw new ArchivedSessionReadError('outside_root', '归档文件名非法');
+  }
+  const { handle } = await openBoundedFileInDirectory(directory, fileName);
+  await handle.close().catch(() => undefined);
+}
+
 async function openBoundedFile(rootPath: string, filePath: string): Promise<{ handle: FileHandle; stat: Stats }> {
   return withDirectoryFd(rootPath, filePath, false, async (directoryFdPath, finalPart) =>
     openBoundedFileInDirectory({ path: path.dirname(filePath), fdPath: directoryFdPath }, finalPart ?? ''));
