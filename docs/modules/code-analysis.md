@@ -131,14 +131,16 @@ flowchart TD
 | [tree-probe.ts](../../packages/code-analysis/src/tree-probe.ts) | 非破坏性临时 `GIT_OBJECT_DIRECTORY` 探针、`captureWorktreeTreeOid` 与脏路径识别 |
 | [symbol-query.ts](../../packages/code-analysis/src/symbol-query.ts) & [external-symbols.ts](../../packages/code-analysis/src/external-symbols.ts) | TS/Python/C++ 符号查询分路、跨模块外部引用聚合与 TS/Python 声明签名摘要（含 `ParsedFileFacts` 有界缓存与 `diffSymbolSignatureMaps`） |
 | [python-symbol-signatures.py](../../packages/code-analysis/scripts/python-symbol-signatures.py) | Python AST 签名与导出边界提取（处理重绑定与缺失 `__all__` 末次绑定覆盖） |
+| [runtime-paths.ts](../../packages/code-analysis/src/workspace/runtime-paths.ts) | 跨平台自动解析 Python / libclang 可用路径（支持 `DSH_WORKBENCH_PYTHON` / `DSH_WORKBENCH_LIBCLANG` / `LIBCLANG_PATH`） |
 | [path-boundary.ts](../../packages/code-analysis/src/path-boundary.ts) | `realpath` 与拒绝前缀校验，防软链穿越与敏感路径读取 |
 | [tools.ts](../../packages/code-analysis/src/tools.ts) | 暴露扁平工具 `code_symbols` / `workspace_diff` 并绑定 Reviewer 隔离策略 |
 
 ### 当前真实边界与下一步演进
 
-- **Tracks 1–2 已落地边界**（单元测试 **24/24** 通过）：
+- **已落地边界**（单元测试 **31/31** 通过）：
   - `listFileExternalSymbolsForWorkspace` 与 `captureFileGraph` 已支撑跨 Worktree 的导出符号碰撞雷达；
-  - `external-symbols.ts`（TS/JS 词法去注释归一化 + `python-symbol-signatures.py` AST 签名摘要、`ParsedFileFacts` 缓存上限 `8 MiB / 4,000 项`）配合 `diffSymbolSignatureMaps` 已支持“仅改函数体/注释不触发误失效”。
-- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
+  - `external-symbols.ts`（TS/JS 词法去注释归一化 + `python-symbol-signatures.py` AST 签名摘要、`ParsedFileFacts` 缓存上限 `8 MiB / 4,000 项`）配合 `diffSymbolSignatureMaps` 已支持“仅改函数体/注释不触发误失效”；
+  - `runtime-paths.ts` 已去除本机路径硬编码，支持跨平台自动探测与环境变量覆盖。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
   - 在 `workspace/git-read.ts` 下沉受控 `git cat-file --batch` 批读接口供上游消除高频 `git show` 进程启动；
-  - 将语言识别与导入路径候选解析从 `workbench-graph` 收拢回 `code-analysis` 并对 `file-graph-cache` 复用。
+  - 将语言识别与导入路径候选解析从 `workbench-graph` 收拢回 `code-analysis` 并对 `file-graph-cache` 复用，同时补齐多语言边缘单测覆盖。

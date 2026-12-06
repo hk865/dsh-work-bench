@@ -1,6 +1,6 @@
 # `dsh-workbench` 架构设计与上游契约对齐
 
-> **基线状态**：`main`（commit `4c5e0df`）+ Track 0 容量、文档与 Skill 收口（M1–M5 五包全部落地，SQLite `schema v3` 严格 6 表，83/83 单测通过）。
+> **基线状态**：`main`（`788e12c`：M1–M5、Tracks 1–4、UI Polish / D10 分层布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级全部合入；SQLite `schema v3` 严格 6 表，5 包 **247** 单测 + **3** 真实 Host CLI E2E 全通过）。
 >
 > **定位**：本文是整个项目的**唯一架构与技术细节白皮书**——统一沉淀 DSH/Superagent 宿主接入契约、SQLite 6 表 DDL 唯一真源，以及底层**核心工程巧思与技术选型**（双图跨包联动状态机见 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)，单包心智逻辑导读见 `docs/modules/*.md`，后续特性演进见 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)）。引用自 `../refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 的宿主接口均经过源码实查。
 
@@ -9,8 +9,8 @@
 ## 1. DSH 运行时与 Cordis 插件契约（`refs/deepseek-harness`）
 
 ### 1.1 Cordis 框架与配置 Schema 包
-- **核心框架**：`@deepseek-ai/cordis`（`dsh-superagent` 基线为 `4.0.5-alpha.1`；`refs/deepseek-harness/vendor/cordis` 为 `4.2.0-alpha.2`），导出 `Context`、`Service`、`Plugin.Base`、`Inject`、`ctx.plugin`、`ctx.inject`、`ctx.effect`、`ctx.on` / `ctx.once`（`emit`、`waterfall`、`bail`、`parallel`、`serial`）、`ctx.isolate`、`ctx.intercept`。
-- **插件配置 Schema**：`@deepseek-ai/schemastery`（`3.18.5-alpha.1` / `3.20.0-alpha.2`，含 `.volatile()` 补丁 P8），通过 `import s from '@deepseek-ai/schemastery'`（或默认导出 `Schema`）声明 `export const Config = s.object(...)`。
+- **核心框架**：`@deepseek-ai/cordis`（`dsh-superagent` 参考基线为 `4.0.5-alpha.1`；`refs/deepseek-harness/vendor/cordis` 为 `4.2.0-alpha.2`；当前 `dsh-workbench` devDependency 为 `4.2.0-alpha.3`，peerDependency 放宽支持 `^4.0.5-alpha.1 || ^4.1.0 || ^4.2.0-alpha.3`），导出 `Context`、`Service`、`Plugin.Base`、`Inject`、`ctx.plugin`、`ctx.inject`、`ctx.effect`、`ctx.on` / `ctx.once`（`emit`、`waterfall`、`bail`、`parallel`、`serial`）、`ctx.isolate`、`ctx.intercept`。
+- **插件配置 Schema**：`@deepseek-ai/schemastery`（devDependency 为 `3.20.0-alpha.3`，peerDependency 放宽支持 `^3.18.5-alpha.1 || ^3.19.0 || ^3.20.0-alpha.3`，含 `.volatile()` 补丁 P8），通过 `import s from '@deepseek-ai/schemastery'`（或默认导出 `Schema`）声明 `export const Config = s.object(...)`。
 - **Context 类型扩展**：每个宿主或客户端插件通过 `declare module '@deepseek-ai/cordis' { interface Context { ... } interface Events { ... } }` 扩展类型。宿主图与客户端图运行在彼此隔离的 Cordis 实例中，通过 Typert（`@deepseek-ai/dsh-api-gateway`）桥接。
 
 ### 1.2 Bundle 发现机制：`cordis.patch.yml` 与 `cordis.yml`
@@ -61,7 +61,7 @@
   - **Fail-Closed 规则**：若从 `refs/deepseek-harness` 源码构建运行且 `--host-addon-only` 跳过了 `landlock-run`、宿主机又无 `musl-gcc`，DSH 会直接抛出 `SandboxUnavailableError`（`SANDBOX_UNAVAILABLE`），**绝不会**静默退回无沙箱执行，除非显式设置 `DSH_PERMISSION_MODE=danger-full-access` 或配置 `sandbox.runnerCommand`（`dsh-superagent` 托管会话本身以 `danger-full-access` 运行）。
 
 ### 1.6 只追加事件日志、会话派生与安全点（`ctx.sessions`、`ctx.sessionQuery`、`ctx.sessionController`）
-- `SESSION_FORMAT_VERSION = 4`（`packages/core/session/src/types.ts:90`），默认通过 `@deepseek-ai/dsh-session-persistence-jsonl` 持久化在 `$DSH_HOME/sessions/<projectKey>/<encodedSessionId>/session.v4.jsonl[.zstd]`。
+- `SESSION_FORMAT_VERSION = 4`（`packages/core/session/src/types.ts:90`），JSONL 模式默认持久化在 `$DSH_HOME/sessions/<projectKey>/<encodedSessionId>/session.v4.jsonl[.zstd]`；DSH `0.2.3` 起同时引入冷热分段 SQLite 会话存储（`$DSH_HOME/sessions/.segments/sessions.sqlite`，含 `sessions` 与 `cold_segments` 表），`workbench-ui` 已通过 [archived-sessions.ts](../packages/workbench-ui/src/adapter/archived-sessions.ts) 与 [archived-session-read.ts](../packages/workbench-ui/src/adapter/archived-session-read.ts) 提供拒绝软链（`.segments` / DB / `-wal` / `-shm`）的只读回退解析。
 - `ctx.sessionQuery`（`@deepseek-ai/dsh-session-query`）：非激活式只读查询接口（`observeSession`、`readSession`、`listSessions`、`searchSessions`）。
 - `ctx.sessions.fork`（`core/session/src/fork.ts:21-30`，`index.ts:1149-1201`）：复制闭区间事件前缀 `events[0..boundary]`，追加 `session/end-seed { inherited: true }`，并用 `openTurnClosers(..., { kind: 'forked' })` 收口未闭合尾部。
 - `agent.cancel(cause, { keepInbox? })`（`agent-loop/src/agent.ts:188-198,285-591`）：在 `preStep`、流中断 `interruptedBlocks()`（`assistant/message { interrupted: true }`）、`ToolBatch` 中途（`TOOL_ABORTED_BEFORE_DISPATCH`）及崩溃恢复 `interruptedTurnClosers()` 上提供干净的停靠安全点。
@@ -70,13 +70,14 @@
 - `ctx.webServer`（`@deepseek-ai/dsh-host-webserver/src/index.ts`）：注册 `kind: 'exact' | 'prefix'` HTTP 路由（重复注册同路径 prefix 会抛错，`L522-524`）；`handler(req, res, peer)` 对 SSE 响应直接接管生命周期（返回 `Content-Type: text/event-stream` 时会在 `L322` 自动跳过 gzip 压缩）。
 - `dsh.client` 前端 Bundle（`tsdown` CJS，经 `@deepseek-ai/dsh-client-modules` 由 `window.__ModuleLoader__.load` 加载）向 `ctx.slots` 注册组件（`'sidebar.panellist'` + `'main'`、`'sidebar.panellist.trailing'`、`'shell.overlay'`，或通过 `ctx.sidebarRightTabs` 注册 `'sidebar.right.pane.tab'`）。
 
-### 1.8 运行时基线与 `0.2.1-rc.3` vs `0.2.3-alpha.3` 版本差异对照
-| 对比维度 | `dsh-superagent` 基线（`0.2.1-rc.3`） | `refs/deepseek-harness`（`0.2.3-alpha.3`） | 对 `dsh-workbench` 的影响 |
+### 1.8 运行时基线与 `0.2.1-rc.3` vs `0.2.3-alpha.4` 版本差异对照
+| 对比维度 | `dsh-superagent` 参考基线（`0.2.1-rc.3`） | `dsh-workbench` 当前基线（`0.2.3-alpha.4`） | 对 `dsh-workbench` 的影响 |
 |---|---|---|---|
-| Node `engines` | `^22.19.0 \|\| >=24.0.0` | `^24.22.3 \|\| >=26.13.1` | Workbench 宿主基线为 `^22.19.0 \|\| >=24.0.0`；需要同时满足参考仓时，使用 `^24.22.3 \|\| >=26.13.1`。 |
-| `@deepseek-ai/cordis` | `4.0.5-alpha.1` | `4.2.0-alpha.2` | `dsh-workbench` 固定对等/开发依赖为 `4.0.5-alpha.1` 以匹配 `dsh-superagent` |
-| `WebRoute.auth` 默认值 | 隐式按 cookie / sameOrigin 校验（`http.ts:234` 省略了 `auth`） | 默认 `'required'`（`webserver/src/index.ts:124,781`） | Workbench `/workbench` 路由必须显式校 cookie/launch-token 鉴权与 loopback `sameOrigin` |
-| `dsh` 可执行文件 | `@deepseek-ai/dsh@0.2.1-rc.3` | 源码构建（`apps/cli/src/bin.ts`） | 本地 Demo 遵循 `docs/006-deployment.md:76` 使用 `@deepseek-ai/dsh@0.2.1-rc.3` |
+| Node `engines` | `^22.19.0 \|\| >=24.0.0` | `^22.19.0 \|\| >=24.0.0`（支持内置 `node:sqlite`；建议 Node 24） | `dsh-workbench` 已升级至 `engines.dsh: "^0.2.3-alpha.1"` 并用 `@deepseek-ai/dsh@0.2.3-alpha.4` 跑通全量 E2E |
+| `@deepseek-ai/cordis` | `4.0.5-alpha.1` | `4.2.0-alpha.3` | 5 包 `peerDependencies` 放宽为 `^4.0.5-alpha.1 \|\| ^4.1.0 \|\| ^4.2.0-alpha.3`（`schemastery` 同理放宽至 `^3.20.0-alpha.3`），同时兼容新旧宿主 |
+| `WebRoute.auth` 与跨站拒绝 | 隐式按 cookie / sameOrigin 校验 | 默认 `'required'`；跨站请求在进入插件路由前直接返回 HTTP `403` 纯文本 `'forbidden'` | Workbench `/workbench` 路由保持 cookie/launch-token 鉴权与 loopback `sameOrigin`，E2E 兼容纯文本 `403 'forbidden'` 与 JSON 拒绝体 |
+| 历史归档会话存储 | `sessions/<project>/<id>/session.v4.jsonl` | 增加 `.segments/sessions.sqlite`（`sessions` + `cold_segments`） | `archived-sessions.ts` 兼容 JSONL 与 SQLite 只读分段读取（同 fd `fstat` 边界读 + 软链拒绝） |
+| `dsh` 可执行文件 | `@deepseek-ai/dsh@0.2.1-rc.3` | `@deepseek-ai/dsh@0.2.3-alpha.4` | 本地与 CI E2E 使用 `@deepseek-ai/dsh@0.2.3-alpha.4` 验证完整宿主契约 |
 
 ---
 
@@ -303,8 +304,8 @@ flowchart TB
 
 2. **M2 Git 明文真源、受控探针、混合检索与体检阈值（`workbench-graph`）**：
    - **为什么 `.workbench/` 放 Git、SQLite 只做可重建索引**：规范 ASCII JSON 与“一笔记一文件”支持多人/多机分布式协作与未来 Git 原生三方合并（二进制 SQLite 不可合并）；支撑现行分支与 Worktree 并发版本管理（`line_ref`）；让知识改动与代码改动在 Commit / PR / Eval 轨迹中并排呈现归因。
-   - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`GIT_OPTIONAL_LOCKS=0`）解析变更与重命名；非 Git 仓库按 `(relPath, size, mtimeMs)` 生成指纹。
-   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维护 `requestedGen` / `appliedGen` 与唯一 `inFlight`。`hybrid` 在无 pending 时 **0 磁盘 / 0 Git I/O**（为高频只读延迟主动放弃对绕过钩子改盘的瞬时强一致）；触发 `tools/result`（写入 `.workbench/`）或 Worker `agent/status === 'idle'` 时探测合并，运行期间有新写入自动闭环补跑（连错上限 3 次）；`strict` 等在途结束后实盘重扫。
+   - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`GIT_OPTIONAL_LOCKS=0`）解析变更与重命名，并经 `probeGitIgnoredPaths`（`git check-ignore -z --stdin`）识别被 `.gitignore` 规则遮蔽的已注册 `basisFiles`；非 Git 仓库同步计算 `.workbench/` 元信息指纹与 `basisFingerprint`。
+   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维护 `requestedGen` / `appliedGen`、`baselineEpoch`、`observedRepairKeys`、唯一 `inFlight` 与串行 `probeInFlight`/`probePending`。`ensureFresh('hybrid')` 在无 pending 且无在途任务时 **0 磁盘 / 0 Git I/O**（为高频只读延迟主动放弃对绕过钩子改盘的瞬时强一致）；触发 `tools/result`（写入 `.workbench/` 或已注册 `basisFiles` / 目录前缀 / 工作区别名，Reviewer 入口最先跳过零读库并透传 `lineRef`）或 Worker `agent/status === 'idle'` 时探测合并，运行期间有新写入自动闭环补跑（连错上限 3 次），`close()` 同时等待 `inFlight` 与 `probeInFlight` 落定；`strict` 等在途结束后实盘重扫。`runLook(note)` 共用 `evaluateNoteBasisFreshness`（`computeBasisHashes(..., { onFileBytes })` 流式提取 `computeSymbolSignatureMapFromBytes`），存在偏差时仅同步 `markDirtyForObservation` 做去重只读信号修复，且 `module:` / `file:` 查询走 SQL 下推（`depth=1` 0 次 `codeAnalysis` 调用）。
    - **中英文混合召回与中文适配体检阈值**：`runFind` 对 `>= 3` 字符走 FTS5 `trigram` + 加权 `bm25(0, 0, anchor:4, topic:6, conclusion:2, body:1)`，对 `< 3` 字符短词走精确子串过滤，统一按 `matchTier > fieldTier > intraScore` 排序；P2 默认阈值已调优为**单条正文 `4096 B`（硬读取上限 `4 MiB`）、单模块 `12` 条 / `16384 B`、未复核 `observed` 草稿 `16` 条**（适配阶段收口 Scribe 批整理），且 `classifyFragmentedModule` 仅数归属于本模块的子目录（排除外部文档引用）防误拆。
    - **Reviewer 隔离与停机顺序**（`workbench-graph/src/index.ts`）：对 Reviewer 既不注册图工具也不注入上下文（`RoleContextProvider` 先于读取返回 `restricted`）；停机先摘监听与定时器、等 `scheduler.close()` 收敛再关库。
 
@@ -320,7 +321,8 @@ flowchart TB
    - **双轨增量导出与 Eval-to-Skill 闭环**（`trace-exporter.ts` `exportEpicEvalBundle`、`skill-candidates.ts`）：汇集“项目侧”（`startTreeOid..endTreeOid` 经隔离 `getWorkspaceProbeGitEnv` 统计 diffstat + `compareArchitecture` 前后架构差异）与“Agent 侧”（`RunStepStore` + `unknownReviews` + DSH `session.v4.jsonl`），抽取 `rework_pattern` / `unknown_side_effect` / `concurrency_overlap` 为 `skill_candidate` Decide 卡；审批通过后通过 `O_DIRECTORY | O_NOFOLLOW` + Linux `/proc/self/fd` 锚定写入 `.workbench/skills/<slug>.md`（`0o700` 目录 / `0o600` 原子替换），并在下一会话由 `registerWorkbenchSkillProvider` 自动发现（对 Reviewer 严格隔离）。
    - **FTS5 + RRF(`k=60`) 混合记忆与阶段反思**（`memory-source.ts`、`reflection-ops.ts`）：内置 `createFtsKnowledgeMemorySource` 与 `createHybridRrfMemorySource`，在 `RoleContextProvider` 执行严格双显式 Reviewer 隔离与分页上限/中断 Fail-Closed（返回 `unavailable`）；`EpicDispatcher` 在 `epic_completed` 自动写入 `.workbench/notes/reflections/`（复用 `kind: 'reflection'`，不增加第 7 张表）。
    - **符号指纹 Scribe 批失效与 Worktree Overlay**（`code-analysis/external-symbols.ts`、`scribe-invalidation.ts`、`workbench-ui/adapter/project-architecture.ts`）：通过 TS/JS/Python 声明级签名摘要与 1-hop suspect ledger 精准标脏并聚合 `<=16KiB` 批处理交由 Scribe 收口裁定；UI 支持多 Worktree `1 Base + N Overlays` 架构/任务图投影与碰撞雷达展示。
-   - **SSE 背压与状态诚实原则**：`WorkbenchChangeFeed`（512 条游标重放、最多 4 路流、`429` 限流、64 KiB 背压）；`lines/archived` 已接入 `createDshArchivedSessionsSource`（按游标扫描 `sessions/**/{session.v4.jsonl,meta.json}` 头信息并支持 `exact` / 扫描截断 `partial` / 无源 `unavailable`，绝不伪造 `exact: 0`）。
+   - **工作线归档与 SSE 背压**：`WorkbenchChangeFeed`（512 条游标重放、最多 4 路流、`429` 限流、64 KiB 背压）；`lines/archived` 经 `createDshArchivedSessionsSource`、`archived-session-read.ts`（同 fd `fstat` 边界安全读取，防替换与超限）同时支持 JSONL 头行与 DSH `0.2.3` `.segments/sessions.sqlite`（`sessions` + `cold_segments`）只读回退，按覆盖度诚实返回 `exact` / `partial` / `unavailable`。
+   - **Phase 5A P0 SQL 下推分页与首次调度事务锚定**（`projection-sql.ts`、`sqlite-hash.ts`、`note-helpers.ts`、`epic-service.ts`、`dispatcher.ts`）：`RoleContextProvider` 内置切片通过 SQLite 确定性 UDF（`wb_scope_hash`、`wb_unicode_lower`、`wb_has_decode_error`、`wb_note_digest_match` 等）与单次流式 `stmt.iterate()`（含 `16 KiB` / 预算边界与 `UTF-8` `compareUtf8` 排序）在 `inSqliteReadSnapshot` 内完成增量范围版本校验与分页；`EpicDispatcher` 首次调度通过 `EpicDagService.setBaseCommitOidIfUnset` 在事务内原子写入唯一权威 `baseCommitOid`，并经 `getWorktreeLaunchFailureDiagnostic` 统一归因 Worktree 启动与清理诊断。
 
 ### 4.4 M3–M4 角色边界、上下文接力与 IDE 双面板定位
 - **角色的四维职责拆分（对抗 Context 暴增与 Lost-in-the-middle）**：
@@ -391,4 +393,4 @@ flowchart LR
 | **M3b** `quality-gate` | **三层 Eval 门禁 + 双轴状态归约核**：共享 `lifecycle × verification` 与 `canRelease`、确定性/可插拔领域检查器、K3 采集、独立 Reviewer 会话触发、最多 3 轮返工与两级 Rescue | 不改写 Epic 任务状态，不允许模型自评豁免确定性失败 |
 | **M4** `workbench-ui` | **IDE 四区弹性工作台**：承接 `refs/coding-platform`（`b297b2d0` 及后续优化）前端布局、`/workbench` 聚合 API/SSE、消费统一归约词典 | 不复制 `Superagent` `/orchestrator` 运维列表，前端不自造状态语义 |
 
-> **当前进展与后续演进**：Tracks 1–4 已全部完成并合入 `main`（含 `tests/e2e` 真实 DSH Host CLI 验证），后续性能/复用优化清单与进展同步维护在 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) 顶部；模块级入门逻辑导读见 [docs/modules/](README.md)。
+> **当前进展与后续演进**：Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级已全部合入 `main`（含 `tests/e2e` 真实 `dsh@0.2.3-alpha.4` CLI 验证）；完整基线记录与后续规划维护于 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) 顶部；模块级入门逻辑导读见 [docs/modules/](README.md)。

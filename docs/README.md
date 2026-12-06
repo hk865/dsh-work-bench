@@ -1,6 +1,6 @@
 # `dsh-workbench` 文档导航与模块地图（Diátaxis 指南）
 
-> **当前基线**：`main`（`ea717c8`，Tracks 1–4 已全部合入并推送，SQLite `schema v3` 严格 6 张表）
+> **当前基线**：`main`（`788e12c`，Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级已全部合入并推送；5 包 247 单测 + 3 E2E 全通过，SQLite `schema v3` 严格 6 张表）
 >
 > **诚实声明**：本导航严格区分 **已实现并有测试覆盖** 的能力与 **待开发演进规划**；各篇文档均标明了面向读者与体裁，按需选读，**无需从头通读**。
 
@@ -15,7 +15,7 @@
 | **了解架构图 × 任务图跨包联动锚点、数据结构与状态机** | [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md) | **双图联动专题（Deep Dive）** | 按“双图锚点 → 架构图模型 → 任务图状态机 → 角色/UI 联动”阅读 |
 | **深挖 6 表 DDL、DSH 宿主集成、工程巧思与引擎选型** | [ARCHITECTURE.md](ARCHITECTURE.md) | **全系统架构白皮书（Whitepaper + Reference）** | 第 1–2 节看宿主集成点，第 3 节查 6 表唯一 DDL，第 4.3 节看底层巧思与技术选型 |
 | **遇到报错、环境异常、Worktree 卡死或测试失败** | [RUNBOOK.md](RUNBOOK.md) | **运维与排障手册（Runbook / How-to）** | 直接按症状目录检索排查命令与恢复动作 |
-| **规划下一步开发、切特性分支或用 `/swarm` 拆包协作** | [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) | **特性 RFC 路线图（Proposal）** | **先看最顶部的「Living Plan 防走丢清单」**，按 `<type>/<pkg-scope>-<topic>` 分支名查看切片归属与验收标准 |
+| **对齐当下各模块能力、查看待审查缺口与下一阶段思考草案** | [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md) | **模块能力对齐 + 思考草案（Audit & Draft）** | **先核对第 1 节「各模块实际能力与待审查清单」**，再按需参考第 2 节通用化/Explore 演进草案；Track 0–4 历史规划已归档至 [archive/ROADMAP-TRACKS-0-TO-4.md](archive/ROADMAP-TRACKS-0-TO-4.md) |
 
 ---
 
@@ -56,14 +56,14 @@ flowchart TB
 
 为防止将路线图设计误当成现成能力，下表对照当前仓库实际交付边界：
 
-| 能力领域 | 当前状态（`main` @ `ea717c8`，Tracks 1–4 已合入） | 明确未覆盖 / 下一阶段演进 |
+| 能力领域 | 当前状态（`main` @ `788e12c`，247 单测 + 3 E2E 全绿） | 明确未覆盖 / 下一阶段演进 |
 | :--- | :--- | :--- |
-| **静态分析与增量缓存** | **已实现（31 tests）**：TS / Python / C++ 符号、文件导入图、非破坏性 `GIT_OBJECT_DIRECTORY` Tree Probe、TS/JS + Python 声明级符号签名摘要与 `ParsedFileFacts` 缓存 | 将 `git cat-file --batch` 批读与路径导入解析收拢复用（Phase 5A P1）；增量签名计算峰值内存实测 |
-| **架构图与语义笔记** | **已实现（49 tests）**：`.workbench/` 编解码、`bootstrapArchitecture`、2 层 `deepenArchitecture`、`formal-diff`、FTS5 `trigram` + `RRF(k=60)` 混合记忆源（双显式 Reviewer 隔离与分页 Fail-Closed）、1-hop suspect ledger + `<=16KiB` Scribe 批处理队列、`kind=reflection` 反思笔记、中文适配 `P0/P1/P2` Doc Linter | FTS / `notes_digest` 分页查询下推至 SQL 读取端（Phase 5A P0）；接入外部向量/跨仓记忆后端 |
-| **任务图与 Worktree 隔离** | **已实现（22 tests）**：`plan_only` 强制审批、`EpicDispatcher` 并发占位、`overlap_gate` / `worktree` 隔离、重启恢复 Fail-Closed、`12 KiB` 注水式上下文、`upsertEpicContract`、`steer_node` 路由安全点、Worktree 碰撞雷达与 `epic_completed` Scribe/Reflection 收口 | 首次调度持久化基线 OID 返还与失败清理残留可观测性增强（Phase 5A P0）；独立仓准备有界并发 |
-| **质量门禁与盲审隔离** | **已实现（12 tests + 3 E2E tests）**：`gh pr create` / `git push` 拦截、双轴归约 `reduceVerification`、`unknownCallReview`、Reviewer 四层隔离、真实 `dsh` Host CLI + `cordis.patch.yml` 全链 E2E 验证（`pnpm test:e2e`） | 持续扩展真实模型触发的 K3 边界与跨插件长链路压测样本 |
-| **UI 投影与 SSE 推流** | **已实现（13 tests + 3 E2E tests）**：Arch/Tasks/Decide/Done/Settings 全套投影与 SSE ChangeFeed、Worktree Overlay（`1 Base + N Overlays`）、`skill_candidate` Decide 审批与 fd 锚定安全落盘 `.workbench/skills/`、DSH 历史归档会话源（支持 `exact` / 截断 `partial` / 无源 `unavailable`） | 归档小文件读取统一至同 fd `fstat` 边界原语、按修订复用投影索引（Phase 5A P0/P1）；本机开启 Chrome 远程调试后可复验最新真机全页面操作 |
-| **A/B 评测基准工具** | **已实现（11 tests）**：`.eval-bench` 单变量提示、`cordis.patch.yml` Fail-Fast、分工具调用统计，已适配 `dsh 0.2.1-rc.3` `--profile headless` CLI | 当前环境未配置 `DEEPSEEK_API_KEY`，待注入密钥后完成真实 LLM `--runner dsh` 留出集 A/B 跑分与 Eval-to-Skill 效果闭环 |
+| **静态分析与增量缓存** | **已实现（31 tests）**：TS / Python / C++ 符号、文件导入图、非破坏性 `GIT_OBJECT_DIRECTORY` Tree Probe、TS/JS + Python 声明级符号签名摘要与 `ParsedFileFacts` 缓存、`workspace/runtime-paths.ts` 跨平台自动探测 Python / libclang 路径 | 将 `git cat-file --batch` 批读与路径导入解析收拢复用（Phase 5A P1）；增量签名计算峰值内存实测 |
+| **架构图与语义笔记** | **已实现（103 tests）**：`.workbench/` 编解码、`bootstrapArchitecture`、2 层 `deepenArchitecture`、`formal-diff`、FTS5 `trigram` + `RRF(k=60)` 混合记忆源（双显式 Reviewer 隔离与分页 Fail-Closed）、1-hop suspect ledger + `<=16KiB` Scribe 批处理队列、`kind=reflection` 反思笔记、中文适配 `P0/P1/P2` Doc Linter，以及 **Phase 5A P0 SQL 下推分页 / 单次 `stmt.iterate()` / `wb_scope_hash` 等 UDF、依据感知写钩子与统一 `basisFiles` 读修复** | 接入外部向量/跨仓记忆后端，按需深化通用坐标与记忆演进 |
+| **任务图与 Worktree 隔离** | **已实现（42 tests）**：`plan_only` 强制审批、`EpicDispatcher` 并发占位、`overlap_gate` / `worktree` 隔离、重启恢复 Fail-Closed、`12 KiB` 注水式上下文、`upsertEpicContract`、`steer_node` 路由安全点、Worktree 碰撞雷达、`epic_completed` Scribe/Reflection 收口，以及 **Phase 5A P0 首次调度 WAL 事务唯一 `setBaseCommitOidIfUnset` 与 Worktree 启动失败清理诊断（`getWorktreeLaunchFailureDiagnostic`）** | `dispatchRunnable` 索引化与独立仓准备有界并发（Phase 5A P1） |
+| **质量门禁与盲审隔离** | **已实现（12 tests + 3 E2E tests）**：`gh pr create` / `git push` 拦截、双轴归约 `reduceVerification`、`unknownCallReview`、Reviewer 四层隔离、真实 `dsh@0.2.3-alpha.4` Host CLI + `cordis.patch.yml` 全链 E2E 验证（`pnpm test:e2e`，兼容 host-webserver 跨站 `403` 纯文本 `'forbidden'`） | 持续扩展真实模型触发的 K3 边界与跨插件长链路压测样本 |
+| **UI 投影与 SSE 推流** | **已实现（59 tests + 3 E2E tests）**：Arch/Tasks/Decide/Done/Settings 全套投影与 SSE ChangeFeed、Worktree Overlay（`1 Base + N Overlays`）、`skill_candidate` Decide 审批与 fd 锚定安全落盘 `.workbench/skills/`、**Phase 5A P0 同 fd `fstat` 边界安全读取与 DSH `0.2.3` `.segments/sessions.sqlite`（`sessions` + `cold_segments`）只读归档回退**，以及 **2560×1440 UI E2E 矩阵与 Settings/注记身份/favicon/D10 观测边模块聚合分层布局修复** | `routes-executions.ts` 按修订复用投影索引（Phase 5A P1）；补齐前端组件与真 Host 接线自动化回归测试 |
+| **A/B 评测基准工具** | **已实现（11 tests）**：`.eval-bench` 单变量提示、`cordis.patch.yml` Fail-Fast、分工具调用统计，已适配 `dsh`（`0.2.1-rc.3` / `0.2.3-alpha.4`）`--profile headless` CLI | 当前环境未配置 `DEEPSEEK_API_KEY`，待注入密钥后完成真实 LLM `--runner dsh` 留出集 A/B 跑分与 Eval-to-Skill 效果闭环 |
 
 ---
 

@@ -1,10 +1,10 @@
 # `dsh-workbench` 端到端源码导读（Code Walkthrough）
 
-> **基线声明**：本文已同步至 `main`（`ea717c8`，包含 Track 0 及 Tracks 1–4 全部主链能力）；所有文件路径、核心符号与行为均经源码及 120 单测 + 3 E2E 核实。
+> **基线声明**：本文已同步至 `main`（`788e12c`，包含 Track 0、Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级）；所有文件路径、核心符号与行为均经源码及 **247 单测 + 3 E2E** 核实。
 >
 > **读者对象**：首次接手项目，或准备修改任务图调度、Worktree 隔离合并、Pre-PR 门禁与 UI 投影的工程师。按“一条工程目标从提出到落地 UI”的真实调用链串联全系统，做到**单篇自洽、无需来回跳链就能读通**。
 >
-> **Track 1–4 主链增补能力说明**：在原 M1–M4 主链基础上，仓库现已集成：① `worktree` 模式下的跨 Worktree 架构 Overlay（`1 Base + N Overlays`）、导出符号碰撞雷达与 `epic_plan(steer_node)` 路由（[project-architecture.ts](../packages/workbench-ui/src/adapter/project-architecture.ts)）；② TS/Python 外部符号签名摘要、1-hop suspect ledger 与阶段收口/Pre-PR Scribe `<=16KiB` 批裁定（[scribe-invalidation.ts](../packages/workbench-graph/src/scribe-invalidation.ts)）；③ FTS5 + `RRF(k=60)` 混合记忆、`epic_completed` 写入 `kind=reflection` 反思笔记、Eval-to-Skill Decided 审批落盘 `.workbench/skills/` 与 DSH 历史归档会话源。
+> **主链增补能力说明**：在原 M1–M4 主链基础上，仓库现已集成：① `worktree` 模式下的跨 Worktree 架构 Overlay（`1 Base + N Overlays`）、导出符号碰撞雷达与 `epic_plan(steer_node)` 路由（[project-architecture.ts](../packages/workbench-ui/src/adapter/project-architecture.ts)）；② TS/Python 外部符号签名摘要、1-hop suspect ledger 与阶段收口/Pre-PR Scribe `<=16KiB` 批裁定（[scribe-invalidation.ts](../packages/workbench-graph/src/scribe-invalidation.ts)）；③ FTS5 + `RRF(k=60)` 混合记忆、SQL 下推分页/增量范围投影（[projection-sql.ts](../packages/workbench-graph/src/projection-sql.ts)）、`epic_completed` 写入 `kind=reflection` 反思笔记、Eval-to-Skill Decided 审批落盘 `.workbench/skills/`、`setBaseCommitOidIfUnset` WAL 原子持久化，以及 DSH `0.2.3` 历史归档会话源。
 
 ---
 
@@ -147,7 +147,7 @@ sequenceDiagram
 **关键调用链与“为什么这么写”：**
 
 1. **轻量通知 + 按需拉取 + Eval/反思闭环**：[adapter.ts](../packages/workbench-ui/src/adapter.ts) 订阅生命周期事件后调用 [WorkbenchChangeFeed.publish](../packages/workbench-ui/src/sse.ts) 推流（512 条缓冲、最多 4 路并发 SSE）；`epic_completed` 时自动经 [reflection-ops.ts](../packages/workbench-graph/src/reflection-ops.ts) 生成 `kind: 'reflection'` 笔记；`trace-exporter` 抽取的 `skill_candidate` 在 Decide 获批后经 [skill-candidates.ts](../packages/workbench-ui/src/adapter/skill-candidates.ts) 经 fd 锚定安全写入 `.workbench/skills/`。
-2. **诚实投影示例（`lines/archived` 与 DSH 历史会话接入）**：前端拉取 [routes-executions.ts](../packages/workbench-ui/src/adapter/routes-executions.ts) 时，`case 'lines/archived'` 除投影本仓已归档 Epic 工作线外，还会合并 [archived-sessions.ts](../packages/workbench-ui/src/adapter/archived-sessions.ts) 读取的独立 DSH 历史会话头；此时 `withoutArchivedAt` 根据真实读取覆盖情况返回 `{ status: 'exact', value }`、目录扫描达上限时的 `{ status: 'partial', value, reason }`，或在宿主未注入/无归档源时显式返回 `{ status: 'unavailable', reason }`，绝不伪造假 `0`。
+2. **诚实投影示例（`lines/archived` 与 DSH 历史会话接入）**：前端拉取 [routes-executions.ts](../packages/workbench-ui/src/adapter/routes-executions.ts) 时，`case 'lines/archived'` 除投影本仓已归档 Epic 工作线外，还会合并 [archived-sessions.ts](../packages/workbench-ui/src/adapter/archived-sessions.ts) 与 [archived-session-read.ts](../packages/workbench-ui/src/adapter/archived-session-read.ts) 读取的独立 DSH 历史会话头（同时支持 JSONL 同 fd `fstat` 边界安全读取，以及 DSH `0.2.3` `.segments/sessions.sqlite` `sessions`/`cold_segments` 拒绝软链的只读回退）；此时 `withoutArchivedAt` 根据真实读取覆盖情况返回 `{ status: 'exact', value }`、目录扫描达上限时的 `{ status: 'partial', value, reason }`，或在宿主未注入/无归档源时显式返回 `{ status: 'unavailable', reason }`，绝不伪造假 `0`。
 
 > **延伸阅读**：鉴权、CSP 与四区 UI 投影细节见 [workbench-ui 模块手册](modules/workbench-ui.md)；交互设计与诚实计数规则见 [PRODUCT.md](PRODUCT.md) §2 与 [ARCHITECTURE.md](ARCHITECTURE.md) §2.3。
 

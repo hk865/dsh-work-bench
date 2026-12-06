@@ -1,6 +1,6 @@
 # `dsh-workbench` 架构图 × 任务图跨包联动设计
 
-> **文档基线**：`main`（`ea717c8`，Tracks 1–4 已全部合入，SQLite `schema v3` 严格 6 表）。
+> **文档基线**：`main`（`788e12c`，Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级已全部合入，SQLite `schema v3` 严格 6 表）。
 >
 > **阅读导引**：本文聚焦**「架构图（Architecture Graph）× 任务图（Task Graph / Epic DAG）」的跨包联动锚点、核心数据结构与状态机**；DSH 宿主集成契约、SQLite 6 表完整 DDL 与底层工程巧思/技术选型统一见 [ARCHITECTURE.md](ARCHITECTURE.md)，各包逻辑导读见 `docs/modules/*.md`，完成记录与下一阶段演进统一归口至 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)。
 
@@ -260,13 +260,13 @@ erDiagram
 
 #### 1. `plan_only` 强制审批红线与原子派发（`dispatcher.ts` & `tools.ts`）
 - **只拟不发红线**：Advisor 调用 `epic_plan(action: 'propose')` 创建计划时强制固定 `mode = 'plan_only'`（新节点初始入 `awaiting_confirm`），必须通过人工 `confirmEpic` / `confirmAndDispatch` 转为 `status === 'active' && mode === 'execute'` 后，`EpicDispatcher.dispatchRunnable` 才允许派发。
-- **同步原子占位**：在 `dispatchRunnable` 首个 `await` 之前，同步计算 `availableSlots = maxConcurrency - activeNodes - inFlightClaimed`（默认 `maxConcurrency = 2`），从 `getRunnableNodes`（未认领、非 `future_intent`/`dropped`、所有非 dropped 前置依赖均为 `done`）中筛选候选节点，并在 `claimedNodeKeys`（`Set<string>`，键 `${epicId}\0${nodeId}`）完成占位，防止并发重复调度同一节点。
+- **同步原子占位与事务锚定**：在 `dispatchRunnable` 首个 `await` 之前，同步计算 `availableSlots = maxConcurrency - activeNodes - inFlightClaimed`（默认 `maxConcurrency = 2`），从 `getRunnableNodes`（未认领、非 `future_intent`/`dropped`、所有非 dropped 前置依赖均为 `done`）中筛选候选节点，并在 `claimedNodeKeys`（`Set<string>`，键 `${epicId}\0${nodeId}`）完成占位，防止并发重复调度同一节点；首次调度时通过 `setBaseCommitOidIfUnset` 在事务内原子写入并返回权威 `baseCommitOid`，消除多连接竞争覆写。
 
 #### 2. 双模式并发隔离（`EpicIsolationMode`）
 - **`overlap_gate` 模式（默认）**：若候选节点与当前活跃或已占位节点存在同 `moduleId` 或 `claimPaths` 前缀重叠，检查 `.workbench/local/overlap-gates/<epicId>.json`；若尚无已放行门禁，则写入一条 `status: 'open'` 的 `OverlapGateRecord` 并跳过派发，直到人工 `releaseOverlapGate`。
 - **`worktree` 模式**：由 `GitWorktreeManager.ensureWorktree` 在 `<repoRoot>/.workbench/local/worktrees/<epicId前8位>-<nodeId>` 挂载独立 git worktree 与分支 `wb/<id>`：
   - 若 worktree 创建失败，**绝不静默退化为共享工作区**，直接跳过该节点并保留失败原因；
-  - 若 `launcher.launch()` 抛错且 worktree 为本轮新建，自动回收 worktree 与临时分支。
+  - 若 `launcher.launch()` 抛错且 worktree 为本轮新建，自动回收 worktree 与临时分支，并通过 `getWorktreeLaunchFailureDiagnostic` 保留清理失败诊断。
 
 #### 3. 节点结算与自动流转（`handleNodeOutcome`）
 1. 采集收尾 `endTreeOid`（若未外部传入）。

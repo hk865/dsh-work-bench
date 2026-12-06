@@ -105,8 +105,8 @@ flowchart TB
 
 ### 当前真实边界与下一步演进
 
-- **Tracks 2–3 已落地边界**（单元测试 **12/12** + 真实 DSH CLI E2E **3/3** 通过）：
-  - `feat/host-gate-dsh-e2e`（Track 3）已完成：通过 [dsh-host.e2e.test.ts](../../tests/e2e/dsh-host.e2e.test.ts) 在隔离 `$DSH_HOME` 中动态加载全部 5 个插件产物（`cordis.patch.yml`），实测验证 `dsh --dump-config`、`dsh --profile web`（`/workbench/`、403、SSE `ready`）、`tools/pre-execute` 拦截 `gh pr create`、`tools.guard` `QUALITY_GATE_RETRY`、Reviewer 4 层隔离、Skills 过滤与严格 6 张 SQLite 表；
+- **已落地边界**（单元测试 **12/12** + 真实 `dsh@0.2.3-alpha.4` Host CLI E2E **3/3** 通过）：
+  - `feat/host-gate-dsh-e2e`（Track 3）已完成并升级适配 DSH `0.2.3`：通过 [dsh-host.e2e.test.ts](../../tests/e2e/dsh-host.e2e.test.ts) 在隔离 `$DSH_HOME` 中动态加载全部 5 个插件产物（`cordis.patch.yml`），实测验证 `dsh --dump-config`、`dsh --profile web`（`/workbench/`、跨站 `403` 纯文本 `'forbidden'` / JSON 拒绝、SSE `ready`）、`tools/pre-execute` 拦截 `gh pr create`、`tools.guard` `QUALITY_GATE_RETRY`、Reviewer 4 层隔离、Skills 过滤与严格 6 张 SQLite 表；
   - `tools/pre-execute` 前置环节与 `roles-epic` 已协同 Pre-PR Scribe 批裁定收口。
 - **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
   - 在注入 `DEEPSEEK_API_KEY` 后结合 `../.eval-bench --runner dsh` 扩充真实大模型触发 K3 与门禁返工的回归用例集。

@@ -164,7 +164,7 @@ sequenceDiagram
 
 1. **起步查图与搜知识（读）**：Secretary / Advisor / Scribe 会话启动时，`roles-epic` 通过 `RoleContextProvider` 把架构摘要和待核验清单挂进尾部 `12 KiB` 上下文；Worker 或其他角色动手前，按需调用 `graph_look`、`graph_find` 摸清模块边界、接口与历史坑点。
 2. **施工中顺手写笔记（增 / 改）**：Worker 改完节点内的代码，顺手调用 `note_record` 补充模块说明或新踩的坑；本模块自动将它标为 `observed`、采集依据源码的 `basisHashes`、原子落盘到 `.workbench/notes/`，并同步更新 SQLite 与 FTS5。
-3. **写钩子与空闲事件自动标脏（零感维护语义缓存）**：宿主 `tools/result` 监听到修改 `.workbench/` 的写工具或会话进入 `idle` 状态时（[index.ts](../../packages/workbench-graph/src/index.ts#L232-L255)），自动推进 `ReconcileScheduler` 代次并在必要时合并跑一次 `runReconcile`，把源码依据已变的旧笔记标上 `needs_verification`（目前整仓库改注释也会标脏，后续将升级为声明级指纹预筛）。
+3. **写钩子与空闲事件自动标脏（依据感知 + 零感维护语义缓存）**：宿主 `tools/result` 最先拦截 Reviewer（零读库）后，对写工具通过 `isRelevantWriteTarget` 判定是否命中 `.workbench/`、已注册 `basisFiles` 或覆盖其目录前缀（冷库/未知路径自动降级 `probeFirst: true` 探测）；对 `bash`/`pwsh` 或非 Master/Reviewer 会话 `idle` 状态与可选周期定时器 `reconcileIntervalMs` 触发探针。`ReconcileScheduler` 为每个 `(repoKey, lineRef)` 串行化 `probeInFlight`/`probePending`，在 Git 下结合 `probeGitIgnoredPaths` 覆盖 `.gitignore` 规则下的依据文件，在非 Git 下同时比对 `.workbench/` 与依据指纹，最终合并跑一次 `runReconcile`，结合声明级签名指纹区分“纯实现改动（`implOnlyChangedPaths`）”与“破坏性声明漂移（`basis_changed`）”。
 4. **Pre-PR 门禁校验与分支合入（检查 + 合并）**：Worker 准备推流或建 PR 时，`quality-gate` 调用 `compareArchitecture` 检查有没有越界依赖或运行时循环；节点代码从 Worktree 合回主干后，触发 `reconcile({ trigger: 'line_merged' })` 把工作线切换与图谱重新对齐。
 5. **阶段收口批量整理（核验 / 归档 / 深化）**：到一个阶段结束时，Scribe 先跑 `graph_lint` 看体检单，再集中用 `graph_maintain` 做 `verify_note`（刷新 `basisHashes` 转 `verified`）、`archive_note`（归档废弃笔记）、`upsert_module` / `deepen_architecture`（更新模块结构）；人也可以直接在 UI 决策卡里点批准，触发 `verifyNote(..., { updatedBy: 'human' })` 清脏。
 6. **沉淀进 Git 与 Eval 轨迹（留档）**：核验好的 `.workbench/` 明文随代码进 Git 参与分布式协作与三方合并；如果要做评测复盘，`workbench-ui` 的 `trace-exporter.ts` 会调用 `compareArchitecture` 把架构前后差异一起打包进 Eval 轨迹。
@@ -200,9 +200,10 @@ sequenceDiagram
 ### 4.3 对账、检索与确定性体检：`ReconcileScheduler` / `runFind` / `lintKnowledge`
 
 1. **怎么既不漏掉变化、又不在每次查询时慢吞吞全仓扫盘？**
-   [ReconcileScheduler](../../packages/workbench-graph/src/reconcile-scheduler.ts#L74) 对每个 `(repoKey, lineRef)` 维护请求代数 `requestedGen` 和完成代数 `appliedGen`。写钩子或空闲事件只用零成本递增 `requestedGen`；真正跑对账时，如果多个请求撞在一起就合并等同一个在途 Promise，而且只要跑完时发现 `requestedGen` 又涨了，就自动接着补跑下一代。平时只读查询默认走 `hybrid` 模式（没待办代数直接 0 磁盘 I/O 查 SQLite）；体检和敏感场景切到 `strict` 模式实盘确认。
-2. **对账时发现变化怎么标脏？**
-   [runReconcile](../../packages/workbench-graph/src/reconcile-ops.ts#L118) 先核对 `.workbench/` 文件本身内容有没有变化，再批量核对笔记头记录的 `basisHashes` 与磁盘当前源码是否一致，最后把所有待复核原因按 7 级优先级收敛出当前主状态。
+   [ReconcileScheduler](../../packages/workbench-graph/src/reconcile-scheduler.ts#L74) 对每个 `(repoKey, lineRef)` 维护请求代数 `requestedGen`、完成代数 `appliedGen`、基线纪元 `baselineEpoch`、读修复观测去重集合 `observedRepairKeys` 与串行探针状态 `probeInFlight`/`probePending`。已知命中的写钩子直接递增 `requestedGen`，shell / 空闲 / 定时及未知写事件先触发只读探针按需对账；真正跑对账时合并等同一个在途 Promise，只要跑完时发现 `requestedGen` 又涨了就自动补跑，停机 `close()` 同时等待 `inFlight` 与 `probeInFlight` 全部落定。
+   - **`ReconcileScheduler.ensureFresh('hybrid')` 语义**：当无待办代数且无在途任务时，`ReconcileScheduler.ensureFresh('hybrid')` **严格 0 次 Git / 磁盘扫描 / 依据哈希 I/O**；而写钩子匹配（`isRelevantWriteTarget`）执行 `realpath` 与 SQLite 元数据查询，外部事件/定时器探针运行 Git 状态与目录/依据指纹检查，`graph_look("note:<id>")` 按需读取笔记明文与流式校验 `basisFiles` 指纹，`module:` / `file:` 查询则按既定路径加载架构目录与符号；体检和敏感场景切到 `strict` 模式实盘确认。
+2. **对账与只读下钻如何统一评估 `basisFiles` 并在读时安全自愈？**
+   [runReconcile](../../packages/workbench-graph/src/reconcile-ops.ts#L120) 与 `graph_look(note)`（[query-ops.ts](../../packages/workbench-graph/src/query-ops.ts)）共用 [evaluateNoteBasisFreshness](../../packages/workbench-graph/src/note-helpers.ts)：经 `computeBasisHashes(..., { onFileBytes })` 流式读取单文件字节即时算 `computeSymbolSignatureMapFromBytes` 后立即释放缓冲（消除 TOCTOU 竞态、二次读盘与全量内存驻留），按 8 级优先级（含 `basis_access_error`，且访问异常绝不抹除既往 `basis_changed`/`basis_missing`，同时独立保留 `basis_unbaselined`）收敛出 `verifyReasons`、`implOnlyChangedPaths` 与 `effectiveFreshness`。当 `graph_look(note)` 发现实时状态、笔记 `blob_sha` 或文件缺失/解码异常与索引不一致时，**只同步调用 `scheduler.markDirtyForObservation(...)` 发出读修复信号而不直接写库**，由下一次 `hybrid` 查询或对账自然落盘；对 `module:<id>` / `file:<path>` 视图则通过 [listNotesLinkedToModule / listNotesLinkedToFile](../../packages/workbench-graph/src/knowledge-store-ops.ts) 进行 SQL 下推查询（`json_each` + `substr` 前缀匹配，兼容重复 JSON 键并避免全表物化），且 `module:<id>` 在 `depth=1` 时保持 0 次 `codeAnalysis` 调用。
 3. **为什么中英文混合检索能搜到 1–2 个字的短词？**
    SQLite FTS5 的 `trigram` 分词器要求词长至少 3 个字符，短词直接查索引会漏检。所以 [runFind](../../packages/workbench-graph/src/query-ops.ts#L118) 把关键词拆成两路：`>= 3` 字符走 FTS5 加权 BM25，`< 3` 字符走精确小写子串过滤，再统一排位。
 4. **知识库体检（[runLintKnowledge](../../packages/workbench-graph/src/lint-ops.ts#L117)）输出什么？**
@@ -232,21 +233,23 @@ sequenceDiagram
 | [reconcile-scheduler.ts](../../packages/workbench-graph/src/reconcile-scheduler.ts) & [reconcile-ops.ts](../../packages/workbench-graph/src/reconcile-ops.ts) | 代次合并调度、`hybrid/strict` 一致性策略与 `basisHashes` 标脏核对 |
 | [architecture-bootstrap.ts](../../packages/workbench-graph/src/architecture-bootstrap.ts) & [formal-diff.ts](../../packages/workbench-graph/src/formal-diff.ts) | 目录冷启动建图、2 层深化与正式-观测依赖对比 |
 | [query-ops.ts](../../packages/workbench-graph/src/query-ops.ts) | `graph_look` 路由卡、`graph_find` FTS5 + 短词混合召回与对比快照落库 |
+| [projection-sql.ts](../../packages/workbench-graph/src/projection-sql.ts) & [sqlite-hash.ts](../../packages/workbench-graph/src/sqlite-hash.ts) & [note-helpers.ts](../../packages/workbench-graph/src/note-helpers.ts) | Phase 5A P0 SQL 下推分页（单次流式 `stmt.iterate()`）、`inSqliteReadSnapshot` / `wb_scope_hash` 等 SQLite UDF、以及 Unicode 折叠与精确扫描规划 |
 | [lint-ops.ts](../../packages/workbench-graph/src/lint-ops.ts) & [doc-linter.ts](../../packages/workbench-graph/src/doc-linter.ts) | 零 LLM 的 P0/P1/P2 知识库体检规则与模块拆合建议 |
 | [semantic-links-ops.ts](../../packages/workbench-graph/src/semantic-links-ops.ts) | 跨模块 `link` 与多跳 `flow` 的解析及源码行号真实性核验 |
 | [scribe-invalidation.ts](../../packages/workbench-graph/src/scribe-invalidation.ts) | Track 2 签名指纹比对、1-hop suspect ledger 与 `<= 16 KiB` Scribe 批处理失效队列（含 `readGitFilesAtRefBatch`） |
 | [memory-source.ts](../../packages/workbench-graph/src/memory-source.ts) & [reflection-ops.ts](../../packages/workbench-graph/src/reflection-ops.ts) | Track 4 内置 FTS5 + `RRF(k=60)` 混合记忆源、双显式 Reviewer 隔离与 `recordEpicReflection` (`kind=reflection`) |
-| [context-projection.ts](../../packages/workbench-graph/src/context-projection.ts) | 权限先行拦截、Unicode 安全截断、分页游标与外部记忆扩展点 |
+| [context-projection.ts](../../packages/workbench-graph/src/context-projection.ts) | 权限先行拦截、Unicode 安全截断、增量 `sqlScopeRevision` 游标与外部记忆扩展点 |
 | [tools.ts](../../packages/workbench-graph/src/tools.ts) | 按可信角色注入到会话里的 3 个基础工具与 Scribe 专属 2 工具 |
 
 ### 当前真实边界与下一步演进
 
-- **Tracks 1–4 已落地边界**（单元测试 **49/49** 通过，严格保持 6 张 SQLite 表）：
+- **已落地边界**（单元测试 **103/103** 通过，严格保持 6 张 SQLite 表）：
   - 已落地 `1 Base + N Worktree Overlays`、`shared_contracts` 切片与碰撞检查支撑（Track 1）；
   - 已通过 `scribe-invalidation.ts` 实现“符号签名指纹 + 1-hop 依赖传播 + `<= 16 KiB` 批整理队列”（Track 2）；
-  - 已实现 `createFtsKnowledgeMemorySource` + `createHybridRrfMemorySource`（`k=60` RRF、双显式 Reviewer 白名单、次页异常/超 1,000 页 Fail-Closed 返回 `unavailable`）以及 `recordEpicReflection` 反思笔记闭环（Track 4）。
-- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
-  - 将 FTS / `notes_digest` 的 `LIMIT`、版本修订号与异常计数下推至 SQL 读取端，消除大库续页时的全量行物化；
-  - 按需挂载真实外部向量记忆或跨仓检索 `KnowledgeMemorySource` 实现。
+  - 已实现 `createFtsKnowledgeMemorySource` + `createHybridRrfMemorySource`（`k=60` RRF、双显式 Reviewer 白名单、次页异常/超 1,000 页 Fail-Closed 返回 `unavailable`）以及 `recordEpicReflection` 反思笔记闭环（Track 4）；
+  - 已落地 **Phase 5A P0-1 & P0-2**（`projection-sql.ts`、`sqlite-hash.ts`、`note-helpers.ts`）：将内置切片/异常计数与游标分页下推至 SQL 读取端，采用单次 `stmt.iterate()` 严格守住预算上限，配合 `wb_scope_hash` 等确定性 UDF 与 Unicode 精确扫描规划消除大库全量物化；
+  - 已完成 **Freshness/Caching/Query 加固**：`basisFiles` 感知写钩子（含 `lineRef` 透传与工作区符号链接路径解析）与 `probeGitIgnoredPaths`、串行探针纪元/观测指纹保护与 `close()` 双排空、统一 `evaluateNoteBasisFreshness`（含流式 `onFileBytes`、`basis_access_error` 与只读 `markDirtyForObservation` 读修复）、以及 `listNotesLinkedToFile`/`listNotesLinkedToModule` SQL 下推与 `depth=1` 零 `codeAnalysis` 调用。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
+  - 按需挂载真实外部向量记忆或跨仓检索 `KnowledgeMemorySource` 实现，以及面向通用非代码证据坐标的演进支持。
 
 > **延伸对照**：双图产品动机见 [PRODUCT.md](../PRODUCT.md) §4；宿主集成与 DDL 全文见 [ARCHITECTURE.md](../ARCHITECTURE.md) §2–3；跨包联动专题见 [ARCH-AND-TASK-GRAPH-DESIGN.md](../ARCH-AND-TASK-GRAPH-DESIGN.md)。

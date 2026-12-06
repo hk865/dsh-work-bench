@@ -137,9 +137,9 @@ flowchart LR
 
 ### 当前真实边界与下一步演进
 
-- **Tracks 1–4 已落地边界**（单元测试 **22/22** 通过）：
+- **已落地边界**（单元测试 **42/42** 通过）：
   - **Track 1**：已补齐 `upsertEpicContract`（契约版本号递增，复用 6 张表 `contracts_json`）、`epic_plan(steer_node)`（保持 Advisor `<= 10` 工具预算并校验跨区/已结算节点保护）、事件驱动 `checkOverlayCollisions` 碰撞雷达与 worktree 合入联动、`shared_contracts` 切片隔离；
-  - **Track 2 & 4**：已接线 Scribe 在阶段收口 / `epic_completed` / Pre-PR 批整理唤醒，并在 `epic_completed` 时自动触发 `workbench-graph` 的 `recordEpicReflection` 写入 `kind=reflection` 反思笔记。
-- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 与 Phase 5A 复盘）：
-  - 让 `setBaseCommitOidIfUnset` 直接返回持久化 OID 并丰富 worktree 启动清理失败的残留恢复诊断；
+  - **Track 2 & 4**：已接线 Scribe 在阶段收口 / `epic_completed` / Pre-PR 批整理唤醒，并在 `epic_completed` 时自动触发 `workbench-graph` 的 `recordEpicReflection` 写入 `kind=reflection` 反思笔记；
+  - **Phase 5A P0-4**：`setBaseCommitOidIfUnset` 已支持 WAL 事务内原子写入并返回权威 `baseCommitOid`（含多线程真实 WAL 竞争验证），且 `getWorktreeLaunchFailureDiagnostic` 已提供启动失败回滚与残留清理诊断。
+- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
   - 为 `dispatchRunnable` 增加 `nodeId -> node` 索引并对独立仓 Worktree 准备实施有界并发。

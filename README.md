@@ -46,8 +46,8 @@ Runtime paths are resolved automatically, so no source edits are needed. Overrid
 ## Upstream Reference Baseline (Read-Only)
 
 Located under `../refs/` (sibling directory of this repository):
-- `refs/deepseek-harness` (`@deepseek-ai/dsh-root` `0.2.3-alpha.3` — reference source; runtime baseline pinned for `dsh-superagent` is `@deepseek-ai/dsh@0.2.1-rc.3`)
-- `refs/dsh-superagent-prototype` (`dsh-superagent` `0.1.0`, `engines.dsh: ^0.2.1-alpha.2`, `@deepseek-ai/cordis: 4.0.5-alpha.1`)
+- `refs/deepseek-harness` (`@deepseek-ai/dsh-root` `0.2.3-alpha.3` — reference source; `dsh-workbench` targets `engines.dsh: "^0.2.3-alpha.1"`, verified against `@deepseek-ai/dsh@0.2.3-alpha.4` and `@deepseek-ai/cordis: 4.2.0-alpha.3`, while keeping widened peerDependencies compatible down to `4.0.5-alpha.1` / `3.18.5-alpha.1`)
+- `refs/dsh-superagent-prototype` (`dsh-superagent` `0.1.0`, `engines.dsh: ^0.2.1-alpha.2`, `@deepseek-ai/cordis: 4.0.5-alpha.1` — read-only architectural reference)
 - `refs/coding-platform` (`main` / `origin/feat/orchestration-slices` @ `ac64c953` — read-only algorithm/UI extraction source)
 
 ## Development Commands
@@ -60,8 +60,8 @@ nvm use 24
 pnpm install
 pnpm -r build
 pnpm -r typecheck
-pnpm -r --workspace-concurrency=1 test   # 5 packages: 127 unit tests
-pnpm test:e2e                           # Real DSH Host CLI + cordis.patch.yml E2E: 3 tests
+pnpm -r --workspace-concurrency=1 test   # 5 packages: 247 unit tests (31+103+12+42+59)
+pnpm test:e2e                           # Real DSH Host CLI (@deepseek-ai/dsh@0.2.3-alpha.4) + cordis.patch.yml E2E: 3 tests
 ```
 
 ## Minimal Native Demo (Isolated from `~/.dsh`)

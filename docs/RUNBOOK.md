@@ -22,10 +22,10 @@ cd "$REPO_ROOT"
 pnpm -r build
 pnpm -r typecheck
 
-# 2. 五包 Vitest 回归（串行防内存抖动，预期全部通过：共 127 用例 = 31+49+12+22+13）
+# 2. 五包 Vitest 回归（串行防内存抖动，预期全部通过：共 247 用例 = 31+103+12+42+59）
 pnpm -r --workspace-concurrency=1 test
 
-# 3. 真实 DSH Host CLI + cordis.patch.yml 端到端测试（预期 3 用例通过）
+# 3. 真实 DSH Host CLI (dsh 0.2.3-alpha.4) + cordis.patch.yml 端到端测试（预期 3 用例通过）
 pnpm test:e2e
 
 # 4. 仓外 A/B 评测工具自检（预期 11 用例通过）+ Diff / refs 只读边界校验
@@ -133,8 +133,8 @@ done
 
 ### 故障卡 6：`.eval-bench` A/B 运行器报错退出或报 `MISSING_CREDENTIAL`
 
-- **现象**：运行 `run-ab` 时抛出未找到 `cordis.patch.yml`、拒绝 `codex` runner，或真实 `dsh 0.2.1-rc.3` 报 `MISSING_CREDENTIAL` / CLI 参数错误。
-- **根因**：① `.eval-bench` 修复了隐式静默降级 Bug——默认 `--runner dsh` 时 `treatment` 组必须能解析到 `dsh-workbench/cordis.patch.yml`，且 `codex` CLI 默认不可冒充 Workbench 实验组；② `dsh 0.2.1-rc.3` 使用 `--profile headless [--patch <path>] --json -` 并从 stdin 读取 Prompt，且调用真实 LLM 必须在环境中配置 `DEEPSEEK_API_KEY`。
+- **现象**：运行 `run-ab` 时抛出未找到 `cordis.patch.yml`、拒绝 `codex` runner，或真实 `dsh`（`0.2.1-rc.3` / `0.2.3-alpha.4`）报 `MISSING_CREDENTIAL` / CLI 参数错误。
+- **根因**：① `.eval-bench` 修复了隐式静默降级 Bug——默认 `--runner dsh` 时 `treatment` 组必须能解析到 `dsh-workbench/cordis.patch.yml`，且 `codex` CLI 默认不可冒充 Workbench 实验组；② `dsh` 使用 `--profile headless [--patch <path>] --json -` 并从 stdin 读取 Prompt，且调用真实 LLM 必须在环境中配置 `DEEPSEEK_API_KEY`。
 - **排查命令**：
   ```bash
   ls -la "$REPO_ROOT/cordis.patch.yml"
