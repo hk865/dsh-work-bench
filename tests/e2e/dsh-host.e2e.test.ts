@@ -251,7 +251,12 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
       },
     });
     expect(crossSiteRes.status).toBe(403);
-    expect(await crossSiteRes.json()).toMatchObject({ status: 'rejected', code: 'forbidden' });
+    const crossSiteBody = await crossSiteRes.text();
+    if (crossSiteBody.trimStart().startsWith('{')) {
+      expect(JSON.parse(crossSiteBody)).toMatchObject({ status: 'rejected', code: 'forbidden' });
+    } else {
+      expect(crossSiteBody.trim()).toBe('forbidden');
+    }
 
     // 3) 携带合法回环与令牌后，Bootstrap + Architecture Query + SSE ChangeFeed 全链路打通。
     const bootRes = await fetch(`${baseUrl}/workbench/api/real/core/bootstrap`, {

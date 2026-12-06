@@ -2,6 +2,7 @@ import { constants as fsConstants } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, open, realpath, rm, symlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import {
   ArchivedSessionReadError,
@@ -334,5 +335,100 @@ describe('归档读取失败向 withoutArchivedAt 传播', () => {
     expect(directoryCalls.every(([target]) => target === path.parse(realHome).root || String(target).startsWith('/proc/self/fd/'))).toBe(true);
     expect(fileCalls).toHaveLength(1);
     expect(String(fileCalls[0]?.[0])).toMatch(/^\/proc\/self\/fd\/\d+\/meta\.json$/);
+  });
+
+  it('兼容读取 DSH 0.2.3 .segments/sessions.sqlite 已归档与冷归档会话，跳过活跃会话并拒绝符号链接', async () => {
+    const root = await makeRoot();
+    const workspace = path.join(root, 'workspace');
+    const outside = await makeRoot();
+    const dshHome = path.join(root, 'dsh-home');
+    const segmentsDir = path.join(dshHome, 'sessions/.segments');
+    await mkdir(workspace);
+    await mkdir(segmentsDir, { recursive: true });
+
+    const sqlitePath = path.join(segmentsDir, 'sessions.sqlite');
+    const db = new DatabaseSync(sqlitePath);
+    try {
+      db.exec(`
+        CREATE TABLE segments (
+          segment_id INTEGER PRIMARY KEY,
+          segment_uuid TEXT NOT NULL UNIQUE,
+          parent_id INTEGER,
+          base_seq INTEGER NOT NULL
+        );
+        CREATE TABLE cold_segments (
+          segment_id INTEGER PRIMARY KEY,
+          archive TEXT NOT NULL UNIQUE,
+          sha256 TEXT NOT NULL,
+          bytes INTEGER NOT NULL
+        );
+        CREATE TABLE sessions (
+          session_key INTEGER PRIMARY KEY,
+          session_id TEXT NOT NULL UNIQUE,
+          header TEXT NOT NULL,
+          head_segment_id INTEGER NOT NULL UNIQUE,
+          inherited_count INTEGER NOT NULL,
+          created_at INTEGER GENERATED ALWAYS AS (CASE WHEN json_valid(header) AND json_type(header, '$.createdAt') = 'integer' THEN header ->> '$.createdAt' END) VIRTUAL,
+          cwd TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(header) AND json_type(header, '$.cwd') = 'text' THEN header ->> '$.cwd' END) VIRTUAL,
+          agent_preset TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(header) AND json_type(header, '$.agentPreset') = 'text' THEN header ->> '$.agentPreset' END) VIRTUAL,
+          last_opened_at INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      db.prepare('INSERT INTO segments VALUES (1, ?, NULL, 0), (2, ?, NULL, 0), (3, ?, NULL, 0)')
+        .run('u1', 'u2', 'u3');
+      db.prepare('INSERT INTO cold_segments VALUES (2, ?, ?, 128)').run('cold-2.zst', 'deadbeef');
+      db.prepare('INSERT INTO sessions (session_key, session_id, header, head_segment_id, inherited_count, last_opened_at) VALUES (?, ?, ?, ?, 0, ?)')
+        .run('1', 'sql-archived', JSON.stringify({
+          id: 'sql-archived',
+          cwd: workspace,
+          createdAt: Date.parse('2026-12-03T00:00:00Z'),
+          archivedAt: '2026-12-04T00:00:00Z',
+          title: '显式归档会话',
+          agentPreset: 'secretary',
+        }), 1, Date.parse('2026-12-04T00:00:00Z'));
+      db.prepare('INSERT INTO sessions (session_key, session_id, header, head_segment_id, inherited_count, last_opened_at) VALUES (?, ?, ?, ?, 0, ?)')
+        .run('2', 'sql-cold-only', JSON.stringify({
+          id: 'sql-cold-only',
+          cwd: workspace,
+          createdAt: Date.parse('2026-12-02T00:00:00Z'),
+          title: '冷归档缺少时间',
+        }), 2, Date.parse('2026-12-02T01:00:00Z'));
+      db.prepare('INSERT INTO sessions (session_key, session_id, header, head_segment_id, inherited_count, last_opened_at) VALUES (?, ?, ?, ?, 0, ?)')
+        .run('3', 'sql-active', JSON.stringify({
+          id: 'sql-active',
+          cwd: workspace,
+          createdAt: Date.parse('2026-12-05T00:00:00Z'),
+          title: '仍在运行',
+        }), 3, Date.parse('2026-12-05T00:00:00Z'));
+    } finally {
+      db.close();
+    }
+
+    const res = await createDshArchivedSessionsSource({ dshHome }).listArchivedSessions(workspace);
+    expect(res).toMatchObject({ status: 'ready', withoutArchivedAtCount: 1 });
+    if (res.status !== 'ready') throw new Error('expected ready result');
+    expect(res.incomplete).toBeUndefined();
+    expect(res.sessions.map(s => s.sessionId)).toEqual(['sql-archived']);
+    expect(res.sessions[0]).toMatchObject({ title: '显式归档会话', preset: 'secretary' });
+
+    const linkedHome = path.join(root, 'dsh-home-symlink');
+    await mkdir(path.join(linkedHome, 'sessions/.segments'), { recursive: true });
+    await symlink(sqlitePath, path.join(linkedHome, 'sessions/.segments/sessions.sqlite'));
+    const symlinkRes = await createDshArchivedSessionsSource({ dshHome: linkedHome }).listArchivedSessions(workspace);
+    expect(symlinkRes).toMatchObject({ status: 'ready', incomplete: true, sessions: [], withoutArchivedAtCount: 0 });
+    if (symlinkRes.status !== 'ready') throw new Error('expected ready result');
+    expect(symlinkRes.readDiagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'symlink_blocked' }),
+    ]));
+
+    const linkedSegHome = path.join(root, 'dsh-home-seg-symlink');
+    await mkdir(path.join(linkedSegHome, 'sessions'), { recursive: true });
+    await symlink(outside, path.join(linkedSegHome, 'sessions/.segments'));
+    const segSymlinkRes = await createDshArchivedSessionsSource({ dshHome: linkedSegHome }).listArchivedSessions(workspace);
+    expect(segSymlinkRes).toMatchObject({ status: 'ready', incomplete: true, sessions: [] });
+    if (segSymlinkRes.status !== 'ready') throw new Error('expected ready result');
+    expect(segSymlinkRes.readDiagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'symlink_blocked' }),
+    ]));
   });
 });

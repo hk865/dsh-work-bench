@@ -7,9 +7,11 @@
  * 安全红线：严禁读取 `~/.dsh` 凭据/配置文件；拒绝全部符号链接；单文件正文上限 `<= 8 KiB`（最多多读 1 字节判定超限）。
  */
 import { realpath } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import {
   ArchivedSessionReadError,
   MAX_ARCHIVED_HEADER_BYTES,
+  assertRegularFileInDirectory,
   closeArchivedDirectory,
   openArchivedChildDirectory,
   readArchivedDirectoryEntries,
@@ -193,6 +195,182 @@ function classifyArchivedResult(
   };
 }
 
+function coerceIsoTimestamp(raw: unknown): string | undefined {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    const iso = new Date(raw).toISOString();
+    return iso;
+  }
+  return undefined;
+}
+
+interface SqliteSessionRow {
+  readonly session_id: string;
+  readonly header: string;
+  readonly created_at: number | null;
+  readonly cwd: string | null;
+  readonly agent_preset: string | null;
+  readonly last_opened_at: number;
+  readonly is_cold: number;
+}
+
+/**
+ * 读取 DSH 0.2.3 SQLite 会话库（`<DSH_HOME>/sessions/.segments/sessions.sqlite`）中的已归档会话：
+ * 先基于既有目录 fd 校验 `.segments` 与数据库文件（含 `-wal`/`-shm`）均为非符号链接普通文件，
+ * 再以只读模式查询 `sessions` 与 `cold_segments` 合并投影。
+ */
+async function readSqliteArchivedSessions(
+  sessionsDirectory: ArchivedDirectoryFd,
+  maxRows: number,
+  collected: ArchivedSessionEntry[],
+  recordDiagnostic: (diagnosticPath: string, code: ArchivedSessionReadErrorCode, message: string) => void,
+): Promise<{
+  truncated: boolean;
+  unreadableFileCount: number;
+  invalidEntryCount: number;
+  unreadableDirectoryCount: number;
+}> {
+  let truncated = false;
+  let unreadableFileCount = 0;
+  let invalidEntryCount = 0;
+  let unreadableDirectoryCount = 0;
+
+  let segmentsDir: ArchivedDirectoryFd;
+  try {
+    segmentsDir = await openArchivedChildDirectory(sessionsDirectory, '.segments');
+  } catch (error) {
+    const code = error instanceof ArchivedSessionReadError ? error.code : 'directory_read_failed';
+    if (code === 'symlink_blocked') invalidEntryCount += 1;
+    else unreadableDirectoryCount += 1;
+    recordDiagnostic(path.join(sessionsDirectory.path, '.segments'), code, error instanceof Error ? error.message : String(error));
+    return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+  }
+
+  try {
+    let entries;
+    try {
+      entries = await readArchivedDirectoryEntries(segmentsDir);
+    } catch (error) {
+      unreadableDirectoryCount += 1;
+      recordDiagnostic(
+        segmentsDir.path,
+        error instanceof ArchivedSessionReadError ? error.code : 'directory_read_failed',
+        error instanceof Error ? error.message : String(error),
+      );
+      return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+    }
+
+    const dbFiles = ['sessions.sqlite', 'sessions.sqlite-wal', 'sessions.sqlite-shm'] as const;
+    const byName = new Map(entries.map(ent => [ent.name, ent]));
+    for (const fileName of dbFiles) {
+      const ent = byName.get(fileName);
+      if (!ent) continue;
+      const fullPath = path.join(segmentsDir.path, fileName);
+      if (ent.isSymbolicLink()) {
+        invalidEntryCount += 1;
+        recordDiagnostic(fullPath, 'symlink_blocked', 'SQLite 归档文件是符号链接，已拒绝打开');
+        return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+      }
+      try {
+        await assertRegularFileInDirectory(segmentsDir, fileName);
+      } catch (error) {
+        const code = error instanceof ArchivedSessionReadError ? error.code : 'read_failed';
+        if (code === 'symlink_blocked') invalidEntryCount += 1;
+        else unreadableFileCount += 1;
+        recordDiagnostic(fullPath, code, error instanceof Error ? error.message : String(error));
+        return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+      }
+    }
+
+    if (!byName.has('sessions.sqlite')) {
+      return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+    }
+
+    const sqlitePath = path.join(segmentsDir.path, 'sessions.sqlite');
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(sqlitePath, { readOnly: true });
+      const hasSessionsTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").get(),
+      );
+      if (!hasSessionsTable) {
+        return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+      }
+      const hasColdTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cold_segments'").get(),
+      );
+      const sql = hasColdTable
+        ? `SELECT s.session_id, s.header, s.created_at, s.cwd, s.agent_preset, s.last_opened_at,
+                  CASE WHEN cs.segment_id IS NOT NULL THEN 1 ELSE 0 END AS is_cold
+             FROM sessions s
+             LEFT JOIN cold_segments cs ON cs.segment_id = s.head_segment_id
+             ORDER BY s.last_opened_at DESC, s.session_id ASC
+             LIMIT ?`
+        : `SELECT s.session_id, s.header, s.created_at, s.cwd, s.agent_preset, s.last_opened_at,
+                  0 AS is_cold
+             FROM sessions s
+             ORDER BY s.last_opened_at DESC, s.session_id ASC
+             LIMIT ?`;
+      const rows = db.prepare(sql).all(maxRows + 1) as unknown as SqliteSessionRow[];
+      if (rows.length > maxRows) {
+        truncated = true;
+        rows.length = maxRows;
+      }
+      for (const row of rows) {
+        let headerRec: Record<string, unknown> = {};
+        if (typeof row.header === 'string' && row.header.trim()) {
+          try {
+            const parsedHeader = JSON.parse(row.header) as unknown;
+            if (parsedHeader && typeof parsedHeader === 'object' && !Array.isArray(parsedHeader)) {
+              headerRec = parsedHeader as Record<string, unknown>;
+            } else {
+              unreadableFileCount += 1;
+              recordDiagnostic(sqlitePath, 'invalid_structure', `SQLite 会话 ${row.session_id} 的 header 不是对象`);
+              continue;
+            }
+          } catch (error) {
+            unreadableFileCount += 1;
+            recordDiagnostic(sqlitePath, 'invalid_json', error instanceof Error ? error.message : String(error));
+            continue;
+          }
+        }
+        const mergedRecord: Record<string, unknown> = {
+          ...headerRec,
+          sessionId: row.session_id,
+          ...(typeof row.cwd === 'string' && row.cwd.trim() ? { cwd: row.cwd.trim() } : {}),
+          ...(coerceIsoTimestamp(headerRec['createdAt']) ?? coerceIsoTimestamp(row.created_at)
+            ? { createdAt: coerceIsoTimestamp(headerRec['createdAt']) ?? coerceIsoTimestamp(row.created_at) }
+            : {}),
+          ...(coerceIsoTimestamp(row.last_opened_at && row.last_opened_at > 0 ? row.last_opened_at : undefined)
+            ? { lastActivityAt: coerceIsoTimestamp(row.last_opened_at) }
+            : {}),
+          ...(typeof row.agent_preset === 'string' && row.agent_preset.trim()
+            ? { agentPreset: row.agent_preset.trim() }
+            : {}),
+          ...(row.is_cold === 1 ? { archived: true } : {}),
+        };
+        const parsed = parseEntryFromRecord(mergedRecord);
+        if (parsed) {
+          collected.push(parsed);
+        }
+      }
+    } catch (error) {
+      unreadableFileCount += 1;
+      recordDiagnostic(sqlitePath, 'read_failed', error instanceof Error ? error.message : String(error));
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // 忽略只读关闭清理错误。
+      }
+    }
+  } finally {
+    await closeArchivedDirectory(segmentsDir);
+  }
+
+  return { truncated, unreadableFileCount, invalidEntryCount, unreadableDirectoryCount };
+}
+
 /**
  * 构建真实 DSH 历史归档会话读取源：
  * - 若宿主挂载了 `sessions.listArchived` / `sessions.list`，优先读取真实宿主归档索引；
@@ -270,6 +448,8 @@ export function createDshArchivedSessionsSource(opts: {
             { path: sessionsDir, directory: sessionsDirectory },
           ];
           const openedDirectories: ArchivedDirectoryFd[] = [];
+          let hasSegmentsDir = false;
+          let sqliteTruncated = false;
           try {
             while (queue.length > 0 && scannedDirs < maxScanDirs) {
               const current = queue.shift()!;
@@ -303,6 +483,10 @@ export function createDshArchivedSessionsSource(opts: {
                   continue;
                 }
                 if (ent.isDirectory()) {
+                  if (current.path === sessionsDir && ent.name === '.segments') {
+                    hasSegmentsDir = true;
+                    continue;
+                  }
                   try {
                     const child = await openArchivedChildDirectory(current.directory, ent.name);
                     openedDirectories.push(child);
@@ -344,7 +528,20 @@ export function createDshArchivedSessionsSource(opts: {
               }
             }
 
-            const truncated = queue.length > 0;
+            if (hasSegmentsDir) {
+              const sqliteStats = await readSqliteArchivedSessions(
+                sessionsDirectory,
+                maxScanDirs,
+                collected,
+                recordDiagnostic,
+              );
+              sqliteTruncated = sqliteStats.truncated;
+              unreadableFileCount += sqliteStats.unreadableFileCount;
+              invalidEntryCount += sqliteStats.invalidEntryCount;
+              unreadableDirectoryCount += sqliteStats.unreadableDirectoryCount;
+            }
+
+            const truncated = queue.length > 0 || sqliteTruncated;
             const reasons: string[] = [];
             if (truncated) reasons.push(`历史会话目录超过单次扫描上限 (${maxScanDirs})`);
             if (unreadableFileCount > 0) reasons.push(`${unreadableFileCount} 个归档文件空白、读取失败、损坏、超限或结构非法`);
