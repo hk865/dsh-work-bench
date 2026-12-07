@@ -342,9 +342,9 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `code-analysis` | `code_symbols` | TS / Python / C++ 只读静态查询：`symbols` / `definitions` / `references` / `imports` / `calls`（Reviewer 自动强制 `strict + excludeKnowledgeDir`） |
 | `code-analysis` | `workspace_diff` | 对比 `HEAD` 或指定 commit 的文件改动、增删行数、重复声明与字面量候选检测 |
-| `workbench-graph` | `graph_look` | 按目标查看正式架构（`architecture`）、模块与轻量笔记卡（`module:<id>`）、单条完整笔记（`note:<id>`）或文件归属/符号 |
-| `workbench-graph` | `graph_find` | FTS5 `trigram` + 短词子串混合搜索笔记、模块与知识文件 |
-| `workbench-graph` | `note_record` | 原子创建或按 `note_id` 原地修订 `.workbench/notes/<bucket>/<id>.md`；支持 `extra_anchors`、`basis_paths`、CAS `expected_write_rev` 与 `supersedes` |
+| `workbench-graph` | `graph_look` | 按目标查看正式架构（`architecture`）、模块文档/树（`module:<id>`）、文件归属/符号/树（`file:<path>`）、单条笔记/轨迹（`note:<id>` / `trace:<flowId>`）；支持 `view`（`doc` / `tree` / `trace`）、`direction`（`downstream` / `upstream`）、`cursor` 分页与 `depth=2` 观测符号渲染（`depth=1` 零静态重分析） |
+| `workbench-graph` | `graph_find` | FTS5 `trigram` + 短词子串混合搜索笔记、模块与知识文件；按有效状态（`verified > observed > stale`）排序并自动折叠被 `supersedes` 替代条目，默认输出 Markdown 卡片（可选 `format='json'`） |
+| `workbench-graph` | `note_record` | 原子创建或按 `note_id` 原地修订 `.workbench/notes/<bucket>/<id>.md`；支持节点与边锚点（`EdgeAnchorV1`: `formal`/`import`/`dynamic`）、`doc_order`、`basis_policy`、`steps`、`extra_anchors`、`basis_paths`、CAS `expected_write_rev` 与 `supersedes`（修订时省略字段均沿用原值） |
 | `workbench-graph` | `graph_lint` | 仅 Scribe 可见：执行确定性 P0/P1/P2 Doc Linter 体检并输出触发规则与 flow/link 覆盖率 |
 | `workbench-graph` | `graph_maintain` | 仅 Scribe 可见：schema 校验的架构全量替换（`upsert_architecture` / `upsert_module`）、`verify_note`、`archive_note`、`deepen_architecture` |
 | `roles-epic` | `epic_plan` | 仅 Advisor 可见：`propose`（强制 `plan_only`）、`revise`（生成修订 diff）、`inspect`（附带 `runnableNodeIds` 与 `overlaps` 预警）、`steer_node`（路由 `interveneSafepoint` 安全点干预） |

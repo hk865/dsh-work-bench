@@ -2,7 +2,7 @@
 
 > **相关文档**：[PRODUCT.md](PRODUCT.md)（产品愿景与核心骨架，暂保持冻结） · [ARCHITECTURE.md](ARCHITECTURE.md)（全系统架构与 6 表 DDL 真源） · [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)（双图联动专题） · [archive/ROADMAP-TRACKS-0-TO-4.md](archive/ROADMAP-TRACKS-0-TO-4.md)（Track 0–4 历史规划归档）
 >
-> **当前基线**：基于 `main`（`788e12c`）并包含当前工作区未提交的 **「单一拓扑知识实体 + 多图投影 + 4 类按需 Markdown 视图 + 读侧维护信号与权限封洞」** 升级与加固；SQLite `schema v3` 严格 **6** 张逻辑表（`5` 张普通业务表 + `1` 张 FTS5 虚表，不含 FTS5 内部影子表）。
+> **当前基线**：基于 `main`（`f21f9fe`：含 **「单一拓扑知识实体 + 多图投影 + 4 类按需 Markdown 视图 + 读侧维护信号与权限封洞」** 升级与加固）；SQLite `schema v3` 严格 **6** 张逻辑表（`5` 张普通业务表 + `1` 张 FTS5 虚表，不含 FTS5 内部影子表）。
 >
 > **阅读边界声明**：本文第一部分列出**当下各模块已验证能力与明确边界/待审查项**，供你对照代码逐包校准；第二部分汇总**讨论中的下一阶段通用化与验证演进思考草案**，**尚未拍板定型，未改动 [PRODUCT.md](PRODUCT.md) 核心产品骨架**。
 
