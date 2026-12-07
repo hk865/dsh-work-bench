@@ -8,7 +8,19 @@ import type { RoleContextBinding, RoleContextProvider } from './context-projecti
 
 import type { KnowledgeProbeFn, ReconcileScheduler } from './reconcile-scheduler.js';
 
-import type { AdoptedArchitectureV1, ArchitectureFileV1, KnowledgeConflictV1, ModuleFileV1, NoteAnchorV1, NoteFileV1, NoteKindV1, NoteTrustState } from './codec.js';
+import type {
+  AdoptedArchitectureV1,
+  ArchitectureFileV1,
+  EdgeAnchorV1,
+  KnowledgeConflictV1,
+  ModuleFileV1,
+  NoteAnchorV1,
+  NoteBasisPolicy,
+  NoteFileV1,
+  NoteFlowStepV1,
+  NoteKindV1,
+  NoteTrustState,
+} from './codec.js';
 
 import type { FlowCoverageSummary } from './doc-linter.js';
 
@@ -49,7 +61,32 @@ export const BASIS_PENDING_REASONS = new Set<PendingVerifyReason>([
   'basis_unbaselined',
 ]);
 
-export const CURRENT_CODEC_REV = 5;
+export const CURRENT_CODEC_REV = 6;
+
+/** 笔记综合有效状态（结合人工核验与事实漂移）。 */
+export type EffectiveNoteStatus = 'verified' | 'observed' | 'pending' | 'stale';
+
+/** `graph_look` 视图模式：`doc`（默认文档视图）、`tree`（邻域拓扑树）、`trace`（流程轨迹视图）。 */
+export type GraphLookView = 'doc' | 'tree' | 'trace';
+
+/** `tree` 视图遍历方向。 */
+export type GraphTreeDirection = 'downstream' | 'upstream';
+
+/** `graph_find` 输出格式。 */
+export type GraphFindFormat = 'md' | 'json';
+
+/** 持久化在 `workbench_arch_snapshots` 中的只读观测文件依赖图快照。 */
+export type ObservedFileGraphSnapshot =
+  | {
+      status: 'ready';
+      complete: boolean;
+      nodes: string[];
+      edges: Array<{ from: string; to: string; typeOnly: boolean }>;
+      /** 本次构建实际完成解析并成功抽取导入边的源码路径集合（用于 partial snapshot 精准区分 gap 与 incomplete）。 */
+      completeFromPaths: string[];
+      unresolvedCount: number;
+    }
+  | { status: 'cold' | 'stale' };
 
 export const MAX_SCRIBE_BATCH_BYTES = 16 * 1024;
 
@@ -105,6 +142,12 @@ export interface RecordNoteInput {
   trustState?: NoteTrustState;
   updatedBy?: string;
   supersedes?: string;
+  /** 可选模块文档排序权重（非负安全整数）。 */
+  docOrder?: number;
+  /** 可选依据漂移策略（默认 `'content'`）。 */
+  basisPolicy?: NoteBasisPolicy;
+  /** 可选结构化流程步骤（仅 `kind === 'flow'` 允许）。 */
+  steps?: ReadonlyArray<NoteFlowStepV1 | { via: string | EdgeAnchorV1; label?: string }>;
   /** 可选乐观锁版本号；修订已有笔记时若数据库 write_rev 已变化则返回 conflict。 */
   expectedWriteRev?: number;
   /** 由可信工具闭包注入的真实调用者角色，用于防止模型伪造署名提升信任等级。 */
@@ -120,6 +163,15 @@ export interface RecordNoteResult {
   verifyState?: VerifyState;
   verifyReason?: VerifyReason;
   reason?: string;
+}
+
+export interface VerifyNoteOptions {
+  actorRole?: string;
+  updatedBy?: string;
+  lineRef?: string;
+  expectedWriteRev?: number;
+  expectedBlobSha?: string;
+  expectedBasisHashes?: Readonly<Record<string, string>>;
 }
 
 export interface VerifyNoteResult {
@@ -160,6 +212,10 @@ export interface GraphFindHit {
   snippet: string;
   path?: string;
   verifyState?: VerifyState;
+  effectiveStatus?: EffectiveNoteStatus;
+  trustState?: NoteTrustState;
+  anchorStr?: string;
+  basisFiles?: string[];
 }
 
 export interface GraphFindResult {
@@ -168,12 +224,20 @@ export interface GraphFindResult {
   total: number;
   hasMore: boolean;
   hits: GraphFindHit[];
+  supersededCount?: number;
+  /** 检索命中的旧笔记被折叠至未在结果列表展示的后继笔记映射（`oldId -> activeSuccessorId`），确保不丢失导航线索。 */
+  supersededBy?: Record<string, string>;
+  staleMatchCount?: number;
+  markdown?: string;
 }
 
 export interface GraphLookResult {
   status: 'ready' | 'not_found' | 'invalid';
   target: string;
-  resolvedKind: 'architecture' | 'module' | 'note' | 'file';
+  resolvedKind: 'architecture' | 'module' | 'note' | 'file' | 'trace';
+  view?: GraphLookView;
+  nextCursor?: string;
+  omittedCount?: number;
   data: Record<string, unknown>;
   summary: string;
   truncated: boolean;
@@ -413,8 +477,12 @@ export interface NoteRoutingCard {
   hasBasisBaseline: boolean;
   trustState?: NoteTrustState;
   updatedBy?: string;
+  /** 核验完成角色署名（受信任核验入口写入，缺省时 `verified` 不得用于替代/折叠语义）。 */
+  verifiedBy?: string;
   updatedAt?: string;
   supersedes?: string;
+  docOrder?: number;
+  basisPolicy?: NoteBasisPolicy;
   bodyBytes: number;
   verifyState: VerifyState;
   verifyReason: VerifyReason;
@@ -423,7 +491,10 @@ export interface NoteRoutingCard {
 export interface IndexedNoteSummary extends NoteRoutingCard {
   docId: number;
   blobSha: string;
+  /** SQLite 内 `meta_json.verifiedBlobSha === blob_sha` 为 true，防止磁盘明文直接伪造 `verifiedBy` 触发折叠。 */
+  verifiedContentMatch?: boolean;
   anchor: NoteAnchorV1 | null;
+  steps?: ReadonlyArray<NoteFlowStepV1>;
   basisHashes: Record<string, string>;
   basisSymbolDigests?: Record<string, Record<string, string>>;
   implOnlyChangedPaths?: string[];
@@ -544,7 +615,8 @@ export interface GraphServiceHost {
     signal?: AbortSignal,
   ) => Promise<ReconcileReport>;
   getCodeAnalysis(): CodeAnalysisService;
-  withNoteLock<T>(realRoot: string, noteId: string, fn: () => Promise<T>): Promise<T>;
+  withNoteLock<T>(realRoot: string, noteId: string, fn: (lease: { isValid: () => boolean }) => Promise<T>): Promise<T>;
+  isNoteLocked?(realRoot: string, noteId: string): boolean;
   resolveUniqueNoteLocation(realRoot: string, repoKey: string, lineRef: string, noteId: string): Promise<
     | { status: 'not_found' }
     | { status: 'duplicate'; paths: string[] }
@@ -558,10 +630,11 @@ export interface GraphServiceHost {
   listIndexedNotes(repoKey: string, lineRef: string): IndexedNoteSummary[];
   listNotesLinkedToFile(repoKey: string, lineRef: string, filePath: string): IndexedNoteSummary[];
   listNotesLinkedToModule(repoKey: string, lineRef: string, moduleId: string): IndexedNoteSummary[];
+  listNotesByAnchors(repoKey: string, lineRef: string, anchorStrs: readonly string[]): IndexedNoteSummary[];
   listStaleRows(repoKey: string, lineRef: string): Array<{ path: string; kind: string; verifyReason: VerifyReason }>;
   reconcile(workspaceRoot: string, opts?: { lineRef?: string; trigger?: ReconcileTrigger }, signal?: AbortSignal): Promise<ReconcileReport>;
   loadArchitecture(workspaceRoot: string, signal?: AbortSignal): Promise<LoadedArchitectureCatalog>;
   writeArchitecture(workspaceRoot: string, arch: ArchitectureFileV1, opts?: { lineRef?: string }): Promise<{ path: string; blobSha: string }>;
   writeModule(workspaceRoot: string, mod: ModuleFileV1, opts?: { lineRef?: string }): Promise<{ path: string; blobSha: string }>;
-  find(workspaceRoot: string, query: string, opts?: { kind?: 'module' | 'file' | 'note' | 'all'; limit?: number; lineRef?: string; freshnessMode?: FreshnessMode }, signal?: AbortSignal): Promise<GraphFindResult>;
+  find(workspaceRoot: string, query: string, opts?: { kind?: 'module' | 'file' | 'note' | 'all'; limit?: number; lineRef?: string; freshnessMode?: FreshnessMode; format?: GraphFindFormat }, signal?: AbortSignal): Promise<GraphFindResult>;
 }

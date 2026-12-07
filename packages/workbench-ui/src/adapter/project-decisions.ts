@@ -118,6 +118,14 @@ import {
  */
 export interface NoteReviewSourceRead {
   note: NoteFileV1;
+  /** SQLite 索引记录的当前乐观锁版本号，供前端复核卡携带 CAS 校验。 */
+  writeRev?: number;
+  /** 与 `writeRev` 同快照读取到的笔记文件 blob SHA。 */
+  blobSha?: string;
+  /** 笔记声明的依据文件路径列表，用于校验 `observedBasisHashes` 完整性。 */
+  basisFiles?: readonly string[];
+  /** 与 `writeRev` 同快照观测到的 `basisFiles` 实时 SHA 映射。 */
+  observedBasisHashes?: Readonly<Record<string, string>>;
   /** 文件系统不提供有效 mtime 时省略。 */
   fileMtimeAt?: string;
   fileCreatedAt: string | null;
@@ -133,6 +141,10 @@ export interface NoteReviewMeta {
   kind: string;
   topic: string;
   conclusion: string;
+  writeRev?: number;
+  blobSha?: string;
+  basisFiles?: readonly string[];
+  observedBasisHashes?: Readonly<Record<string, string>>;
   /** `NoteFileV1.updatedAt`：笔记头部记录的最近写入/核验时间。 */
   updatedAt?: string;
   /** 安全路径校验后笔记文件的 `lstat().mtime`（ISO）；旧笔记缺 `updatedAt` 时的第一回退。 */
@@ -169,14 +181,14 @@ export function noteReviewOpenedAtOf(meta: NoteReviewMeta | null, fallbackIso: s
  */
 export async function loadNoteReviewMeta(
   lintReport: KnowledgeDriftReport | null,
-  readSource: (relPath: string) => Promise<NoteReviewSourceRead | null>,
+  readSource: (relPath: string, noteId?: string) => Promise<NoteReviewSourceRead | null>,
 ): Promise<Map<string, NoteReviewMeta>> {
   const meta = new Map<string, NoteReviewMeta>();
   const seen = new Set<string>();
   for (const issue of lintReport?.p1Drift.changedBasisNotes ?? []) {
     if (seen.has(issue.noteId)) continue;
     seen.add(issue.noteId);
-    const source = await readSource(issue.path);
+    const source = await readSource(issue.path, issue.noteId);
     const file = source?.note ?? null;
     meta.set(issue.noteId, {
       noteId: issue.noteId,
@@ -184,6 +196,12 @@ export async function loadNoteReviewMeta(
       kind: file?.kind ?? issue.kind,
       topic: file?.topic ?? '',
       conclusion: file?.conclusion ?? '',
+      ...(source?.writeRev === undefined ? {} : { writeRev: source.writeRev }),
+      ...(source?.blobSha === undefined ? {} : { blobSha: source.blobSha }),
+      ...(source?.basisFiles === undefined && file?.basisFiles === undefined
+        ? {}
+        : { basisFiles: source?.basisFiles ?? file?.basisFiles }),
+      ...(source?.observedBasisHashes === undefined ? {} : { observedBasisHashes: source.observedBasisHashes }),
       ...(file?.updatedAt === undefined ? {} : { updatedAt: file.updatedAt }),
       ...(source?.fileMtimeAt === undefined ? {} : { fileMtimeAt: source.fileMtimeAt }),
       ...(source?.fileCreatedAt === undefined ? {} : { fileCreatedAt: source.fileCreatedAt }),
@@ -202,6 +220,14 @@ export function projectDecisionQueue(params: {
   lintReport: KnowledgeDriftReport | null;
   /** 知识库笔记复核卡的稳定元数据（按 noteId）；缺省时回退当前时间。 */
   noteMeta?: ReadonlyMap<string, NoteReviewMeta>;
+  /** 服务端对 `note_review` 快照绑定的 HMAC 签名回调。 */
+  signNoteReviewSnapshot?: (input: {
+    projectId: string;
+    noteId: string;
+    writeRev: number;
+    blobSha: string;
+    observedBasisHashes: Readonly<Record<string, string>>;
+  }) => string;
   rolesEpic?: RolesEpicService;
   unknownReviews?: readonly UnknownCallReviewRecord[];
   evalSkillCandidates?: readonly EpicSkillCandidateEntry[];
@@ -224,7 +250,7 @@ export function projectDecisionQueue(params: {
   displayToken: string | null;
   capabilities: Array<{ source: string; availability: 'available' }>;
 } {
-  const { scope, epics, gateRunsByEpic, lintReport, noteMeta, rolesEpic, unknownReviews = [], evalSkillCandidates = [], answeredCards, seenThrough } = params;
+  const { scope, epics, gateRunsByEpic, lintReport, noteMeta, signNoteReviewSnapshot, rolesEpic, unknownReviews = [], evalSkillCandidates = [], answeredCards, seenThrough } = params;
   const waitingAnswer: Array<Record<string, unknown>> = [];
   const history: Array<Record<string, unknown>> = [];
   const notices: Array<Record<string, unknown>> = [];
@@ -475,13 +501,42 @@ export function projectDecisionQueue(params: {
     for (const issue of lintReport.p1Drift.changedBasisNotes) {
       if (seenStaleIds.has(issue.noteId)) continue;
       seenStaleIds.add(issue.noteId);
-      const notePin: VersionPin = {
-        ref: { aggregateType: 'NoteHead' as const, projectId: scope.projectId, noteId: issue.noteId },
-        revision: 1,
-      };
+      const meta = noteMeta?.get(issue.noteId) ?? null;
+      const hasCompleteBasisHashes =
+        meta !== null
+        && Array.isArray(meta.basisFiles)
+        && meta.observedBasisHashes !== undefined
+        && meta.basisFiles.every(
+          (bp) =>
+            Object.hasOwn(meta.observedBasisHashes!, bp)
+            && /^[0-9a-f]{40}$/i.test(meta.observedBasisHashes![bp]!),
+        );
+      const canBindVerify =
+        typeof meta?.writeRev === 'number'
+        && Number.isSafeInteger(meta.writeRev)
+        && meta.writeRev >= 1
+        && typeof meta?.blobSha === 'string'
+        && /^[0-9a-f]{40}$/i.test(meta.blobSha)
+        && hasCompleteBasisHashes
+        && typeof signNoteReviewSnapshot === 'function';
+      const notePin: VersionPin | null = canBindVerify
+        ? {
+            ref: { aggregateType: 'NoteHead' as const, projectId: scope.projectId, noteId: issue.noteId },
+            revision: meta!.writeRev!,
+          }
+        : null;
+      const reviewToken =
+        canBindVerify && notePin
+          ? signNoteReviewSnapshot!({
+              projectId: scope.projectId,
+              noteId: issue.noteId,
+              writeRev: notePin.revision,
+              blobSha: meta!.blobSha!,
+              observedBasisHashes: meta!.observedBasisHashes!,
+            })
+          : undefined;
       /* D01：卡的开启时间与可见身份都来自笔记自身（updatedAt / 文件存储时间 / conclusion），
          不再用每次读队列都会变的 nowIso，也不再让三张卡只剩同一个“注记复核”。 */
-      const meta = noteMeta?.get(issue.noteId) ?? null;
       const summary = noteReviewSummaryOf(meta, issue.path);
       buildCard({
         cardKey: `note-stale:${issue.noteId}`,
@@ -489,7 +544,10 @@ export function projectDecisionQueue(params: {
           kind: 'note_review',
           key: `note-review:${issue.noteId}`,
           subject: projectSubject,
-          pins: [notePin],
+          pins: notePin ? [notePin] : [],
+          ...(notePin && meta?.blobSha ? { expectedBlobSha: meta.blobSha } : {}),
+          ...(notePin && meta?.observedBasisHashes ? { observedBasisHashes: meta.observedBasisHashes } : {}),
+          ...(reviewToken ? { reviewToken } : {}),
         },
         subject: projectSubject,
         openedAt: noteReviewOpenedAtOf(meta, nowIso),
@@ -498,19 +556,26 @@ export function projectDecisionQueue(params: {
             kind: 'file',
             workspace: { projectId: scope.projectId, workspaceId: scope.workspaceId },
             path: issue.path,
-            digest: null,
+            digest: meta?.blobSha ?? null,
             label: `笔记「${issue.noteId}」：${summary}；依据文件变更（${issue.changedPaths.join(', ')}）`,
           },
-          {
-            kind: 'aggregate',
-            pin: notePin,
-            label: summary,
-          },
+          notePin
+            ? {
+                kind: 'aggregate',
+                pin: notePin,
+                label: summary,
+              }
+            : {
+                kind: 'observation',
+                label: summary,
+              },
         ],
-        options: [
-          { id: 'verify_note', label: '确认笔记仍有效并刷新基线', effect: 'apply' },
-          { id: 'defer_note', label: '稍后交由书记员更新', effect: 'defer' },
-        ],
+        options: notePin
+          ? [
+              { id: 'verify_note', label: '确认笔记仍有效并刷新基线', effect: 'apply' },
+              { id: 'defer_note', label: '稍后交由书记员更新', effect: 'defer' },
+            ]
+          : [{ id: 'defer_note', label: '当前快照不可核验，稍后交由书记员更新', effect: 'defer' }],
       });
       notices.push({
         itemKey: `note_review:${issue.noteId}`,

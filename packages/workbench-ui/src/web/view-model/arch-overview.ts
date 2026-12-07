@@ -700,7 +700,7 @@ export type ArchSemanticRead = {
 
 const symbolOfEnd = (end: SemanticLinkV1['from']): string =>
   end.anchor.kind === 'file'
-    ? (end.request.kind === 'file' ? end.request.symbolRequest?.name ?? '' : '')
+    ? (end.request !== null && end.request.kind === 'file' ? end.request.symbolRequest?.name ?? '' : '')
       || end.anchor.symbol?.qualifiedName || ''
     : end.anchor.kind === 'interface' ? end.anchor.interfaceId : '';
 

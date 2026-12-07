@@ -125,7 +125,8 @@ export async function handleRequestsDecisionsRoute(
           epics,
           gateRunsByEpic: gateMap,
           lintReport,
-          noteMeta: await loadNoteReviewMeta(lintReport, (relPath) => ctx.readNoteReviewSourceSafe(ws.root, relPath)),
+          noteMeta: await loadNoteReviewMeta(lintReport, (relPath, noteIdHint) => ctx.readNoteReviewSourceSafe(ws.root, relPath, noteIdHint)),
+          ...(ctx.signNoteReviewSnapshot ? { signNoteReviewSnapshot: ctx.signNoteReviewSnapshot } : {}),
           rolesEpic: ctx.rolesEpic,
           unknownReviews: ctx.qualityGate?.listUnknownCallReviews({ workspaceRoot: ws.root }) ?? [],
           answeredCards: ctx.answeredCards,
@@ -425,7 +426,8 @@ export async function handleRequestsDecisionsRoute(
           epics,
           gateRunsByEpic: gateMap,
           lintReport,
-          noteMeta: await loadNoteReviewMeta(lintReport, (relPath) => ctx.readNoteReviewSourceSafe(ws.root, relPath)),
+          noteMeta: await loadNoteReviewMeta(lintReport, (relPath, noteIdHint) => ctx.readNoteReviewSourceSafe(ws.root, relPath, noteIdHint)),
+          ...(ctx.signNoteReviewSnapshot ? { signNoteReviewSnapshot: ctx.signNoteReviewSnapshot } : {}),
           rolesEpic: ctx.rolesEpic,
           unknownReviews,
           evalSkillCandidates,
@@ -481,7 +483,104 @@ export async function handleRequestsDecisionsRoute(
         } else if (kind === 'note_review' && key.startsWith('note-review:') && ctx.workbenchGraph) {
           const noteId = key.slice('note-review:'.length);
           if (optionId === 'verify_note') {
-            await ctx.workbenchGraph.verifyNote(ws.root, noteId, { updatedBy: 'human' }).catch(() => undefined);
+            const pins = Array.isArray(src.pins) ? src.pins : [];
+            const matchingPin = pins.find((p) => {
+              const ref = asRec(asRec(p).ref);
+              return (
+                asStr(ref.aggregateType) === 'NoteHead'
+                && asStr(ref.noteId) === noteId
+                && asStr(ref.projectId) === scope.projectId
+              );
+            });
+            const pinRev = matchingPin ? asRec(matchingPin).revision : undefined;
+            if (typeof pinRev !== 'number' || !Number.isSafeInteger(pinRev) || pinRev < 1) {
+              return reject(
+                400,
+                'invalid_revision',
+                `verify_note 缺少匹配的 NoteHead pin 正整数 revision（projectId=${scope.projectId}, noteId=${noteId}）`,
+              );
+            }
+            for (const overrideRaw of [src.expectedWriteRev, sel.expectedWriteRev]) {
+              if (overrideRaw !== undefined) {
+                if (typeof overrideRaw !== 'number' || !Number.isSafeInteger(overrideRaw) || overrideRaw < 1) {
+                  return reject(400, 'invalid_revision', `verify_note expectedWriteRev 非法（noteId=${noteId}）`);
+                }
+                if (overrideRaw !== pinRev) {
+                  return reject(
+                    400,
+                    'conflicting_revision',
+                    `verify_note expectedWriteRev(${overrideRaw}) 与 NoteHead pin revision(${pinRev}) 冲突`,
+                  );
+                }
+              }
+            }
+            if (typeof src.expectedBlobSha !== 'string' || !/^[0-9a-f]{40}$/i.test(src.expectedBlobSha)) {
+              return reject(400, 'missing_snapshot_binding', `verify_note 缺少合法 expectedBlobSha 快照绑定（noteId=${noteId}）`);
+            }
+            const expectedBlobSha = src.expectedBlobSha;
+
+            if (!src.observedBasisHashes || typeof src.observedBasisHashes !== 'object' || Array.isArray(src.observedBasisHashes)) {
+              return reject(400, 'missing_snapshot_binding', `verify_note 缺少合法 observedBasisHashes 快照绑定（noteId=${noteId}）`);
+            }
+            const expectedBasisHashes: Record<string, string> = {};
+            for (const [k, v] of Object.entries(src.observedBasisHashes as Record<string, unknown>)) {
+              if (typeof v !== 'string' || !/^[0-9a-f]{40}$/i.test(v)) {
+                return reject(400, 'missing_snapshot_binding', `verify_note observedBasisHashes[${k}] 必须为合法 SHA1`);
+              }
+              Object.defineProperty(expectedBasisHashes, k, {
+                value: v,
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+
+            if (
+              typeof src.reviewToken !== 'string'
+              || ctx.verifyNoteReviewToken?.({
+                projectId: scope.projectId,
+                noteId,
+                writeRev: pinRev,
+                blobSha: expectedBlobSha,
+                observedBasisHashes: expectedBasisHashes,
+                token: src.reviewToken,
+              }) !== true
+            ) {
+              return reject(
+                400,
+                'invalid_snapshot_token',
+                `verify_note 快照签名校验失败或已失效（noteId=${noteId}）`,
+              );
+            }
+
+            const expectedWriteRev = pinRev;
+            let verifyRes;
+            try {
+              verifyRes = await ctx.workbenchGraph.verifyNote(ws.root, noteId, {
+                actorRole: 'human',
+                updatedBy: 'human',
+                expectedWriteRev,
+                expectedBlobSha,
+                expectedBasisHashes,
+              });
+            } catch (err) {
+              return reject(
+                500,
+                'invalid',
+                err instanceof Error ? err.message : `核验笔记 ${noteId} 失败`,
+              );
+            }
+            if (verifyRes.status !== 'verified') {
+              const httpStatus =
+                verifyRes.status === 'conflict' ? 409 : verifyRes.status === 'not_found' ? 404 : 400;
+              const code =
+                verifyRes.status === 'conflict'
+                  ? 'conflict'
+                  : verifyRes.status === 'not_found'
+                    ? 'not_found'
+                    : 'invalid';
+              return reject(httpStatus, code, verifyRes.reason ?? `核验笔记 ${noteId} 失败`);
+            }
           }
           ctx.answeredCards.set(`note-stale:${noteId}`, { optionId, text, respondedAt: nowIso });
         } else if (kind === 'goal_conflict' && key.startsWith('goal-conflict:')) {

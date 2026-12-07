@@ -2,12 +2,17 @@ import {
   NOTE_KINDS,
   decodeArchitectureFile,
   decodeModuleFile,
+  normalizeAndValidateFlowSteps,
   type ArchitectureFileV1,
   type ModuleFileV1,
+  type NoteBasisPolicy,
+  type NoteFlowStepV1,
   type NoteKindV1,
   type NoteTrustState,
 } from './codec.js';
 import type { KnowledgeDriftReport, KnowledgeLintOptions } from './doc-linter.js';
+import { TRUSTED_VERIFIER_ROLES } from './note-helpers.js';
+import type { GraphFindFormat, GraphLookView, GraphTreeDirection } from './service-types.js';
 import type { WorkbenchGraphService } from './service.js';
 
 export type DshContentBlock = {
@@ -60,6 +65,13 @@ export interface GraphToolBindingOptions {
   readonly resolveLineRef?: (exec: DshToolRunContext) => string | undefined;
 }
 
+const PRESET_TO_ACTOR_ROLE = new Map<string, string>([
+  ['dsh-workbench-worker', 'worker'],
+  ['dsh-workbench-scribe', 'scribe'],
+  ['dsh-workbench-secretary', 'secretary'],
+  ['dsh-workbench-advisor', 'advisor'],
+]);
+
 /**
  * Build the 3 flat DSH tools for M2 (`graph_look`, `graph_find`, `note_record`).
  * `workspaceRoot` and `actorRole` are captured via closure and NEVER exposed in parameters.
@@ -72,19 +84,33 @@ export function createWorkbenchGraphTools(
   const graphLook: DshToolDefinition = {
     name: 'graph_look',
     description:
-      'Inspect formal .workbench/ architecture, a module (module:<id>), a note (note:<id>), or a file owner/notes/symbols.',
+      'Inspect formal .workbench/ architecture, module docs/topology tree (module:<id>), flow trace (trace:<flowId>), note (<id>), or file owner/notes/symbols.',
     parameters: {
       type: 'object',
       properties: {
         target: {
           type: 'string',
-          description: 'Target to inspect: "architecture", "module:<id>", "note:<id>", or workspace-relative file path.',
+          description: 'Target to inspect: "architecture", "module:<id>", "note:<id>", "trace:<flowId>", or workspace-relative file path.',
         },
         depth: {
           type: 'integer',
           minimum: 1,
           maximum: 3,
-          description: 'Inspection depth (1 = metadata + notes, 2 = include module symbols summary).',
+          description: 'Inspection depth (1 = metadata + notes/tree depth 1, 2 = include module symbols or tree depth 2).',
+        },
+        view: {
+          type: 'string',
+          enum: ['doc', 'tree', 'trace'],
+          description: 'Optional view mode: "doc" (default), "tree" (neighbor topology), or "trace" (flow steps).',
+        },
+        direction: {
+          type: 'string',
+          enum: ['downstream', 'upstream'],
+          description: 'Optional traversal direction for view="tree" (defaults to "downstream").',
+        },
+        cursor: {
+          type: 'string',
+          description: 'Optional pagination cursor returned by a previous module doc page.',
         },
       },
       required: ['target'],
@@ -102,11 +128,21 @@ export function createWorkbenchGraphTools(
       const lineRef = options.resolveLineRef?.(exec);
       const target = typeof args['target'] === 'string' ? args['target'] : 'architecture';
       const depth = typeof args['depth'] === 'number' ? args['depth'] : undefined;
+      const rawView = args['view'];
+      const view: GraphLookView | undefined =
+        rawView === 'doc' || rawView === 'tree' || rawView === 'trace' ? rawView : undefined;
+      const rawDirection = args['direction'];
+      const direction: GraphTreeDirection | undefined =
+        rawDirection === 'downstream' || rawDirection === 'upstream' ? rawDirection : undefined;
+      const cursor = typeof args['cursor'] === 'string' && args['cursor'].trim().length > 0 ? args['cursor'].trim() : undefined;
       const result = await service.look(
         root,
         target,
         {
           ...(depth !== undefined ? { depth } : {}),
+          ...(view !== undefined ? { view } : {}),
+          ...(direction !== undefined ? { direction } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
           ...(lineRef ? { lineRef } : {}),
         },
         exec.signal,
@@ -137,13 +173,25 @@ export function createWorkbenchGraphTools(
           maximum: 50,
           description: 'Maximum results to return (default 20, max 50).',
         },
+        format: {
+          type: 'string',
+          enum: ['md', 'json'],
+          description: 'Output render format ("json" by default, or "md" for bounded Markdown cards).',
+        },
       },
       required: ['query'],
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      render: (args, value) => {
+        const argRec = args && typeof args === 'object' ? (args as Record<string, unknown>) : undefined;
+        const valRec = value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+        if (argRec?.['format'] === 'md' && typeof valRec?.['markdown'] === 'string') {
+          return [{ type: 'text', text: valRec['markdown'] }];
+        }
+        return [{ type: 'text', text: JSON.stringify(value) }];
+      },
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
@@ -153,10 +201,12 @@ export function createWorkbenchGraphTools(
       const kind =
         rawKind === 'module' || rawKind === 'file' || rawKind === 'note' || rawKind === 'all' ? rawKind : 'all';
       const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
+      const format: GraphFindFormat | undefined =
+        args['format'] === 'md' || args['format'] === 'json' ? args['format'] : undefined;
       const result = await service.find(
         root,
         query,
-        { kind, limit, ...(lineRef ? { lineRef } : {}) },
+        { kind, limit, ...(format ? { format } : {}), ...(lineRef ? { lineRef } : {}) },
         exec.signal,
       );
       return result as unknown as Record<string, unknown>;
@@ -218,6 +268,29 @@ export function createWorkbenchGraphTools(
           type: 'string',
           description: 'Optional previous ADR noteId superseded by this decision.',
         },
+        doc_order: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional non-negative ordering index for module doc view.',
+        },
+        basis_policy: {
+          type: 'string',
+          enum: ['content', 'export-contract'],
+          description: 'Optional drift check policy ("content" by default; "export-contract" checks exported signatures).',
+        },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              via: { type: 'string' },
+              label: { type: 'string' },
+            },
+            required: ['via'],
+            additionalProperties: false,
+          },
+          description: 'Optional ordered edge steps when kind="flow".',
+        },
         expected_write_rev: {
           type: 'integer',
           minimum: 1,
@@ -234,10 +307,13 @@ export function createWorkbenchGraphTools(
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
       const rawKind = args['kind'];
-      const kind: NoteKindV1 =
-        typeof rawKind === 'string' && (NOTE_KINDS as readonly string[]).includes(rawKind)
-          ? (rawKind as NoteKindV1)
-          : 'understanding';
+      let kind: NoteKindV1 | undefined;
+      if (rawKind !== undefined) {
+        if (typeof rawKind !== 'string' || !(NOTE_KINDS as readonly string[]).includes(rawKind)) {
+          return { status: 'rejected', reason: `invalid kind: ${String(rawKind)}` };
+        }
+        kind = rawKind as NoteKindV1;
+      }
 
       // 严格区分“缺省未传”与“显式传 []”，避免局部修订误清空既有 basis_paths / extra_anchors。
       let basisPaths: string[] | undefined;
@@ -257,20 +333,57 @@ export function createWorkbenchGraphTools(
       }
 
       const rawTrust = args['trust_state'];
-      const trustState: NoteTrustState | undefined =
-        rawTrust === 'observed' || rawTrust === 'verified' ? rawTrust : undefined;
+      if (rawTrust !== undefined && rawTrust !== 'observed' && rawTrust !== 'verified') {
+        return { status: 'rejected', reason: 'trust_state must be "observed" or "verified"' };
+      }
+      const trustState: NoteTrustState | undefined = rawTrust;
+      // 仅采信显式绑定 options.actorRole 或已知平台 preset 映射，绝不回退到任意 agent.id / 未知 preset。
       const boundRole =
-        options.actorRole
-        ?? (exec.agent?.preset === 'dsh-workbench-worker' || exec.agent?.id?.startsWith('worker-')
-          ? 'worker'
-          : exec.agent?.preset ?? exec.agent?.id);
-      const updatedBy =
-        typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
-          ? args['updated_by'].trim()
-          : boundRole;
+        options.actorRole?.trim()
+        || (exec.agent?.preset ? PRESET_TO_ACTOR_ROLE.get(exec.agent.preset) : undefined)
+        || undefined;
+      const effectiveRole = boundRole ?? 'unknown';
+      const isTrustedRole = TRUSTED_VERIFIER_ROLES.has(effectiveRole);
       const noteId = typeof args['note_id'] === 'string' && args['note_id'].trim().length > 0 ? args['note_id'].trim() : undefined;
       const supersedes =
         typeof args['supersedes'] === 'string' && args['supersedes'].trim().length > 0 ? args['supersedes'].trim() : undefined;
+
+      // 仅 scribe/human 角色的工具闭包允许写入 verified 或声明 supersedes，其余角色与未绑定角色一律拦截。
+      if (!isTrustedRole) {
+        if (trustState === 'verified') {
+          return { status: 'rejected', reason: `role "${effectiveRole}" cannot set trust_state to "verified"` };
+        }
+        if (supersedes !== undefined) {
+          return { status: 'rejected', reason: `role "${effectiveRole}" cannot declare supersedes` };
+        }
+      }
+
+      // 可信闭包角色存在时严格绑定 updatedBy，阻止模型伪造署名。
+      const updatedBy =
+        boundRole
+        ?? (typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
+          ? args['updated_by'].trim()
+          : undefined);
+      const docOrder = Object.hasOwn(args, 'doc_order') ? args['doc_order'] : undefined;
+      if (docOrder !== undefined && (typeof docOrder !== 'number' || !Number.isSafeInteger(docOrder) || docOrder < 0)) {
+        return { status: 'rejected', reason: 'doc_order must be a non-negative safe integer' };
+      }
+      const rawBasisPolicy = args['basis_policy'];
+      if (rawBasisPolicy !== undefined && rawBasisPolicy !== 'content' && rawBasisPolicy !== 'export-contract') {
+        return { status: 'rejected', reason: 'basis_policy must be "content" or "export-contract"' };
+      }
+      const basisPolicy: NoteBasisPolicy | undefined = rawBasisPolicy;
+      let steps: NoteFlowStepV1[] | undefined;
+      if (Object.hasOwn(args, 'steps') && args['steps'] !== undefined) {
+        const stepRes = normalizeAndValidateFlowSteps(args['steps'], {
+          allowStringVia: true,
+          strictJsonKeys: false,
+        });
+        if (!stepRes.ok) {
+          return { status: 'rejected', reason: stepRes.reason };
+        }
+        steps = stepRes.steps;
+      }
       const expectedWriteRev =
         typeof args['expected_write_rev'] === 'number' && Number.isSafeInteger(args['expected_write_rev'])
           ? args['expected_write_rev']
@@ -281,7 +394,7 @@ export function createWorkbenchGraphTools(
         ...(noteId !== undefined ? { noteId } : {}),
         anchor: typeof args['anchor'] === 'string' ? args['anchor'] : '',
         ...(extraAnchors !== undefined ? { extraAnchors } : {}),
-        kind,
+        ...(kind !== undefined ? { kind } : {}),
         topic: typeof args['topic'] === 'string' ? args['topic'] : '',
         conclusion: typeof args['conclusion'] === 'string' ? args['conclusion'] : '',
         body: typeof args['body'] === 'string' ? args['body'] : '',
@@ -289,8 +402,11 @@ export function createWorkbenchGraphTools(
         ...(trustState !== undefined ? { trustState } : {}),
         ...(updatedBy !== undefined ? { updatedBy } : {}),
         ...(supersedes !== undefined ? { supersedes } : {}),
+        ...(docOrder !== undefined ? { docOrder } : {}),
+        ...(basisPolicy !== undefined ? { basisPolicy } : {}),
+        ...(steps !== undefined ? { steps } : {}),
         ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
-        ...(boundRole !== undefined ? { actorRole: boundRole } : {}),
+        actorRole: effectiveRole,
       }, lineRef ? { lineRef } : {});
       return result as unknown as Record<string, unknown>;
     },
@@ -307,6 +423,7 @@ export function createScribeMaintenanceTools(
   resolveWorkspaceRoot: (exec: DshToolRunContext) => string,
   options: GraphToolBindingOptions = {},
 ): DshToolDefinition[] {
+  const boundActorRole = options.actorRole?.trim() || 'unknown';
   const graphLint: DshToolDefinition = {
     name: 'graph_lint',
     description:
@@ -325,7 +442,7 @@ export function createScribeMaintenanceTools(
       render: (_args, value) => {
         const report = value as Partial<KnowledgeDriftReport>;
         const lines = [
-          `Knowledge Drift Severity: ${report.severity ?? 'unknown'} (codeCoverage=${report.codeCoverageStatus ?? 'unknown'})`,
+          `Knowledge Drift Severity: ${report.severity ?? 'unknown'} (codeCoverage=${report.codeCoverageStatus ?? 'unknown'}${report.importEdgeCoverageStatus === 'skipped' ? ', importEdgeCheck=skipped' : ''})`,
           `Rules: ${(report.triggeredRules ?? []).join(', ') || '(none)'}`,
         ];
         if (report.p0Broken) {
@@ -414,6 +531,12 @@ export function createScribeMaintenanceTools(
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     execute: async (args, exec) => {
+      if (!TRUSTED_VERIFIER_ROLES.has(boundActorRole)) {
+        return {
+          status: 'rejected',
+          reason: `role "${boundActorRole}" is not permitted to invoke graph_maintain`,
+        };
+      }
       const root = resolveWorkspaceRoot(exec);
       const lineRef = options.resolveLineRef?.(exec);
       const action = args['action'];
@@ -425,12 +548,15 @@ export function createScribeMaintenanceTools(
       if (action === 'verify_note') {
         const noteId = typeof args['note_id'] === 'string' ? args['note_id'].trim() : '';
         if (!noteId) return { status: 'rejected', reason: 'note_id is required for verify_note' };
-        const updatedBy =
+        const rawUpdatedBy =
           typeof args['updated_by'] === 'string' && args['updated_by'].trim().length > 0
             ? args['updated_by'].trim()
-            : 'scribe';
+            : undefined;
+        const updatedBy =
+          boundActorRole !== 'unknown' ? (rawUpdatedBy ?? boundActorRole) : rawUpdatedBy;
         return (await service.verifyNote(root, noteId, {
-          updatedBy,
+          actorRole: boundActorRole,
+          ...(updatedBy !== undefined ? { updatedBy } : {}),
           ...(expectedWriteRev !== undefined ? { expectedWriteRev } : {}),
           ...(lineRef ? { lineRef } : {}),
         })) as unknown as Record<string, unknown>;

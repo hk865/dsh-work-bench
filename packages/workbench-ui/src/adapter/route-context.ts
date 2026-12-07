@@ -60,8 +60,25 @@ export interface AdapterRouteContext {
   lintSafe(ws: WorkspaceRegistration): Promise<KnowledgeDriftReport | null>;
   saveLocalState(ws: WorkspaceRegistration): Promise<void>;
   readDecodedNoteSafe(root: string, relPath?: string): Promise<NoteFileV1 | null>;
-  /** D01：读取复核卡所需的笔记文件与安全校验后的文件存储时间（`updatedAt` 缺失时的稳定回退）。 */
-  readNoteReviewSourceSafe(root: string, relPath?: string): Promise<NoteReviewSourceRead | null>;
+  /** D01：读取复核卡所需的笔记文件、单一一致性快照数据及安全校验后的文件存储时间。 */
+  readNoteReviewSourceSafe(root: string, relPath?: string, noteIdHint?: string): Promise<NoteReviewSourceRead | null>;
+  /** 签发 `note_review` 卡的不可伪造 HMAC 快照令牌。 */
+  signNoteReviewSnapshot?(input: {
+    projectId: string;
+    noteId: string;
+    writeRev: number;
+    blobSha: string;
+    observedBasisHashes: Readonly<Record<string, string>>;
+  }): string;
+  /** 使用常时间比对校验前端回传的 `note_review` 快照令牌。 */
+  verifyNoteReviewToken?(input: {
+    projectId: string;
+    noteId: string;
+    writeRev: number;
+    blobSha: string;
+    observedBasisHashes: Readonly<Record<string, string>>;
+    token: string;
+  }): boolean;
   findAttemptByRunId(
     ws: WorkspaceRegistration,
     runId: string,

@@ -666,7 +666,11 @@ export async function runDetectSuspectNotes(
         if (liveSymRes?.status === 'ready') {
           const diff = diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName);
           if (!diff.changed) {
-            implOnlyPaths.push(bp);
+            if (note.basisPolicy === 'export-contract') {
+              implOnlyPaths.push(bp);
+              continue;
+            }
+            plainChangedPaths.push(bp);
             continue;
           }
           const delta: SymbolSignatureDeltaItem = {

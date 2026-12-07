@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 
 import {
   PathBoundary,
+  computeSymbolSignatureMapFromBytes,
   computeSymbolSurfaceDigest,
   diffSymbolSignatureMaps,
   gitBlobId,
@@ -26,10 +27,15 @@ import {
   formatAnchorString,
   isSafeCatalogPath,
   parseAnchorString,
+  type EdgeAnchorV1,
   type ModuleFileV1,
+  type NodeAnchorV1,
+  type NoteBasisPolicy,
   type NoteFileV1,
   type NoteTrustState,
 } from './codec.js';
+
+import { pathOwnershipOf } from './formal-diff.js';
 
 import {
   BASIS_PENDING_REASONS,
@@ -37,14 +43,102 @@ import {
   MAX_KNOWLEDGE_FILE_BYTES,
   MAX_OUTPUT_BYTES,
   VERIFY_REASON_PRIORITY,
+  type EffectiveNoteStatus,
   type GraphLookResult,
   type IndexedNoteSummary,
   type KnowledgeScanCoverage,
+  type LoadedArchitectureCatalog,
   type NoteRoutingCard,
   type PendingVerifyReason,
   type VerifyReason,
   type VerifyState,
 } from './service-types.js';
+
+/** 允许将笔记置为 `verified` 或声明 `supersedes` 替代链的受信任角色集合。 */
+export const TRUSTED_VERIFIER_ROLES: ReadonlySet<string> = new Set(['scribe', 'human']);
+
+/** `formal` 语义边在正式架构目录中的解析结果。 */
+export type FormalEdgeResolution =
+  | { status: 'matched'; fromModuleId: string; toModuleId: string }
+  | { status: 'missing_endpoint'; reason: string }
+  | { status: 'dangling'; reason: 'dangling_formal_edge' }
+  | { status: 'ambiguous'; reason: 'ambiguous_formal_edge' };
+
+/** 校验 `edge:formal:` 锚点的起止节点与正式模块依赖边（支持按 `key` 消歧多条同向依赖）。 */
+export function resolveFormalEdgeForAnchor(
+  anchor: EdgeAnchorV1,
+  catalog: LoadedArchitectureCatalog,
+): FormalEdgeResolution {
+  if (anchor.source !== 'formal') {
+    return { status: 'dangling', reason: 'dangling_formal_edge' };
+  }
+  const moduleMap = new Map(catalog.modules.map(m => [m.id, m]));
+  const modulePatterns = catalog.modules.map(m => ({ value: m, paths: m.paths }));
+
+  const resolveEndpointOwner = (
+    node: NodeAnchorV1,
+  ): { ok: true; moduleId: string } | { ok: false; reason: string } => {
+    if (node.kind === 'module') {
+      if (!moduleMap.has(node.moduleId)) {
+        return { ok: false, reason: `unknown_module:${node.moduleId}` };
+      }
+      return { ok: true, moduleId: node.moduleId };
+    }
+    if (node.kind === 'interface') {
+      const mod = moduleMap.get(node.moduleId);
+      if (!mod) {
+        return { ok: false, reason: `unknown_module:${node.moduleId}` };
+      }
+      if (!mod.interfaces.some(i => i.id === node.interfaceId)) {
+        return { ok: false, reason: `unknown_interface:${node.moduleId}/${node.interfaceId}` };
+      }
+      return { ok: true, moduleId: node.moduleId };
+    }
+    const own = pathOwnershipOf(node.path, modulePatterns);
+    if (own.status === 'tie') {
+      return { ok: false, reason: `ambiguous_owner:${node.path}` };
+    }
+    if (own.status !== 'owner') {
+      return { ok: false, reason: `unowned_file:${node.path}` };
+    }
+    return { ok: true, moduleId: own.owner.id };
+  };
+
+  const fromRes = resolveEndpointOwner(anchor.from);
+  if (!fromRes.ok) {
+    return { status: 'missing_endpoint', reason: fromRes.reason };
+  }
+  const toRes = resolveEndpointOwner(anchor.to);
+  if (!toRes.ok) {
+    return { status: 'missing_endpoint', reason: toRes.reason };
+  }
+
+  // architecture.json 与 modules/*.json 常对称声明同一条 (from, to, reason) 依赖，先按 reason 去重再判断是否存在多因歧义。
+  const dedupedByReason = new Map<string, { from: string; to: string; reason: string }>();
+  for (const dep of catalog.adopted?.dependencies ?? []) {
+    if (dep.from !== fromRes.moduleId || dep.to !== toRes.moduleId) continue;
+    if (!dedupedByReason.has(dep.reason)) {
+      dedupedByReason.set(dep.reason, dep);
+    }
+  }
+  const byEndpoints = [...dedupedByReason.values()];
+  // 优先精确匹配显式 dep.reason；仅当未精确命中且 key 为通配键 `'dependsOn'` 或 `'*'` 时回退到全向依赖消歧。
+  const exactMatches = byEndpoints.filter(d => d.reason === anchor.key);
+  const matches =
+    exactMatches.length > 0
+      ? exactMatches
+      : anchor.key === 'dependsOn' || anchor.key === '*'
+        ? byEndpoints
+        : [];
+
+  if (matches.length === 0) {
+    return { status: 'dangling', reason: 'dangling_formal_edge' };
+  }
+  if (matches.length > 1) {
+    return { status: 'ambiguous', reason: 'ambiguous_formal_edge' };
+  }
+  return { status: 'matched', fromModuleId: fromRes.moduleId, toModuleId: toRes.moduleId };
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -265,7 +359,7 @@ export function matchPositionMetrics(
   let bestMatchTier = 0;
   let bestFieldTier = 0;
   let bestPos = Number.MAX_SAFE_INTEGER;
-  const allLowerJoined = fieldsByTier.flatMap(g => g.values.map(v => v.toLowerCase()));
+  const allLowerJoined = fieldsByTier.flatMap(g => g.values.map(v => unicodeCaseFold(v)));
 
   for (const term of termsLower) {
     if (!allLowerJoined.some(v => v.includes(term))) {
@@ -275,7 +369,7 @@ export function matchPositionMetrics(
 
   for (const group of fieldsByTier) {
     for (const raw of group.values) {
-      const lower = raw.toLowerCase();
+      const lower = unicodeCaseFold(raw);
       let candidateMatchTier = 0;
       let matchIdx = -1;
       if (lower === fullPhraseLower) {
@@ -531,6 +625,7 @@ export interface EvaluateNoteBasisFreshnessInput {
   basisFiles: readonly string[];
   basisHashes: Record<string, string>;
   basisSymbolDigests?: Record<string, Record<string, string>>;
+  basisPolicy?: NoteBasisPolicy;
   liveBasis: BasisHashCheckResult;
   existingReasons: ReadonlySet<PendingVerifyReason>;
   resolveLiveSymbolMap?: (relPath: string) => Promise<FileSymbolSignatureMapResult | null>;
@@ -651,7 +746,13 @@ export async function evaluateNoteBasisFreshness(
     if (actual !== expected) {
       basisStatus[bp] = 'changed';
       const baselineSyms = input.basisSymbolDigests?.[bp];
-      if (baselineSyms && Object.keys(baselineSyms).length > 0 && input.resolveLiveSymbolMap) {
+      // 仅当显式声明 basisPolicy='export-contract' 时才允许依据导出签名一致豁免纯实现体改动。
+      if (
+        input.basisPolicy === 'export-contract'
+        && baselineSyms
+        && Object.keys(baselineSyms).length > 0
+        && input.resolveLiveSymbolMap
+      ) {
         const liveSymRes = await input.resolveLiveSymbolMap(bp);
         if (liveSymRes?.status === 'ready' && !diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName).changed) {
           implOnlySet.add(bp);
@@ -690,47 +791,87 @@ export async function evaluateNoteBasisFreshness(
 
 const MAX_PER_SYMBOL_DIGESTS_PER_FILE = 12;
 
-/** 为笔记 `basisFiles` 收集源码文件（TS/Python）的公开导出声明指纹；超过 12 个导出符号的 barrel/入口文件压缩为 `*` 导出面聚合指纹，非源码或无公开导出文件自动跳过。 */
+/** 将符号签名映射压缩为笔记头部存储格式（超过 12 个导出或含特殊键时折叠为 `*` 表面摘要）。 */
+export function compressSymbolSignatureMap(byName: Readonly<Record<string, string>>): Record<string, string> | undefined {
+  const count = Object.keys(byName).length;
+  if (count === 0) return undefined;
+  if (count > MAX_PER_SYMBOL_DIGESTS_PER_FILE || Object.hasOwn(byName, '*') || Object.hasOwn(byName, '')) {
+    return { '*': computeSymbolSurfaceDigest(byName) };
+  }
+  const copied: Record<string, string> = {};
+  for (const key of Object.keys(byName)) {
+    const val = byName[key];
+    if (typeof val === 'string') {
+      Object.defineProperty(copied, key, {
+        value: val,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  return copied;
+}
+
+/** 从单文件字节流就地提取压缩后的声明摘要映射（不留存原始字节缓冲）。 */
+export function computeBasisSymbolDigestsFromStream(
+  relPath: string,
+  bytes: Uint8Array,
+): Record<string, string> | undefined {
+  try {
+    const parsed = computeSymbolSignatureMapFromBytes(relPath, bytes);
+    if (parsed.status !== 'ready') return undefined;
+    return compressSymbolSignatureMap(parsed.byName);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 为笔记 `basisFiles` 收集源码文件（TS/Python）的公开导出声明指纹；优先复用流式 `prefetchedDigests` 以消除字节-符号 TOCTOU 与整包缓冲滞留，超过 12 个导出符号压缩为 `*` 聚合指纹。 */
 export async function computeBasisSymbolDigests(
   codeAnalysis: Pick<CodeAnalysisService, 'computeSymbolSignatureMap'>,
   realRoot: string,
   basisFiles: readonly string[],
-  signal?: AbortSignal,
+  optsOrSignal?:
+    | AbortSignal
+    | {
+        signal?: AbortSignal;
+        prefetchedDigests?: ReadonlyMap<string, Record<string, string>>;
+      },
 ): Promise<Record<string, Record<string, string>>> {
+  const isSignal = optsOrSignal !== undefined && typeof (optsOrSignal as AbortSignal).aborted === 'boolean';
+  const signal = isSignal ? (optsOrSignal as AbortSignal) : (optsOrSignal as { signal?: AbortSignal } | undefined)?.signal;
+  const prefetchedDigests = isSignal
+    ? undefined
+    : (optsOrSignal as { prefetchedDigests?: ReadonlyMap<string, Record<string, string>> } | undefined)
+        ?.prefetchedDigests;
+
   const result: Record<string, Record<string, string>> = {};
-  if (typeof codeAnalysis.computeSymbolSignatureMap !== 'function') {
-    return result;
-  }
   const uniquePaths = [...new Set(basisFiles)].filter(p => isSafeCatalogPath(p));
   for (const relPath of uniquePaths) {
     signal?.throwIfAborted();
     try {
-      const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
-      if (res.status === 'ready') {
-        const count = Object.keys(res.byName).length;
-        // 超过 12 个导出或存在 `"*"` / 空字符串 `""` 合法字面量导出名时统一压缩为 `surf1` 导出面聚合指纹，避免保留键冲突或被解码器拒收。
-        if (count > MAX_PER_SYMBOL_DIGESTS_PER_FILE || Object.hasOwn(res.byName, '*') || Object.hasOwn(res.byName, '')) {
+      const prefetched = prefetchedDigests?.get(relPath);
+      if (prefetched !== undefined) {
+        if (Object.keys(prefetched).length > 0) {
           Object.defineProperty(result, relPath, {
-            value: { '*': computeSymbolSurfaceDigest(res.byName) },
+            value: prefetched,
             enumerable: true,
             configurable: true,
             writable: true,
           });
-        } else if (count > 0) {
-          const copied: Record<string, string> = {};
-          for (const key of Object.keys(res.byName)) {
-            const val = res.byName[key];
-            if (typeof val === 'string') {
-              Object.defineProperty(copied, key, {
-                value: val,
-                enumerable: true,
-                configurable: true,
-                writable: true,
-              });
-            }
-          }
+        }
+        continue;
+      }
+      if (prefetchedDigests !== undefined || typeof codeAnalysis.computeSymbolSignatureMap !== 'function') {
+        continue;
+      }
+      const res = await codeAnalysis.computeSymbolSignatureMap(realRoot, relPath, signal);
+      if (res?.status === 'ready') {
+        const compressed = compressSymbolSignatureMap(res.byName);
+        if (compressed) {
           Object.defineProperty(result, relPath, {
-            value: copied,
+            value: compressed,
             enumerable: true,
             configurable: true,
             writable: true,
@@ -749,12 +890,18 @@ export function buildNoteMeta(
   basisHashes: Record<string, string>,
   verifyReasons: readonly PendingVerifyReason[] = [],
   implOnlyChangedPaths?: readonly string[],
+  verifiedBlobSha?: string,
 ): Record<string, unknown> {
+  const anchorStr = formatAnchorString(decodedNote.anchor);
+  const extraAnchors = decodedNote.extraAnchors.map(formatAnchorString);
+  // 规范化锚点索引集合：仅收录主锚点与 extraAnchors，严禁将 flow.steps 中间节点混入模块级投影。
+  const anchors = [...new Set([anchorStr, ...extraAnchors])];
   return {
     noteId: decodedNote.id,
     noteKind: decodedNote.kind,
-    anchor: formatAnchorString(decodedNote.anchor),
-    extraAnchors: decodedNote.extraAnchors.map(formatAnchorString),
+    anchor: anchorStr,
+    extraAnchors,
+    anchors,
     topic: decodedNote.topic,
     conclusion: decodedNote.conclusion,
     basisFiles: [...decodedNote.basisFiles],
@@ -769,8 +916,14 @@ export function buildNoteMeta(
     ...(verifyReasons.length > 0 ? { verifyReasons: [...verifyReasons] } : {}),
     ...(decodedNote.trustState !== undefined ? { trustState: decodedNote.trustState } : {}),
     ...(decodedNote.updatedBy !== undefined ? { updatedBy: decodedNote.updatedBy } : {}),
+    ...(decodedNote.verifiedBy !== undefined ? { verifiedBy: decodedNote.verifiedBy } : {}),
+    // 仅由服务端受信任核验/记录路径传入 verifiedBlobSha，绝不从磁盘明文直接拷贝。
+    ...(verifiedBlobSha !== undefined ? { verifiedBlobSha } : {}),
     ...(decodedNote.updatedAt !== undefined ? { updatedAt: decodedNote.updatedAt } : {}),
     ...(decodedNote.supersedes !== undefined ? { supersedes: decodedNote.supersedes } : {}),
+    ...(decodedNote.docOrder !== undefined ? { docOrder: decodedNote.docOrder } : {}),
+    ...(decodedNote.basisPolicy !== undefined ? { basisPolicy: decodedNote.basisPolicy } : {}),
+    ...(decodedNote.steps !== undefined ? { steps: decodedNote.steps } : {}),
   };
 }
 
@@ -788,8 +941,11 @@ export function toRoutingCard(note: IndexedNoteSummary): NoteRoutingCard {
     hasBasisBaseline: note.basisFiles.every(bp => typeof note.basisHashes[bp] === 'string'),
     ...(note.trustState !== undefined ? { trustState: note.trustState } : {}),
     ...(note.updatedBy !== undefined ? { updatedBy: note.updatedBy } : {}),
+    ...(note.verifiedBy !== undefined ? { verifiedBy: note.verifiedBy } : {}),
     ...(note.updatedAt !== undefined ? { updatedAt: note.updatedAt } : {}),
     ...(note.supersedes !== undefined ? { supersedes: note.supersedes } : {}),
+    ...(note.docOrder !== undefined ? { docOrder: note.docOrder } : {}),
+    ...(note.basisPolicy !== undefined ? { basisPolicy: note.basisPolicy } : {}),
     bodyBytes: note.bodyBytes,
     verifyState: note.verifyState,
     verifyReason: note.verifyReason,
@@ -798,6 +954,50 @@ export function toRoutingCard(note: IndexedNoteSummary): NoteRoutingCard {
 
 export function anchorMatchesModuleId(anchorStr: string, moduleId: string): boolean {
   return anchorStr === `module:${moduleId}` || anchorStr.startsWith(`interface:${moduleId}/`);
+}
+
+const STALE_VERIFY_REASONS = new Set<PendingVerifyReason>(['basis_missing', 'basis_changed', 'decode_error']);
+
+/** 归约单条笔记的综合有效状态：`stale`（事实失效）> `pending`（待人工复核）> `verified` > `observed`。 */
+export function deriveEffectiveNoteStatus(
+  trustState: NoteTrustState | undefined,
+  verifyState: VerifyState,
+  verifyReasons?: readonly PendingVerifyReason[],
+): EffectiveNoteStatus {
+  if (verifyReasons && verifyReasons.some(r => STALE_VERIFY_REASONS.has(r))) {
+    return 'stale';
+  }
+  if (verifyState === 'needs_verification' || (verifyReasons && verifyReasons.length > 0)) {
+    return 'pending';
+  }
+  if (trustState === 'verified') {
+    return 'verified';
+  }
+  return 'observed';
+}
+
+/** 格式化结构化 Markdown 视图用的状态徽章文本（不含外层方括号）：`verified` / `observed` / `pending` / `stale:<reason>`。 */
+export function formatEffectiveStatusBadge(
+  trustState: NoteTrustState | undefined,
+  verifyState: VerifyState,
+  verifyReason: VerifyReason,
+  verifyReasons?: readonly PendingVerifyReason[],
+): string {
+  const effectiveReasons =
+    verifyReasons && verifyReasons.length > 0
+      ? verifyReasons
+      : verifyReason
+        ? [verifyReason]
+        : [];
+  const status = deriveEffectiveNoteStatus(trustState, verifyState, effectiveReasons);
+  if (status === 'stale') {
+    const staleReason =
+      effectiveReasons.find(r => STALE_VERIFY_REASONS.has(r))
+      ?? verifyReason
+      ?? 'basis_changed';
+    return `stale:${staleReason}`;
+  }
+  return status;
 }
 
 export function formatFreshnessBadge(

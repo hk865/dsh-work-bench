@@ -118,6 +118,7 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
       conclusion: 'Rotate refresh token on every use per PRD.',
       basisPaths: ['docs/PRD.md'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'advisor',
       body: 'See docs/PRD.md section 2.',
     });
@@ -154,16 +155,16 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
 
     // 跳 1a：从 module:auth 分组列出决策指针与动态跳转链。
     const authLook = await graph.look(repo, 'module:auth');
-    expect(authLook.summary).toContain('### Decisions & External Docs');
+    expect(authLook.summary).toContain('### 设计取舍');
     expect(authLook.summary).toContain('note:adr-refresh-rotation');
     expect(authLook.summary).toContain('basis: docs/PRD.md');
-    expect(authLook.summary).toContain('### Dynamic Flows & Links');
+    expect(authLook.summary).toContain('### 约定与行为');
     expect(authLook.summary).toContain('next: module:gateway');
 
     // 跳 1b：从 extra_anchor 对端 module:gateway 也能反查到该动态链。
     const gatewayLook = await graph.look(repo, 'module:gateway');
     expect(gatewayLook.summary).toContain('note:flow-auth-dispatch');
-    expect(gatewayLook.summary).toContain('via extra_anchor');
+    expect(gatewayLook.summary).toContain('### 相关说明');
 
     // 跳 2：查看 note:<id> 显式输出 basis_paths、extra_anchors 与可信状态。
     const noteLook = await graph.look(repo, 'note:adr-refresh-rotation');
@@ -203,6 +204,7 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
       conclusion: 'Follow Spec v1.',
       basisPaths: ['docs/PRD.md'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: 'Spec v1 details.',
     });
@@ -227,12 +229,12 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     expect(missingReport.severity).toBe('required');
     expect(missingReport.triggeredRules).toContain('p0:basis_missing');
 
-    const rejectedVerify = await graph.verifyNote(repo, 'adr-core-1');
+    const rejectedVerify = await graph.verifyNote(repo, 'adr-core-1', { actorRole: 'scribe' });
     expect(rejectedVerify.status).toBe('rejected');
 
     // 恢复 docs/PRD.md 后再次 verifyNote -> 成功清除脏标并将 trustState 设为 verified。
     await writeFile(join(repo, 'docs/PRD.md'), '# Spec v2 restored\n', 'utf8');
-    const verified = await graph.verifyNote(repo, 'adr-core-1', { updatedBy: 'scribe' });
+    const verified = await graph.verifyNote(repo, 'adr-core-1', { actorRole: 'scribe', updatedBy: 'scribe' });
     expect(verified.status).toBe('verified');
 
     const afterReport = await graph.lintKnowledge(repo);
@@ -523,6 +525,7 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
       conclusion: 'Follow v1.',
       basisPaths: ['docs/PRD.md'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: 'Body v1',
     });
@@ -551,7 +554,7 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     expect(rev2.status).toBe('recorded');
     expect(rev2.writeRev).toBe(2);
 
-    const staleVerify = await graph.verifyNote(repo, 'adr-git-portable', { expectedWriteRev: 1 });
+    const staleVerify = await graph.verifyNote(repo, 'adr-git-portable', { actorRole: 'scribe', expectedWriteRev: 1 });
     expect(staleVerify.status).toBe('conflict');
     const staleArchive = await graph.archiveNote(repo, 'adr-git-portable', { expectedWriteRev: 1 });
     expect(staleArchive.status).toBe('conflict');
@@ -576,7 +579,7 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     }
 
     // 3) 多原因保留：先对 PRD v2 核验，随后从外部改写笔记引入 external_edit，再临时删又恢复 basis 文件，external_edit 绝不能被误清。
-    await graph.verifyNote(repo, 'adr-git-portable', { updatedBy: 'scribe' });
+    await graph.verifyNote(repo, 'adr-git-portable', { actorRole: 'scribe', updatedBy: 'scribe' });
     const rawSaved = await import('node:fs/promises').then(m => m.readFile(join(repo, '.workbench/notes/core/adr-git-portable.md')));
     const parsedSaved = decodeNoteFile('.workbench/notes/core/adr-git-portable.md', new Uint8Array(rawSaved));
     if (typeof parsedSaved === 'string') throw new Error(parsedSaved);
@@ -741,12 +744,13 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
         topic: `知识点 ${i}`,
         conclusion: `结论 ${i}`,
         basisPaths: ['src/mod/index.ts'],
+        actorRole: 'scribe',
         updatedBy: 'scribe',
         trustState: 'verified',
         body: '文'.repeat(380), // ~1140 B * 9 ≈ 10260 B
       });
       expect(rec.status).toBe('recorded');
-      await graph.verifyNote(repo, `mod-n${i}`, { updatedBy: 'scribe' });
+      await graph.verifyNote(repo, `mod-n${i}`, { actorRole: 'scribe', updatedBy: 'scribe' });
     }
 
     const defaultReport = await graph.lintKnowledge(repo);

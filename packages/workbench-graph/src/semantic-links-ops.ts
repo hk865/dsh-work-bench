@@ -260,6 +260,21 @@ async function resolveSemanticEndpoint(
       };
     }
 
+    if (anchor.kind !== 'file') {
+      // 旧版 UI link 列表仅支持节点端点；结构化边锚点请通过 graph_look("trace:<flowId>") 或 Tree 视图消费。
+      return {
+        info: {
+          anchor,
+          moduleId: null,
+          filePath: null,
+          symbolName,
+          range: null,
+          anchorStatus: 'retired',
+        },
+        brokenReason: `语义边不支持直接作为旧版 link 端点，请改用 trace/tree 视图查看: ${formatAnchorString(anchor)}`,
+      };
+    }
+
     // anchor.kind === 'file'
     const filePath = anchor.path;
     const moduleId = matchModuleForPath(filePath);

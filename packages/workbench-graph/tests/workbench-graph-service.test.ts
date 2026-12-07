@@ -216,7 +216,9 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
       ]),
     );
 
-    const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM workbench_arch_snapshots').get() as { cnt: number };
+    const countRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM workbench_arch_snapshots WHERE kind = 'formal_diff'")
+      .get() as { cnt: number };
     expect(countRow.cnt).toBe(1);
   }, 20_000);
 

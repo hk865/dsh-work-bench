@@ -17,12 +17,13 @@ import type {
   EpicStatus,
   RolesEpicService,
 } from '@dsh-workbench/roles-epic';
-import type {
-  KnowledgeDriftReport,
-  LoadedArchitectureCatalog,
-  ModuleFileV1,
-  SemanticFlowRecord,
-  SemanticLinkRecord,
+import {
+  formatAnchorString,
+  type KnowledgeDriftReport,
+  type LoadedArchitectureCatalog,
+  type ModuleFileV1,
+  type SemanticFlowRecord,
+  type SemanticLinkRecord,
 } from '@dsh-workbench/workbench-graph';
 import type {
   AdoptedArchitecture,
@@ -1041,14 +1042,14 @@ function projectSemanticEndToDto(end: SemanticLinkRecord['from']): SemanticEndV1
   }
 
   let anchor: NoteAnchorV1;
-  let request: LinkEndRequestV1;
+  let request: LinkEndRequestV1 | null;
   if (end.anchor.kind === 'module') {
     anchor = { kind: 'module', moduleId: end.anchor.moduleId };
     request = { kind: 'module', moduleId: end.anchor.moduleId };
   } else if (end.anchor.kind === 'interface') {
     anchor = { kind: 'interface', moduleId: end.anchor.moduleId, interfaceId: end.anchor.interfaceId };
     request = { kind: 'interface', moduleId: end.anchor.moduleId, interfaceId: end.anchor.interfaceId };
-  } else {
+  } else if (end.anchor.kind === 'file') {
     const lang = inferLanguageFromPath(end.anchor.path);
     const symbolLocator = end.symbolName
       ? {
@@ -1069,6 +1070,10 @@ function projectSemanticEndToDto(end: SemanticLinkRecord['from']): SemanticEndV1
       path: end.anchor.path,
       ...(end.symbolName ? { symbolRequest: { language: lang, name: end.symbolName } } : {}),
     };
+  } else {
+    // 语义边端点不可映射为可点击文件或接口：退化为模块级或工程级只读槽位并强制标 retired，未归属时不伪造模块目标（request=null）。
+    anchor = end.moduleId ? { kind: 'module', moduleId: end.moduleId } : { kind: 'project' };
+    request = end.moduleId ? { kind: 'module', moduleId: end.moduleId } : null;
   }
 
   return {
@@ -1076,7 +1081,7 @@ function projectSemanticEndToDto(end: SemanticLinkRecord['from']): SemanticEndV1
     request,
     moduleId: end.moduleId,
     unresolved: end.moduleId ? null : 'not_owned',
-    anchorStatus: end.anchorStatus,
+    anchorStatus: end.anchor.kind === 'edge' ? 'retired' : end.anchorStatus,
     anchorRetiredReasons: retiredReasons,
   };
 }

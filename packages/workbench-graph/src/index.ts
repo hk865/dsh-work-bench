@@ -230,7 +230,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
         agent.ctx.tools.register(tool);
       }
       if (role === 'scribe') {
-        for (const scribeTool of createScribeMaintenanceTools(service, resolveRoot, { resolveLineRef })) {
+        for (const scribeTool of createScribeMaintenanceTools(service, resolveRoot, { actorRole: role, resolveLineRef })) {
           agent.ctx.tools.register(scribeTool);
         }
       }
@@ -370,3 +370,4 @@ export * from './reflection-ops.js';
 export * from './scribe-invalidation.js';
 export * from './service.js';
 export * from './tools.js';
+export * from './topology-views.js';

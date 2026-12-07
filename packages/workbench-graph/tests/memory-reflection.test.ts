@@ -65,6 +65,7 @@ describe('混合记忆检索 (FTS + 外部向量 RRF)、Reviewer 隔离与周期
       conclusion: 'checkAuth 对空令牌立即拒绝。',
       basisPaths: ['src/auth.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '详细说明 verifyToken 与回环安全边界。',
     });
@@ -76,6 +77,7 @@ describe('混合记忆检索 (FTS + 外部向量 RRF)、Reviewer 隔离与周期
       conclusion: '默认上限 128 条。',
       basisPaths: ['src/cache.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '避免高频重建导致内存上升。',
     });
@@ -124,6 +126,7 @@ describe('混合记忆检索 (FTS + 外部向量 RRF)、Reviewer 隔离与周期
       conclusion: 'checkAuth 对空令牌立即拒绝。',
       basisPaths: ['src/auth.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '鉴权流程与令牌校验。',
     });
@@ -135,6 +138,7 @@ describe('混合记忆检索 (FTS + 外部向量 RRF)、Reviewer 隔离与周期
       conclusion: 'LRU 命中鉴权令牌时降低冷扫描延迟。',
       basisPaths: ['src/cache.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '鉴权缓存与 LRU 协同。',
     });
@@ -323,11 +327,38 @@ describe('混合记忆检索 (FTS + 外部向量 RRF)、Reviewer 隔离与周期
       contractAdjustments: ['auth v2: 强制校验非空 token'],
       completedNodeCount: 2,
       totalNodeCount: 2,
+      actorRole: 'scribe',
+      updatedBy: 'scribe',
     });
     expect(rec.status).toBe('recorded');
     expect(rec.path).toContain('.workbench/notes/reflections/reflection-epic-t4-reflect.md');
     const diskMd = await readFile(join(repo, rec.path!), 'utf8');
     expect(diskMd).toContain('"kind": "reflection"');
+    expect(diskMd).toContain('"trustState": "verified"');
+
+    // 未传 actorRole（含仅传 updatedBy: 'scribe'）一律强制降级为 observed，绝不提权签发 verified
+    const noRoleRec = await graph.recordEpicReflection(repo, {
+      epicId: 'epic-no-role',
+      epicTitle: '缺省角色反思降级',
+      basisPaths: ['src/auth.ts'],
+      trustState: 'verified',
+    });
+    expect(noRoleRec.status).toBe('recorded');
+    const noRoleMd = await readFile(join(repo, noRoleRec.path!), 'utf8');
+    expect(noRoleMd).toContain('"trustState": "observed"');
+    expect(noRoleMd).not.toContain('"verifiedBy"');
+
+    const spoofedUpdaterRec = await graph.recordEpicReflection(repo, {
+      epicId: 'epic-spoof-updater',
+      epicTitle: '伪造 updatedBy 反思降级',
+      basisPaths: ['src/auth.ts'],
+      trustState: 'verified',
+      updatedBy: 'scribe',
+    });
+    expect(spoofedUpdaterRec.status).toBe('recorded');
+    const spoofedUpdaterMd = await readFile(join(repo, spoofedUpdaterRec.path!), 'utf8');
+    expect(spoofedUpdaterMd).toContain('"trustState": "observed"');
+    expect(spoofedUpdaterMd).not.toContain('"verifiedBy"');
 
     const lint = await graph.lintKnowledge(repo);
     expect(lint.severity).toBe('clean');

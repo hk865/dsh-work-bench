@@ -11,6 +11,10 @@ import { isSafeNoteIdSegment } from './codec.js';
 import { pathOwnershipOf } from './formal-diff.js';
 import { compareAscii, readGitHeadOid, repoKeyFor, unicodeCaseFold } from './note-helpers.js';
 import {
+  captureWorkspaceSnapshotWindow,
+  persistObservedFileGraphSnapshot,
+} from './knowledge-store-ops.js';
+import {
   CURRENT_CODEC_REV,
   type GraphServiceHost,
   type OverlayCollisionItem,
@@ -368,13 +372,29 @@ export async function runProjectWorktreeOverlay(
     }
     if (!graphRes) {
       signal?.throwIfAborted();
+      const shouldPersist = worktreePath === realRoot;
+      const beforeWindow = shouldPersist
+        ? await captureWorkspaceSnapshotWindow(host, realRoot, { repoKey, allocateTicket: true, signal })
+        : undefined;
       graphRes = await codeAnalysis.captureFileGraph(
         worktreePath,
-        worktreePath !== realRoot ? { freshnessMode: 'strict' } : {},
+        worktreePath !== realRoot || shouldPersist ? { freshnessMode: 'strict' } : {},
         signal,
       );
-    }
-    if (graphRes.status === 'ready') {
+      if (graphRes.status === 'ready') {
+        fileGraph = graphRes.value;
+        if (shouldPersist && beforeWindow?.valid) {
+          const afterWindow = await captureWorkspaceSnapshotWindow(host, realRoot, { signal });
+          await persistObservedFileGraphSnapshot(host, realRoot, repoKey, graphRes.value, {
+            beforeWindow,
+            afterWindow,
+            captureMode: 'fresh',
+            signal,
+          });
+        }
+      }
+    } else if (graphRes.status === 'ready') {
+      // 增量图不作为主工作区全量 file_graph 快照落库，避免与全量 strict 语义混用。
       fileGraph = graphRes.value;
     }
   } catch (err) {

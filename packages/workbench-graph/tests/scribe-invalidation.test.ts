@@ -140,7 +140,9 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       topic: '认证函数返回契约',
       conclusion: 'authenticate 统一返回 AuthResult。',
       basisPaths: ['src/core/auth.ts'],
+      basisPolicy: 'export-contract',
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '核心不变量：不要抛出未捕获异常。',
     });
@@ -152,6 +154,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'createSession 直接透传 auth.ts 的 userId。',
       basisPaths: ['src/service/session.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '仅依赖 0-hop authenticate 输出结构。',
     });
@@ -163,6 +166,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'renderLogin 仅调用 createSession。',
       basisPaths: ['src/ui/page.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '与 auth.ts 相隔两跳，不应进入 1-hop 账本。',
     });
@@ -277,7 +281,9 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       topic: 'barrel 导出面稳定',
       conclusion: 'barrel.ts 对外暴露 15 个纯计算函数。',
       basisPaths: ['src/core/barrel.ts'],
+      basisPolicy: 'export-contract',
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 >12 导出文件采用紧凑 * 指纹。',
     });
@@ -335,6 +341,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'authenticate 与 AuthResult 对 session 提供契约。',
       basisPaths: ['src/core/auth.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验清空导出边界。',
     });
@@ -346,6 +353,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'createSession 依赖 auth 导出的 authenticate。',
       basisPaths: ['src/service/session.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 1-hop 传播。',
     });
@@ -395,6 +403,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'runSolo 直接委托给 solo_api.computeValue。',
       basisPaths: ['src/service/solo_consumer.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '上游 solo_api.ts 无任何 0-hop 笔记。',
     });
@@ -406,6 +415,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'anchor_only.ts 存在时约定成立。',
       basisPaths: ['src/core/auth.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 anchor 文件删除而 basisFiles 仍完整时必须进入 broken_anchor。',
     });
@@ -479,6 +489,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'star_alias.ts 对外重导出字符串符号 *。',
       basisPaths: ['src/core/star_alias.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验合法导出名 "*" 不触发 codec 保留键冲突。',
     });
@@ -490,6 +501,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'callCn 直接转发 pingCn。',
       basisPaths: ['src/service/cn_consumer.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验先提交再收口与含中文路径 1-hop 扩散。',
     });
@@ -581,6 +593,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'helperA(x: number) 为核心输入。',
       basisPaths: ['src/core/upstream_a.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: 'A 初始基线。',
     });
@@ -592,6 +605,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'runB 透传 helperA。',
       basisPaths: ['src/service/consumer_b.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: 'B 初始基线。',
     });
@@ -603,6 +617,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: '兼容 __proto__ 导出符号往返。',
       basisPaths: ['src/core/proto_exp.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '验证 JSON 与 codec 自有属性保护。',
     });
@@ -655,7 +670,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
     );
     await runGit(repo, ['add', '.']);
     await runGit(repo, ['commit', '-m', 'breaking B within phase']);
-    await graph.verifyNote(repo, 'note-consumer-b', { updatedBy: 'scribe' });
+    await graph.verifyNote(repo, 'note-consumer-b', { actorRole: 'scribe', updatedBy: 'scribe' });
 
     await writeFile(
       join(repo, 'src/core/upstream_a.ts'),
@@ -664,7 +679,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
     );
     await runGit(repo, ['add', '.']);
     await runGit(repo, ['commit', '-m', 'breaking A within phase']);
-    await graph.verifyNote(repo, 'note-upstream-a', { updatedBy: 'scribe' });
+    await graph.verifyNote(repo, 'note-upstream-a', { actorRole: 'scribe', updatedBy: 'scribe' });
 
     const stageBatch = await graph.buildScribeInvalidationBatch(repo, {
       trigger: 'phase_completed',
@@ -692,6 +707,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'empty_alias 导出空字符串键，须折叠为 surf1 避免解码拒收。',
       basisPaths: ['src/core/empty_alias.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 recordNote -> decodeNoteFile -> detectSuspectNotes 全链路。',
     });
@@ -767,6 +783,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: '模块对外导出 Client。',
       basisPaths: ['src/core/py_all_mod.py'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验切换 __all__ 绑定导入源不被降级为 implOnlyBasisNotes。',
     });
@@ -778,6 +795,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'useDel 依赖 helperDel。',
       basisPaths: ['src/service/del_consumer.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '仅有消费方笔记时删掉上游依赖文件仍触发 1-hop 复核。',
     });
@@ -789,6 +807,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'useCjs 依赖 helperCjs。',
       basisPaths: ['src/service/cjs_consumer.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '仅有消费方笔记且上游改为 export = 时仍触发 1-hop 复核。',
     });
@@ -804,7 +823,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
 
     // 恢复 py_all_mod.py 并核验，消除干扰后再测已删/不可解析 1-hop 依赖。
     await writeFile(join(repo, 'src/core/py_all_mod.py'), 'from .v1 import Client\n__all__ = ["Client"]\n', 'utf8');
-    await graph.verifyNote(repo, 'note-py-all', { updatedBy: 'scribe' });
+    await graph.verifyNote(repo, 'note-py-all', { actorRole: 'scribe', updatedBy: 'scribe' });
 
     // 2) 上游 del_dep.ts 直接从磁盘删除（仅消费方 del_consumer.ts 有笔记，且消费方自身未改）。
     await rm(join(repo, 'src/core/del_dep.ts'));
@@ -858,6 +877,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'Client 可直接实例化。',
       basisPaths: ['src/core/client_cls.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 private constructor() 改变触发签名漂移。',
     });
@@ -869,6 +889,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: '优先从 v1 导入 Client，回退 v2。',
       basisPaths: ['src/core/py_compat_all.py'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 try/except ImportError 不得降级为 implOnlyBasisNotes。',
     });
@@ -879,7 +900,9 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       topic: '删依赖并移除导入测试',
       conclusion: 'keepApi 曾调用 legacyFn。',
       basisPaths: ['src/service/orphan_consumer.ts'],
+      basisPolicy: 'export-contract',
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验同步删依赖与移除消费方导入仍借基线恢复 1-hop Suspect。',
     });
@@ -891,6 +914,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'stable_lib 提供版本号读取。',
       basisPaths: ['src/core/stable_lib.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验新增未跟踪/已提交调用方仍触发被调用方 1-hop 提示。',
     });
@@ -923,8 +947,8 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       ['try:', '    from .v1 import Client', 'except ImportError:', '    from .v2 import Client', '__all__ = ["Client"]'].join('\n'),
       'utf8',
     );
-    await graph.verifyNote(repo, 'note-client-cls', { updatedBy: 'scribe' });
-    await graph.verifyNote(repo, 'note-py-compat', { updatedBy: 'scribe' });
+    await graph.verifyNote(repo, 'note-client-cls', { actorRole: 'scribe', updatedBy: 'scribe' });
+    await graph.verifyNote(repo, 'note-py-compat', { actorRole: 'scribe', updatedBy: 'scribe' });
 
     await rm(join(repo, 'src/core/orphan_dep.ts'));
     await writeFile(
@@ -962,6 +986,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'authenticate 校验并返回 AuthResult。',
       basisPaths: ['src/core/auth.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 >200 已删文件反向边恢复与 unreadable basis Fail-Closed。',
     });
@@ -1000,6 +1025,7 @@ describe('符号指纹漂移降级、1-hop Suspect 账本与 <= 16 KiB Scribe �
       conclusion: 'ISO 导出常量 1。',
       basisPaths: ['src/core/isolated.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '检验 Git 删文件 diff 失败时仍 Fail-Closed 标疑。',
     });

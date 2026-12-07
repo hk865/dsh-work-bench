@@ -91,6 +91,10 @@ import type { WorkbenchSqlStore } from './schema.js';
 
 import * as helpers from './note-helpers.js';
 import {
+  captureWorkspaceSnapshotWindow,
+  persistObservedFileGraphSnapshot,
+} from './knowledge-store-ops.js';
+import {
   BASIS_PENDING_REASONS, CURRENT_CODEC_REV, KNOWLEDGE_DENIED_PREFIXES, MAX_KNOWLEDGE_FILE_BYTES, MAX_OUTPUT_BYTES, VERIFY_REASON_PRIORITY,
   type ArchiveNoteResult, type BootstrapArchitectureOptions, type BootstrapArchitectureResult, type CompareArchitectureResult,
   type DeepenArchitectureOptions, type DeepenArchitectureResult, type ExistingKnowledgeRow, type GraphFindHit, type GraphFindResult,
@@ -303,6 +307,10 @@ export async function runCompareArchitecture(
       probeFn: host.probeFn,
       signal,
     });
+    const shouldPersistFileGraph = opts.persistSnapshot !== false && !opts.prefix && mode === 'strict';
+    const beforeFileGraphWindow = shouldPersistFileGraph
+      ? await captureWorkspaceSnapshotWindow(host, realRoot, { repoKey, allocateTicket: true, signal })
+      : undefined;
     const graphRes = await host.getCodeAnalysis().captureFileGraph(
       realRoot,
       {
@@ -324,6 +332,15 @@ export async function runCompareArchitecture(
     }
 
     const findings = compareFormalObservedGraphs(catalog.adopted, graphRes.value);
+    if (shouldPersistFileGraph && beforeFileGraphWindow?.valid) {
+      const afterFileGraphWindow = await captureWorkspaceSnapshotWindow(host, realRoot, { signal });
+      await persistObservedFileGraphSnapshot(host, realRoot, repoKey, graphRes.value, {
+        beforeWindow: beforeFileGraphWindow,
+        afterWindow: afterFileGraphWindow,
+        captureMode: 'fresh',
+        signal,
+      });
+    }
     const summary = summarizeFormalDiff(findings, opts.maxBytes ?? MAX_OUTPUT_BYTES);
     const [afterWorkspaceAnchor, afterKnowledgeAnchor] = await Promise.all([
       captureWorkspaceAnchor(realRoot, 'workspace', { probeFn: host.probeFn, signal }),

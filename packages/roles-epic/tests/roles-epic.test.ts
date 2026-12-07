@@ -2257,6 +2257,7 @@ describe('@dsh-workbench/roles-epic', () => {
             conclusion: 'fetchItem 返回项描述。',
             basisPaths: ['api.ts'],
             trustState: 'verified',
+            actorRole: 'scribe',
             updatedBy: 'scribe',
             body: '检验合入主仓前在工作树目录检测签名变更。',
           });

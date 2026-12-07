@@ -12,32 +12,32 @@
 
 `@dsh-workbench/workbench-ui` 负责把底下的四个后端领域服务，收敛成一套**诚实、低开销、且带本地安全护栏的控制面与 Eval 导出器**：
 
-1. **提供独立挂载的 `/workbench` HTTP API、SSE 增量流与 React 工作台**：覆盖主控台、架构地图（`Arch`）、任务图（`Tasks`）、待决策卡点（`Decide`）、计划与设置页。之所以单独挂载 `/workbench` 前缀，是因为上游宿主禁止重复占用 `/orchestrator` 前缀，且既有的静态页面签架构需要独立演化。
-2. **用“只推变更信号 + 前端按需拉投影”替代高频全量轮询**：SSE 只广播轻量游标和变动的域类别，浏览器拿到通知再去拉取对应页签，平时悬停查看只读内存缓存，不花一分钱模型 Token。
-3. **把任务执行与架构变化打包导出成 Eval 轨迹与 Skill 候选**：任务结束或做 A/B 评测时，无冗余汇聚工作树代码差异、步骤耗时、门禁复核与可复用的经验模式。
+1. **提供独立挂载的 `/workbench/*` HTTP API、SSE 增量流与 10 页 React 工作台**：覆盖 Main、TaskMap（`tasks`）、Plan、Decide、Done、Member、Chain、Goals、ArchOverview（`architecture`）与 Settings 共 **10 个路由页**（按路由懒加载，`Main`/`Tasks`/`Architecture` 共享页面 chunk 保活会话状态）。之所以独立挂载 `/workbench/` 前缀（可通过宿主 `webServer.register` 或独立服务启用，**当前尚未声明 `dsh.client` 或接入 DSH Shell Slot**），是因为上游宿主禁止占用 `/orchestrator` 且需保持独立的演进边界。
+2. **用“只推变更信号 + 前端按需拉投影”替代高频全量轮询**：SSE 仅广播轻量变更事件（含游标、域类别与定位范围），浏览器收到通知再按需拉取目标投影，目录/体检在工作区 `5s TTL` 内复用内存结果。
+3. **把任务执行与架构变化打包导出成 Eval 轨迹与 Skill 候选**：任务结束或做 A/B 评测时，无冗余汇聚工作树提交统计、步骤起止/结果时刻、门禁复核与可复用的经验模式。
 
 ---
 
 ## 2. 内部维护了什么数据结构
 
-`workbench-ui` 不直接建新表，维护的是**面向前端契约的投影状态、SSE 环形重放缓冲、多工作区短期缓存与运行步骤存储**：
+`workbench-ui` 不直接建 SQLite 表，维护的是**面向前端契约的投影状态、SSE 环形重放缓冲、短期缓存与运行步骤存储**：
 
-1. **宿主适配器状态与短期缓存**（[adapter.ts](../../packages/workbench-ui/src/adapter.ts)、[run-step-store.ts](../../packages/workbench-ui/src/adapter/run-step-store.ts)）：
-   - `WorkbenchHostAdapter`：按工作区维护 `5s TTL` 缓存与 In-Flight 并发去重表，避免前端多组件同时刷同一接口重复扫盘；
-   - `RunStepStore`：整理每个会话/任务的步骤事件轨迹供前端展开详情与轨迹导出使用。
+1. **宿主适配器状态与分级缓存**（[adapter.ts](../../packages/workbench-ui/src/adapter.ts)、[run-step-store.ts](../../packages/workbench-ui/src/adapter/run-step-store.ts)）：
+   - `WorkbenchHostAdapter`：仅对按 `ws.root` 读取的 **catalog 与 lint** 维护 `5s TTL` + In-Flight 并发去重（`architecture` / `other` 通知时清除对应工作区缓存）；观测文件图另外采用**无 TTL 惰性缓存**并在架构深化/重生成时显式失效；工作线列表、详情与归档每次按需现构；
+   - `RunStepStore`：按 **`(workspaceRoot, runId)`** 严格隔离运行步骤，派发后自动合并临时 `session:<id>` 桶，单 run 裁剪保留最近 **500 步**；Cordis 插件默认开启 `.workbench/local/run-steps/*.jsonl` 与卡片状态 `ui-state.json` 持久化（直接构造 Adapter 时 `persistUiState` 默认为 `false`）。
 2. **SSE 变更馈送环形缓冲 `WorkbenchChangeFeed`**（[sse.ts](../../packages/workbench-ui/src/sse.ts#L83)）：
-   - 分配严格单调游标（通过 [formatHostCursor](../../packages/workbench-ui/src/sse.ts#L55) 格式化为 `h0000000001`）；
-   - 内存中保留最近 **512 条** 事件供 `Last-Event-ID` 断线补发；同时追踪活跃流连接数（硬上限 **4 路**，单连接写入背压上限 **64 KiB**）。
+   - 分配严格单调的 SSE 事件游标（通过 [formatHostCursor](../../packages/workbench-ui/src/sse.ts#L55) 格式化为 `h0000000001`）；
+   - 默认可配置：保留最近 **512 条** 事件供 `Last-Event-ID` 断线补发、活跃流连接上限 **4 路**、单连接写背压上限 **64 KiB**、心跳间隔 **15 秒**。
 3. **投影 DTO 与双轨评测包**：
-   - `ArchitectureWorkScopeV1`（由 [buildArchitectureWorkScope](../../packages/workbench-ui/src/adapter/project-architecture.ts#L361) 组装）：把正在运行中的任务、认领路径和 `Run` 动态叠加到架构模块与文件上；
-   - `ArchivedLinePageV1`：工作线归档分页契约，包含 `rows[]`、`nextCursor` 以及显式诚实态标记 `withoutArchivedAt`；
-   - `EvalBundle` + `EvalSkillCandidate`（由 [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts) 导出）：记录起止 Tree OID diffstat、架构对比与提取出的 `rework_pattern` / `concurrency_overlap` 技能候选。
+   - `ArchitectureWorkScopeWithOverlayV1`（由 [buildArchitectureWorkScope](../../packages/workbench-ui/src/adapter/project-architecture.ts#L880) 组装）：汇总 `active`/`pending`/`ready` 节点的认领路径与当前活跃运行（仅 `active` 节点生成运行项），并可选叠加 Worktree Overlays 与碰撞摘要；
+   - `ArchivedLinePageV1`：工作线归档分页契约，包含 `rows[]`、`nextCursor` 以及显式诚实态标记 `withoutArchivedAt`（`exact | partial | unavailable`）；
+   - `EpicEvalBundle` + `EvalSkillCandidate`（由 [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts#L245) 导出）：合并控制面与运行时数据生成 `control`/`runtime`/`env_diff` 时间线，收集起止 Tree OID Git `diff --numstat -z`、可选架构对比与三类候选（`rework_pattern` / `unknown_side_effect` / `concurrency_overlap`），并提供 `formatEvalBundleJsonl`。
 
 ---
 
 ## 3. 对外暴露了什么，与其他模块怎么联动
 
-本包位于五包拓扑的最上层消费端，通过 `/workbench/*` HTTP 路由、`/workbench/events` SSE 流以及 React SPA 对外服务，同时汇总消费底下 4 个模块的能力：
+本包位于五包拓扑的上层消费端，通过 `/workbench/` HTML 入口、Core/Settings GET & POST API、`GET /workbench/api/real/core/changes` SSE 流（支持 `registerRoute`/`use` 兼容与延迟宿主服务注入，另附默认监听回环的独立服务及 `webserver/entry-url` 入口登记）对外服务，由插件 [index.ts](../../packages/workbench-ui/src/index.ts) 订阅事件并联动其余 4 个核心包：
 
 ```mermaid
 flowchart TB
@@ -46,20 +46,21 @@ flowchart TB
   RE["@dsh-workbench/roles-epic\nonEpicEvent / 任务图 / 活跃与归档工作线"]
   QG["@dsh-workbench/quality-gate\n门禁流水 / K3 人工复核记录"]
 
-  ADAPT["WorkbenchHostAdapter + project-*\nDTO 投影与工作区 5s TTL 缓存"]
-  SSE["WorkbenchChangeFeed (SSE)\n512 重放 + 4 流上限"]
-  ROUTES["routes-*.ts + security.ts\n/workbench HTTP API + 鉴权"]
+  ADAPT["WorkbenchHostAdapter + project-*\nDTO 投影与 catalog/lint 5s TTL 缓存"]
+  SSE["WorkbenchChangeFeed (SSE /core/changes)\n512 重放 + 4 流上限"]
+  ROUTES["routes-*.ts + security.ts\n/workbench/api/real/* + 鉴权"]
   TRACE["trace-exporter.ts\nexportEpicEvalBundle"]
-  WEB["src/web/ (Vite + React 工作台)"]
+  WEB["src/web/ (10 页 Vite + React SPA)"]
 
   CA --> ADAPT
   WG --> ADAPT
   RE --> ADAPT
   QG --> ADAPT
-  RE -->|"onEpicEvent 等变更"| SSE
+  RE -->|"onEpicEvent + index.ts tools/result"| SSE
   CA --> TRACE
   WG --> TRACE
   RE --> TRACE
+  QG --> TRACE
   ADAPT --> ROUTES
   ROUTES --> WEB
   SSE --> WEB
@@ -67,10 +68,10 @@ flowchart TB
 
 | 联动模块 | 怎么联动（源码入口） | 支撑了什么业务闭环 |
 | :--- | :--- | :--- |
-| **`@dsh-workbench/workbench-graph`** | 1. 架构与语义链路由 [routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts#L143-L280)<br>2. 人工决策批准 [routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts#L466)<br>3. 轨迹架构对比 [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts#L411) | 展示 `flow` / `link`、触发建图深化；人在 Decide 点批准时直接触发 `verifyNote(..., { updatedBy: 'human' })` 清脏；任务反查关联笔记，并把架构 diff 打包进 Eval 报告。 |
-| **`@dsh-workbench/roles-epic`** | 订阅 `onEpicEvent` 推流；消费 [projectWorkLinesList](../../packages/workbench-ui/src/adapter/project-tasks.ts#L541) 与 [buildArchitectureWorkScope](../../packages/workbench-ui/src/adapter/project-architecture.ts#L361) | 驱动 Goals / Tasks 与工作线列表刷新，并在架构画布上实时标注“哪个 Worker 正在哪个阶段施工哪个模块”。 |
-| **`@dsh-workbench/quality-gate`** | 投影 `workbench_gate_runs` 与待复核 `unknownCallReview` | 在 Decide 队列显示待人工确认的 K3 未知副作用，并在任务折叠角标上如实汇总失败数。 |
-| **`@dsh-workbench/code-analysis`** | 投影 `ObservedGraph`；导出轨迹时使用 `getWorkspaceProbeGitEnv` | 渲染真实代码的模块依赖对比；导出评测包时零污染提取各节点工作树提交统计。 |
+| **`@dsh-workbench/workbench-graph`** | 1. 架构与语义链路由 [routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts#L53)<br>2. 决策答复分派 [routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts#L464) & 核验选项 [project-decisions.ts](../../packages/workbench-ui/src/adapter/project-decisions.ts#L511)<br>3. 轨迹架构对比 [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts#L459-L468) | 展示语义链（DTO 保留 `freshness`，依据失效/访问异常仍标待核验而不投影为 fresh）、触发建图/深化；人在 `Decide` 审批 `note_review` 选 `verify_note` 必传正整数 `expectedWriteRev` / `NoteHead.revision` 并调 `verifyNote(..., { actorRole: 'human', updatedBy: 'human', expectedWriteRev })` 清脏（失败/冲突严格拒收且不消卡，另支持 `defer_note`）；Eval 导出在具备快照服务与基线 ID 时附加 `compareArchitecture` diff。 |
+| **`@dsh-workbench/roles-epic`** | 订阅 `onEpicEvent`（在 `index.ts` 转 `emitChange`）；消费 [projectWorkLinesList](../../packages/workbench-ui/src/adapter/project-tasks.ts#L541) 与 [buildArchitectureWorkScope](../../packages/workbench-ui/src/adapter/project-architecture.ts#L880) | 驱动 Goals / Tasks 与工作线列表刷新（`future_intent → active + plan_only` 受 `ready`/非草案/`active` 门槛限制），生成工作区/运行范围 DTO；支持 `__epic_gate__` 状态推导。 |
+| **`@dsh-workbench/quality-gate`** | 按 Epic/ticket/node 收集去重 `workbench_gate_runs` 与 `unknownCallReview` | 在 Decide 队列展现 K3 `approve/rework/hold`（`held` 仍阻塞放行，`resolved` 自动转入历史），并汇总入 Eval 证据。 |
+| **`@dsh-workbench/code-analysis`** | 投影 [projectFileGraphToObserved](../../packages/workbench-ui/src/adapter/project-architecture.ts#L167)；导出轨迹时使用 `getWorkspaceProbeGitEnv` | 渲染真实代码的模块依赖对比；导出评测包时零污染提取各节点工作树提交 diffstat。 |
 
 ---
 
@@ -78,29 +79,29 @@ flowchart TB
 
 ### 4.0 一次标准的主线流程（事件推动 → 安全校验 → 按需投影 → 人审写回 → 轨迹导出）
 
-1. **后端变化触发轻量通知**：当任务图状态变了（例如 `node_settled`）或架构/门禁刷新时，`adapter.ts` 订阅到回调，调用 [WorkbenchChangeFeed.publish](../../packages/workbench-ui/src/sse.ts#L114) 发出递增游标（只说哪块域数据变了，不推大包）。
-2. **浏览器过安全门后拉取视图模型**：前端收到通知请求 `/workbench` 接口，[security.ts](../../packages/workbench-ui/src/security.ts) 先校验来源是不是本地环回、Origin 是否同源、Token 是否匹配；随后由 `routes-*.ts` 结合 `project-*.ts` 返回最新的 JSON DTO。
-3. **人审拍板直接写回后端真源**：操作者在 Decide 卡片批准人工放行、`note_review` 或 `unknownCallReview` 后，路由处理器写回 `roles-epic`、`workbench-graph`（`verifyNote`）或 `quality-gate`，再次触发 SSE 刷新闭环。
-4. **收尾导出 Eval 轨迹包**：一个 Epic 跑完需要做复盘或交给评测体系打分时，调用 [exportEpicEvalBundle](../../packages/workbench-ui/src/trace-exporter.ts#L194) 生成完整轨迹包并筛选出候选 Skill 经验。
+1. **后端与工具变化触发轻量通知**：插件 [index.ts](../../packages/workbench-ui/src/index.ts) 监听 `rolesEpic.onEpicEvent` 与 `tools/result`（写入 `RunStepStore`，按 `read/edit/command/tool` 归类工具结果到达时间），并连同架构/决策写回经 [WorkbenchChangeFeed.publish](../../packages/workbench-ui/src/sse.ts#L114) 推送增量游标通知（严格单调为 SSE 事件 ID）。
+2. **浏览器过安全门后拉取视图模型**：前端收到通知后调用 `GET /workbench/api/real/core/bootstrap` 与 Core/Settings POST 接口；[security.ts](../../packages/workbench-ui/src/security.ts) 先检查本地环回与 `PeerScope`、Host 与来源及 Token，再由 `routes-*.ts` + `project-*.ts` 返回 DTO。
+3. **人审拍板直接写回后端真源**：操作者在 `Decide` 卡片批准放行、`note_review`、`unknownCallReview` 或 `skill_candidate` 后，写回对应包（或安全落盘 `.workbench/skills/`）并触发 SSE 刷新闭环。
+4. **收尾导出 Eval 轨迹包**：Epic 跑完或复盘时，调用 [exportEpicEvalBundle](../../packages/workbench-ui/src/trace-exporter.ts#L245) 生成脱敏轨迹（含工具访问轨迹按工作区及 attempt 时间窗过滤、Git Tree OID numstat 与技能候选）。
 
 ### 4.1 架构叠加与工作线诚实分页
 
-- **把施工进度与 Worktree Overlay 直接叠回架构画布（含 D10 分层布局）**：[projectArchitecturePayload](../../packages/workbench-ui/src/adapter/project-architecture.ts) 与前端 [arch-layout.ts](../../packages/workbench-ui/src/web/maps/arch-layout.ts) / [ArchCanvas.tsx](../../packages/workbench-ui/src/web/pages/ArchOverview/ArchCanvas.tsx) 将 `.workbench/` 正式模块、静态分析观测边聚合、纯声明分层兜底以及活跃 Worktree `1 Base + N Overlays` 与导出符号碰撞风险叠回架构与任务图（联动测试见 [worktree-overlay.test.ts](../../packages/workbench-ui/tests/worktree-overlay.test.ts) 与 [arch-d10-layout.test.ts](../../packages/workbench-ui/tests/arch-d10-layout.test.ts)）。
-- **已归档工作线分页（`lines/archived`）与 DSH 历史会话接通**：[projectWorkLinesList](../../packages/workbench-ui/src/adapter/project-tasks.ts) 汇总本仓 Epic 工作线，[archived-sessions.ts](../../packages/workbench-ui/src/adapter/archived-sessions.ts) 与 [archived-session-read.ts](../../packages/workbench-ui/src/adapter/archived-session-read.ts) 以同 fd `fstat` 边界安全原语读取受限 `DSH_HOME/sessions/**/{session.v4.jsonl,meta.json}` 头信息，并在 DSH `0.2.3` 下回退只读 `.segments/sessions.sqlite`（`sessions` + `cold_segments`，拒绝软链）；[handleExecutionsRoute](../../packages/workbench-ui/src/adapter/routes-executions.ts) 按 `limit`（1..200）游标分页并返回真实 `withoutArchivedAt` 状态——全量扫描返回 `exact`，达到目录扫描上限标记 `partial`，未提供归档源时仍诚实返回 `unavailable`。
-- **Eval-to-Skill 一键审批落盘**：`project-decisions.ts` 与 `routes-requests-decisions.ts` 联合 [skill-candidates.ts](../../packages/workbench-ui/src/adapter/skill-candidates.ts) 呈现 `skill_candidate` Decide 卡片，审批通过时服务端二次核验候选并使用 `O_DIRECTORY | O_NOFOLLOW` + Linux `/proc/self/fd` 目录句柄锚定与原子 `rename` 安全写入 `.workbench/skills/<slug>.md`（脱敏且目录 `0o700` / 文件 `0o600`）。
+- **后端叠加与 D10 分层画布布局**：后端 [projectCatalogToAdopted](../../packages/workbench-ui/src/adapter/project-architecture.ts#L114) / [projectFileGraphToObserved](../../packages/workbench-ui/src/adapter/project-architecture.ts#L167) 与 [buildArchitectureWorkScope](../../packages/workbench-ui/src/adapter/project-architecture.ts#L880) 返回正式模块、观测边（D10 保留文件边，仅对两端**唯一归属且跨模块**的边累计模块真实引用数，排除未归属、平局及模块内依赖）与 Worktree `1 Base + N Overlays` / 碰撞 DTO（Goals/TaskMap 冲突卡已消费；**Arch Web 画布上的 Overlay/碰撞可视化仍未完成**）；前端 [arch-layout.ts](../../packages/workbench-ui/src/web/maps/arch-layout.ts) 按画布宽度每行排 1–4 节点（最低 `240px` 宽度键、per-layout `edgeKind` 隔离、最多缓存 40 项）。
+- **已归档工作线分页（`lines/archived`）与 DSH 历史会话接通**：`lines/list.counts.archived` 统计本仓 Epic 归档行；[handleExecutionsRoute](../../packages/workbench-ui/src/adapter/routes-executions.ts) 另合并就绪（`ready`）的宿主归档源（按 `sessionId` 去重、同 ID 保留 Epic 行、按活动时间与 ID 排序并分页 `1..200`）。读取时区分两条安全链路：[archived-session-read.ts](../../packages/workbench-ui/src/adapter/archived-session-read.ts) 对 JSONL/meta 使用目录句柄 + 同 `FileHandle.stat()` 有界读（默认 `8 KiB` +1 字节防截断溢出检测）；[archived-sessions.ts](../../packages/workbench-ui/src/adapter/archived-sessions.ts) 对 DSH `0.2.3` `.segments/sessions.sqlite`（`sessions` + `cold_segments`）采用软链预检后以只读打开 SQLite。未提供归档源时显式标为 `withoutArchivedAt: 'unavailable'`。
+- **Eval-to-Skill 一键审批落盘**：`project-decisions.ts` 与 `routes-requests-decisions.ts` 联合 [skill-candidates.ts](../../packages/workbench-ui/src/adapter/skill-candidates.ts) 呈现 `skill_candidate` Decide 卡片，审批通过时服务端二次核验，采用 `O_DIRECTORY | O_NOFOLLOW` + `/proc/self/fd` 目录句柄锚定写临时文件（新建目录权限设 `0o700`，临时文件设 `0o600`）并原子 `rename` 到 `.workbench/skills/<slug>.md`。
 
 > **这一步沉淀出的不变量**
-> - **缺了就诚实说 `unavailable`，严禁伪造 `exact: 0`**：对人类监督工作台来说，“数据还没接进来”和“确定是 0 条”语义完全不同，绝对不能用假数字糊弄 UI。
-> - **前端悬停只看本地投影缓存**：鼠标划过模块或任务点时绝对不允许唤醒大模型或发远程写操作。
+> - **核心来源状态不得伪造 `exact: 0`**：工作线归档/覆盖度缺失时在对应字段（如 `withoutArchivedAt`、`availability`）如实标为 `unavailable`（无观测图时 `architecture/query` 返回空数组属于另一约定）。
+> - **前端悬停只看既有投影与布局缓存**：渲染、悬停与画布重排绝不唤醒大模型或发远程写操作。
 
 ### 4.2 SSE 断线续传、本地安全护栏与双轨 Eval 导出
 
-- **SSE 重放与背压保护**：前端重连携带 `Last-Event-ID` 时，如果在 512 条历史内就按游标精准补发；如果游标太老已经掉出缓冲区，服务端先发一条 `reset` 事件再紧接 `ready`，通知前端整页重拉一次。活跃 SSE 超过 4 路直接回 HTTP `429 capacity`，避免浏览器多开标签页拖死宿主机。
-- **本地路由安全护栏**：[security.ts](../../packages/workbench-ui/src/security.ts) 定义 `SECURITY_HEADERS`，强制校 loopback `127.0.0.1`、Same-Origin 和 Launch Token，同时 `routes.ts` 限制单资源不超过 1 MiB。
-- **双轨 Eval 打包（[exportEpicEvalBundle](../../packages/workbench-ui/src/trace-exporter.ts#L194)）**：汇集每个节点的 `startTreeOid..endTreeOid`、步骤轨迹与门禁证据时，读取工作区 Git diff 统一走隔离探针环境，并对敏感字段做脱敏，最后汇总成可用于自动评测或沉淀为 Skill 的候选记录。
+- **SSE 重放与背压保护**：重连携带 `Last-Event-ID` 时，无游标或等于头游标只发 `ready`；在 512 条历史区间内（含淘汰边界）按序补发 `change` 再发 `ready`；命中 `cursor_invalid`、`cursor_unknown` 或 `cursor_too_old` 均发 `reset → ready`。超过 4 路拒绝返回 HTTP `429 capacity`；活跃流待写积压超 `64 KiB` 自动关闭防内存堆积。
+- **本地路由安全护栏**：[security.ts](../../packages/workbench-ui/src/security.ts) 定义 `SECURITY_HEADERS`，默认允许回环主机（`127.0.0.1`、`localhost`、`::1`）与已配置的 `PeerScope`，强制拦截 `cross-site`、校 Origin 与按响应注入的 `x-platform-token`；`Core`/`Settings` JSON 请求体默认上限 `1 MiB`（超限回 `413 capacity`）；静态资源走 manifest 白名单 + MIME + `realpath` 校验；默认前缀已接管 `/workbench/favicon.ico`（独立服务另接管 `/favicon.ico`），UI 自有跨源拒绝回 JSON `403`（亦已验证兼容 DSH `0.2.3` 宿主跨站 `403` 纯文本 `'forbidden'`）。
+- **双轨 Eval 打包（[exportEpicEvalBundle](../../packages/workbench-ui/src/trace-exporter.ts#L245)）**：缺 Tree OID、起止 OID 一致或执行失败时 diff 返回 `[]`，有差异时经隔离探针环境变量执行 `git diff --numstat -z`；默认启用脱敏（可显式关闭）。
 
 > **这一步沉淀出的不变量**
-> - **非法 Origin / 非环回来源 / 缺 Token 一律 HTTP `403`**：本地工作台能操作文件与工单，边界校验绝不松口。
+> - **非法 Origin / 非环回来源（非授权 PeerScope）/ 缺 Token 一律 HTTP `403`**：本地工作台能操作文件与决策工单，边界校验绝不松口。
 > - **轨迹导出与界面刷新绝不干扰真实 Git 状态**：底层统一复用隔离探针，不触发 `.git/index` 变更。
 
 ---
@@ -109,21 +110,26 @@ flowchart TB
 
 | 文件 | 看它解决什么问题 |
 | :--- | :--- |
-| [index.ts](../../packages/workbench-ui/src/index.ts) | Cordis 插件入口、嗅探绑定 4 个后端服务与注册独立 `/workbench` 前缀 |
-| [adapter.ts](../../packages/workbench-ui/src/adapter.ts) | `WorkbenchHostAdapter`、5s 多工作区缓存与事件转发到 SSE |
-| [project-architecture.ts](../../packages/workbench-ui/src/adapter/project-architecture.ts) | 正式/观测架构 DTO、语义链校验与多 Worktree `1 Base + N Overlays` 碰撞叠加投影 |
-| [project-tasks.ts](../../packages/workbench-ui/src/adapter/project-tasks.ts) & [archived-sessions.ts](../../packages/workbench-ui/src/adapter/archived-sessions.ts) & [archived-session-read.ts](../../packages/workbench-ui/src/adapter/archived-session-read.ts) & [routes-executions.ts](../../packages/workbench-ui/src/adapter/routes-executions.ts) | Epic 阶段/任务态转换、同 fd `fstat` 安全读与 DSH `0.2.3` `.segments/sessions.sqlite` 只读回退、`lines/archived` 分页 `exact`/`partial`/`unavailable` 投影 |
-| [routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts) & [routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts) & [skill-candidates.ts](../../packages/workbench-ui/src/adapter/skill-candidates.ts) | 架构深化、人工决策审批、`skill_candidate` 派生及 fd 锚定写入 `.workbench/skills/` |
-| [arch-layout.ts](../../packages/workbench-ui/src/web/maps/arch-layout.ts) & [LimitsSection.tsx](../../packages/workbench-ui/src/web/pages/Settings/LimitsSection.tsx) & [decide.ts](../../packages/workbench-ui/src/web/view-model/decide.ts) | D10 观测边聚合与分层布局兜底、Settings 单位修正与注记复核卡视图模型 |
-| [sse.ts](../../packages/workbench-ui/src/sse.ts) & [security.ts](../../packages/workbench-ui/src/security.ts) | `WorkbenchChangeFeed` 游标重放/背压控制与 Loopback/Token 安全护栏 |
-| [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts) | `exportEpicEvalBundle` 全链路 Eval 导出与 `EvalSkillCandidate` 提取 |
+| [index.ts](../../packages/workbench-ui/src/index.ts) | Cordis 插件入口（`rolesEpic.onEpicEvent` / `tools/result` 订阅、`webserver/entry-url` 与 `/workbench/` 挂载、卸载释放） |
+| [routes.ts](../../packages/workbench-ui/src/routes.ts) | `/workbench/` 入口、`core/bootstrap`、`core/changes` SSE 分发、JSON/静态资源路由与 `favicon` |
+| [adapter.ts](../../packages/workbench-ui/src/adapter.ts) | `WorkbenchHostAdapter`、`catalog`/`lint` 5s 缓存、无 TTL 文件图惰性缓存及事件推送桥 |
+| [project-architecture.ts](../../packages/workbench-ui/src/adapter/project-architecture.ts) | `projectCatalogToAdopted`、`projectFileGraphToObserved`、`buildArchitectureWorkScope`（Overlay/碰撞）与语义链 DTO |
+| [project-tasks.ts](../../packages/workbench-ui/src/adapter/project-tasks.ts) & [archived-sessions.ts](../../packages/workbench-ui/src/adapter/archived-sessions.ts) & [archived-session-read.ts](../../packages/workbench-ui/src/adapter/archived-session-read.ts) & [routes-executions.ts](../../packages/workbench-ui/src/adapter/routes-executions.ts) | Epic 阶段/任务态转换、同 fd `fstat` 安全读（JSONL/meta）与 DSH `0.2.3` `.segments/sessions.sqlite` 只读回退、`lines/archived` 诚实分页 |
+| [routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts) & [routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts) & [skill-candidates.ts](../../packages/workbench-ui/src/adapter/skill-candidates.ts) | 架构查询/深化、`decisions/answer` 批准、`skill_candidate` 派生及 fd 锚定写入 `.workbench/skills/` |
+| [run-step-store.ts](../../packages/workbench-ui/src/adapter/run-step-store.ts) & [arch-layout.ts](../../packages/workbench-ui/src/web/maps/arch-layout.ts) | `(workspaceRoot, runId)` 步骤存储（500 步裁剪）与 D10 布局缓存（240px 键、40 项） |
+| [sse.ts](../../packages/workbench-ui/src/sse.ts) & [security.ts](../../packages/workbench-ui/src/security.ts) | `WorkbenchChangeFeed` 游标重放/背压控制与 Loopback/PeerScope/Token 安全护栏 |
+| [trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts) | `exportEpicEvalBundle` 全链路 Eval 导出（`EpicEvalBundle` / 3 类 `EvalSkillCandidate`） |
 
 ### 当前真实边界与下一步演进
 
-- **已落地边界**（单元测试 **59/59** + 真实 `dsh@0.2.3-alpha.4` Host Web E2E 通过）：
-  - 已在架构与决策投影中接入活跃 Worktree Overlay（`1 Base + N Overlays`）、导出符号碰撞告警（Track 1）及 D10 观测边模块聚合/自适应布局；
-  - 已在 Decide / Done 链路打通 `skill_candidate` 审批写盘 `.workbench/skills/<slug>.md`，完成 UI Polish（Settings 单位、注记身份、`/workbench/favicon.ico`）与 `2560×1440` E2E 审计矩阵；
-  - 已通过 `archived-session-read.ts` 完成同 fd `fstat` 边界安全读取（Phase 5A P0-3），并兼容 DSH `0.2.3` `.segments/sessions.sqlite`（`sessions` + `cold_segments`）只读归档会话回退与跨站 `403` 纯文本 `'forbidden'` 响应。
-- **下一步优化方向**（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md)）：
-  - `routes-executions.ts` 按工作区数据修订复用 session 索引，减少列表与详情重复投影；
-  - 补齐 React 前端组件 jsdom / 真 Host 接线自动化回归测试，并与 `../.eval-bench` 完成真实模型 Eval-to-Skill 闭环。
+- **已验证基线**：最新 Node 24 Vitest 全仓实测中本包 **59/59** 单测通过（静态渲染 + 投影 + 布局/安全逻辑）+ 共享 **3/3** 真实 `dsh@0.2.3-alpha.4` Host CLI E2E 通过（覆盖插件 Bundle、`/workbench/`、SSE `ready`、Token/403 边界），并已完成 `2560×1440` **人工 Chrome 审计矩阵与部分 UI Polish 修复**。
+- **当下真实边界**：
+  - Worktree Overlay/碰撞的后端 DTO、路由与 Goals/TaskMap 冲突卡已接通，但 **Arch Web 画布上的 Overlay/碰撞可视化仍未完成**，`catalogIncomplete` 等缺口字段亦未全面渲染；
+  - 归档 JSONL/meta 为同 fd `fstat` 边界安全读，DSH `0.2.3` `.segments/sessions.sqlite` 为软链预检 + 只读打开（尚未达到同 fd 锚定强度）；
+  - 目前以纯后台渲染与协议 E2E 为主，浏览器交互层面（2560×1440 几何、键盘、悬停、SSE 断流）尚缺长期自动化矩阵；且所有页面完全围绕软件交付（Build）构建，尚无 Explore 假设树或跨领域证据对比视图；
+  - 当前尚未声明 `dsh.client` 或接入 DSH Shell Slot，仍作为独立 `/workbench/` SPA 运行。
+- **尚未开启的工程债与缺口（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 第一部分）**：
+  - **Phase 5A P1**：`routes-executions.ts` 按工作区数据修订复用归档会话/投影索引，减少 `lines/list` / `lines/read` / `lines/archived` 重复构造；
+  - **测试与评测缺口**：补齐 React 前端组件 jsdom / 真实浏览器交互自动化回归；待配置 `DEEPSEEK_API_KEY` 后跑出仓外 `../.eval-bench --runner dsh` 留出集真实模型 A/B 分数与 Eval-to-Skill 收敛收益。
+- **思考中的演进草案（未冻结、未立项，见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 第二部分）**：
+  - 任务进行中运行时监控（Runtime Monitors）、通用 `Coordinate / AnchorProvider` 与五态认识论记忆展示、Explore × Build 双模式面板均处于讨论与权衡阶段，优先级与是否新增交互形态尚未冻结。

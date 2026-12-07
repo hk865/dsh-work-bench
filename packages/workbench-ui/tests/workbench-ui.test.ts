@@ -484,11 +484,13 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
       topic: 'engine 契约稳定',
       conclusion: 'computeScore(x: number): number 对外稳定。',
       basisPaths: ['src/core/engine.ts'],
+      basisPolicy: 'export-contract',
       trustState: 'verified',
+      actorRole: 'scribe',
       updatedBy: 'scribe',
       body: '记录签名指纹基准。',
     });
-    await workbenchGraph.verifyNote(repoDir, 'arch-engine-note', { updatedBy: 'scribe' }).catch(() => undefined);
+    await workbenchGraph.verifyNote(repoDir, 'arch-engine-note', { actorRole: 'scribe', updatedBy: 'scribe' }).catch(() => undefined);
     // 再次仅修改函数体（不改签名），验证 implOnlyBasisNotes 不会生成任何 note-stale 待决卡。
     await writeFile(
       path.join(repoDir, 'src/core/engine.ts'),
@@ -528,6 +530,202 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     });
     expect(ansRes.status).toBe('committed');
     expect(rolesEpic.getEpic(draftEpic.id)?.status).toBe('active');
+
+    // note_review verify_note 缺少/不匹配 NoteHead pin 必须返回 invalid_revision；expectedWriteRev 与 pin 冲突返回 conflicting_revision；
+    // 卡签发后真实 basis 漂移时，拿旧卡原样提交必须返回 conflict 且不得消卡；刷新队列拿新快照后提交才消卡。
+    const missingRevVerifyAns = await callWrite('decisions/answer', {
+      source: { kind: 'note_review', key: 'note-review:engine-contract-note' },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '缺少修订号测试',
+    });
+    expect(missingRevVerifyAns.status).toBe('rejected');
+    expect(missingRevVerifyAns.code).toBe('invalid_revision');
+
+    const noPinVerifyAns = await callWrite('decisions/answer', {
+      source: { kind: 'note_review', key: 'note-review:engine-contract-note', expectedWriteRev: 999 },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '无 NoteHead pin 测试',
+    });
+    expect(noPinVerifyAns.status).toBe('rejected');
+    expect(noPinVerifyAns.code).toBe('invalid_revision');
+
+    // 触发一次破坏性签名变更并获取复核卡（带 NoteHead pin + expectedBlobSha + observedBasisHashes）
+    await writeFile(
+      path.join(repoDir, 'src/core/engine.ts'),
+      'export function computeScore(x: number, bonus = 1): number {\n  return x + bonus;\n}\n',
+      'utf8',
+    );
+    const staleQueueBefore = await callPost<{
+      waitingAnswer: Array<{
+        cardKey: string;
+        source: {
+          kind: string;
+          key: string;
+          expectedBlobSha?: string;
+          observedBasisHashes?: Record<string, string>;
+          reviewToken?: string;
+          pins?: Array<{ ref: { aggregateType: string; projectId?: string; noteId?: string }; revision?: number }>;
+        };
+      }>;
+    }>('decisions/queue', {});
+    const staleCard = staleQueueBefore.value!.waitingAnswer.find((c) => c.cardKey === 'note-stale:engine-contract-note');
+    expect(staleCard).toBeTruthy();
+    const cardRev = staleCard!.source.pins?.[0]?.revision;
+    expect(cardRev).toBeGreaterThanOrEqual(1);
+    expect(staleCard!.source.expectedBlobSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(staleCard!.source.observedBasisHashes?.['src/core/engine.ts']).toMatch(/^[0-9a-f]{40}$/);
+    expect(staleCard!.source.reviewToken).toMatch(/^[0-9a-f]{64}$/);
+
+    // 缺少 expectedBlobSha / observedBasisHashes / 伪造 reviewToken 均必须在路由层拒收（HTTP 400），不得调用 verifyNote
+    const missingBlobRes = await callWrite('decisions/answer', {
+      source: {
+        kind: staleCard!.source.kind,
+        key: staleCard!.source.key,
+        pins: staleCard!.source.pins,
+        observedBasisHashes: staleCard!.source.observedBasisHashes,
+        reviewToken: staleCard!.source.reviewToken,
+      },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '缺少 expectedBlobSha',
+    });
+    expect(missingBlobRes.status).toBe('rejected');
+    expect(missingBlobRes.code).toBe('missing_snapshot_binding');
+
+    const missingBasisRes = await callWrite('decisions/answer', {
+      source: {
+        kind: staleCard!.source.kind,
+        key: staleCard!.source.key,
+        pins: staleCard!.source.pins,
+        expectedBlobSha: staleCard!.source.expectedBlobSha,
+        reviewToken: staleCard!.source.reviewToken,
+      },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '缺少 observedBasisHashes',
+    });
+    expect(missingBasisRes.status).toBe('rejected');
+    expect(missingBasisRes.code).toBe('missing_snapshot_binding');
+
+    const missingTokenRes = await callWrite('decisions/answer', {
+      source: {
+        kind: staleCard!.source.kind,
+        key: staleCard!.source.key,
+        pins: staleCard!.source.pins,
+        expectedBlobSha: staleCard!.source.expectedBlobSha,
+        observedBasisHashes: staleCard!.source.observedBasisHashes,
+      },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '缺少 reviewToken',
+    });
+    expect(missingTokenRes.status).toBe('rejected');
+    expect(missingTokenRes.code).toBe('invalid_snapshot_token');
+
+    const forgedTokenRes = await callWrite('decisions/answer', {
+      source: {
+        ...staleCard!.source,
+        reviewToken: '0'.repeat(64),
+      },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '伪造 reviewToken',
+    });
+    expect(forgedTokenRes.status).toBe('rejected');
+    expect(forgedTokenRes.code).toBe('invalid_snapshot_token');
+
+    // 伪造其他 noteId 的 NoteHead pin 必须返回 invalid_revision
+    const mismatchedPinRes = await callWrite('decisions/answer', {
+      source: {
+        ...staleCard!.source,
+        pins: [{ ref: { aggregateType: 'NoteHead', projectId: staleCard!.source.pins![0]!.ref.projectId, noteId: 'wrong-note' }, revision: cardRev }],
+      },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '错误 NoteHead pin',
+    });
+    expect(mismatchedPinRes.status).toBe('rejected');
+    expect(mismatchedPinRes.code).toBe('invalid_revision');
+
+    // expectedWriteRev 与 NoteHead pin 不一致必须返回 conflicting_revision
+    const conflictingVerifyAns = await callWrite('decisions/answer', {
+      source: {
+        ...staleCard!.source,
+        expectedWriteRev: (cardRev ?? 1) + 1,
+      },
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '修订号自相矛盾',
+    });
+    expect(conflictingVerifyAns.status).toBe('rejected');
+    expect(conflictingVerifyAns.code).toBe('conflicting_revision');
+
+    // 签发卡后 basis 文件再度发生真实漂移：原样提交 staleCard.source 必须被 observedBasisHashes 拦截为 conflict 且保持卡待决
+    await writeFile(
+      path.join(repoDir, 'src/core/engine.ts'),
+      'export function computeScore(x: number, bonus = 2): number {\n  return x + bonus;\n}\n',
+      'utf8',
+    );
+    const staleBasisDriftAns = await callWrite('decisions/answer', {
+      source: staleCard!.source,
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '拿过期依据快照审批',
+    });
+    expect(staleBasisDriftAns.status).toBe('rejected');
+    expect(staleBasisDriftAns.code).toBe('conflict');
+    const staleSource = staleCard!.source;
+    const staleQueueStillThere = await callPost<{
+      waitingAnswer: Array<{ cardKey: string; source: typeof staleSource }>;
+    }>('decisions/queue', {});
+    const refreshedCard = staleQueueStillThere.value!.waitingAnswer.find((c) => c.cardKey === 'note-stale:engine-contract-note');
+    expect(refreshedCard).toBeTruthy();
+
+    const goodVerifyAns = await callWrite('decisions/answer', {
+      source: refreshedCard!.source,
+      selection: { kind: 'option', optionId: 'verify_note' },
+      text: '人工核验通过',
+    });
+    expect(goodVerifyAns.status).toBe('committed');
+    const staleQueueAfterOk = await callPost<{ waitingAnswer: Array<{ cardKey: string }> }>('decisions/queue', {});
+    expect(staleQueueAfterOk.value!.waitingAnswer.some((c) => c.cardKey === 'note-stale:engine-contract-note')).toBe(false);
+
+    // 恢复 clean 并验证 EdgeAnchorV1 投影不伪造 interface / file 可点击路径
+    const { projectSemanticLinkToDto } = await import('../src/adapter/project-architecture.js');
+    const edgeDto = projectSemanticLinkToDto({
+      noteId: 'edge-proj-check',
+      kind: 'link',
+      relation: 'depends',
+      topic: 'Edge Link',
+      conclusion: 'edge',
+      trustState: 'observed',
+      basisFiles: [],
+      from: {
+        anchor: {
+          kind: 'edge',
+          source: 'formal',
+          from: { kind: 'module', moduleId: 'core' },
+          to: { kind: 'module', moduleId: 'core' },
+          key: 'self',
+        },
+        moduleId: 'core',
+        anchorStatus: 'live',
+      },
+      to: {
+        anchor: {
+          kind: 'edge',
+          source: 'dynamic',
+          from: { kind: 'module', moduleId: 'core' },
+          to: { kind: 'module', moduleId: 'core' },
+          key: 'dyn',
+        },
+        moduleId: null,
+        anchorStatus: 'live',
+      },
+      via: null,
+      key: null,
+      evidence: [],
+      verification: { status: 'verified', checkedCount: 0 },
+      currentEligible: true,
+    });
+    expect(edgeDto.from.anchor.kind).toBe('module');
+    expect(edgeDto.from.anchorStatus).toBe('retired');
+    expect(edgeDto.to.anchor.kind).toBe('project');
+    expect(edgeDto.to.anchorStatus).toBe('retired');
+    expect(edgeDto.to.request).toBeNull();
 
     // Lines + Track + Verification + Files + Settings
     const lines = await callPost<{ rows: Array<{ key: { sessionId: string } }> }>('lines/list', {});

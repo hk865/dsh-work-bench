@@ -9,7 +9,7 @@ import type {
 /** Endpoint identity (N1, C13): identity comes from the stored raw request, not from whether resolution succeeded. */
 export type SemanticEndV1 = {
   anchor: NoteAnchorV1;                         // the stored anchor (a file anchor carries the L14 symbol locator)
-  request: LinkEndRequestV1;                    // the raw request; identity is computed from this
+  request: LinkEndRequestV1 | null;             // the raw request; null when an unowned edge end has no navigable module/file target
   moduleId: string | null;                      // the module the current directory attributes it to
   unresolved: 'ambiguous' | 'not_owned' | null; // the reason when moduleId is null
   anchorStatus: 'live' | 'retired';             // this anchor slot's own status, from the slot's check

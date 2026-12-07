@@ -91,6 +91,10 @@ import type { WorkbenchSqlStore } from './schema.js';
 
 import * as helpers from './note-helpers.js';
 import {
+  captureWorkspaceSnapshotWindow,
+  persistObservedFileGraphSnapshot,
+} from './knowledge-store-ops.js';
+import {
   BASIS_PENDING_REASONS, CURRENT_CODEC_REV, KNOWLEDGE_DENIED_PREFIXES, MAX_KNOWLEDGE_FILE_BYTES, MAX_OUTPUT_BYTES, VERIFY_REASON_PRIORITY,
   type ArchiveNoteResult, type BootstrapArchitectureOptions, type BootstrapArchitectureResult, type CompareArchitectureResult,
   type DeepenArchitectureOptions, type DeepenArchitectureResult, type ExistingKnowledgeRow, type GraphFindHit, type GraphFindResult,
@@ -122,9 +126,24 @@ export async function runBootstrapArchitecture(
     signal?: AbortSignal,
   ): Promise<BootstrapArchitectureResult> {
     const realRoot = await realpath(resolve(workspaceRoot));
-    const graphRes = await host.getCodeAnalysis().captureFileGraph(realRoot, {}, signal);
+    const repoKey = repoKeyFor(realRoot);
+    const beforeWindow = await captureWorkspaceSnapshotWindow(host, realRoot, {
+      repoKey,
+      allocateTicket: true,
+      signal,
+    });
+    const graphRes = await host.getCodeAnalysis().captureFileGraph(realRoot, { freshnessMode: 'strict' }, signal);
     if (graphRes.status !== 'ready') {
       throw new Error(`captureFileGraph failed: ${graphRes.reason}`);
+    }
+    if (beforeWindow.valid) {
+      const afterWindow = await captureWorkspaceSnapshotWindow(host, realRoot, { signal });
+      await persistObservedFileGraphSnapshot(host, realRoot, repoKey, graphRes.value, {
+        beforeWindow,
+        afterWindow,
+        captureMode: 'fresh',
+        signal,
+      });
     }
 
     const sourceNodes = graphRes.value.nodes.filter(
@@ -302,10 +321,24 @@ export async function runDeepenArchitecture(
       throw new Error('architecture catalog unavailable for deepenArchitecture');
     }
 
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const beforeWindow = await captureWorkspaceSnapshotWindow(host, realRoot, {
+      repoKey,
+      allocateTicket: true,
+    });
     const analysis = host.getCodeAnalysis();
-    const graphRes = await analysis.captureFileGraph(workspaceRoot);
+    const graphRes = await analysis.captureFileGraph(realRoot, { freshnessMode: 'strict' });
     if (graphRes.status !== 'ready') {
       throw new Error(`captureFileGraph failed: ${graphRes.reason}`);
+    }
+    if (beforeWindow.valid) {
+      const afterWindow = await captureWorkspaceSnapshotWindow(host, realRoot);
+      await persistObservedFileGraphSnapshot(host, realRoot, repoKey, graphRes.value, {
+        beforeWindow,
+        afterWindow,
+        captureMode: 'fresh',
+      });
     }
 
     const sourceFiles = graphRes.value.nodes

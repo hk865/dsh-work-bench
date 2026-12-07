@@ -157,7 +157,9 @@ describe('workbench-graph freshness, caching & query hardening (Points A/B/C/D)'
       topic: 'Calc contract',
       conclusion: 'add(a, b) returns sum',
       basisPaths: ['src/core/calc.ts'],
+      basisPolicy: 'export-contract',
       trustState: 'verified',
+      actorRole: 'scribe',
       body: 'Details.',
     });
     expect(rec.status).toBe('recorded');
@@ -346,6 +348,7 @@ describe('workbench-graph freshness, caching & query hardening (Points A/B/C/D)'
       conclusion: 'Tracks calc.ts',
       basisPaths: ['src/core/calc.ts'],
       trustState: 'verified',
+      actorRole: 'scribe',
       body: 'Body',
     });
     await svc.reconcile(repo, { trigger: 'manual' });
@@ -702,7 +705,9 @@ describe('workbench-graph freshness, caching & query hardening (Points A/B/C/D)'
       topic: 'Dual basis note',
       conclusion: 'Tracks calc and helper',
       basisPaths: ['src/core/calc.ts', 'src/core/helper.ts'],
+      basisPolicy: 'export-contract',
       trustState: 'verified',
+      actorRole: 'scribe',
       body: 'Original note body.',
     });
     await svc.reconcile(repo, { trigger: 'manual' });
@@ -1545,10 +1550,15 @@ describe('workbench-graph freshness, caching & query hardening (Points A/B/C/D)'
     const d1 = await svc.look(repo, 'module:auth', { depth: 1, freshnessMode: 'hybrid' });
     expect(d1.status).toBe('ready');
     expect(d1.data['totalLinkedNotes']).toBe(47); // n01+n02+n03+n10+n12+n15+n16 + 40 bulk notes
-    expect((d1.data['linkedNotes'] as unknown[]).length).toBe(36);
-    expect(d1.summary).toContain('### Decisions & External Docs');
-    expect(d1.summary).toContain('### Dynamic Flows & Links');
-    expect(d1.summary).toContain('### Notes & Pitfalls');
+    const pageIds = d1.data['pageNoteIds'] as string[];
+    const linked = d1.data['linkedNotes'] as Array<{ noteId: string }>;
+    expect(pageIds.length).toBeGreaterThan(10);
+    expect(linked.length).toBeGreaterThan(10);
+    expect(linked.every(card => pageIds.includes(card.noteId))).toBe(true);
+    expect(d1.summary).toContain('### 概览');
+    expect(d1.summary).toContain('### 设计取舍');
+    expect(d1.summary).toContain('### 约定与行为');
+    expect(d1.summary).toContain('### 相关说明');
     expect(symSpy).not.toHaveBeenCalled();
     expect(fgSpy).not.toHaveBeenCalled();
     expect(sigSpy).not.toHaveBeenCalled();

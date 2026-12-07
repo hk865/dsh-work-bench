@@ -86,10 +86,29 @@ export type NoteKindV1 = (typeof NOTE_KINDS)[number];
 /** 语义笔记轻量可信状态：`observed` 表示一线即时记录尚未复核，`verified` 表示已核实对齐。 */
 export type NoteTrustState = 'observed' | 'verified';
 
-export type NoteAnchorV1 =
+/** 节点级知识锚点（模块 / 模块接口 / 工作区相对文件）。 */
+export type NodeAnchorV1 =
   | { kind: 'module'; moduleId: string }
   | { kind: 'interface'; moduleId: string; interfaceId: string }
   | { kind: 'file'; path: string };
+
+/** 边级知识锚点：严格区分正式架构依赖边、静态导入边与动态桥接边，禁止嵌套 edge 锚点。 */
+export type EdgeAnchorV1 =
+  | { kind: 'edge'; source: 'formal'; from: NodeAnchorV1; to: NodeAnchorV1; key: string }
+  | { kind: 'edge'; source: 'import'; from: { kind: 'file'; path: string }; to: { kind: 'file'; path: string } }
+  | { kind: 'edge'; source: 'dynamic'; from: NodeAnchorV1; to: NodeAnchorV1; key: string };
+
+/** 笔记锚点联合类型（节点锚点或边锚点）。 */
+export type NoteAnchorV1 = NodeAnchorV1 | EdgeAnchorV1;
+
+/** 依据变更判定策略：`content` 为任意字节变动即标脏（默认）；`export-contract` 仅在导出签名变动时标脏。 */
+export type NoteBasisPolicy = 'content' | 'export-contract';
+
+/** `flow` 笔记的结构化执行步骤，按有序边串联并可附带步骤说明。 */
+export interface NoteFlowStepV1 {
+  via: EdgeAnchorV1;
+  label?: string;
+}
 
 export interface NoteHeaderV1 {
   anchor: NoteAnchorV1;
@@ -106,6 +125,14 @@ export interface NoteHeaderV1 {
   updatedAt?: string;
   /** 当新 ADR 决策替代旧决策时指向被替代的 noteId。 */
   supersedes?: string;
+  /** 可信核验者角色（如 `scribe` / `human`），仅由核验或可信维护链路写入。 */
+  verifiedBy?: string;
+  /** 可选模块文档章节排序权重（非负安全整数）。 */
+  docOrder?: number;
+  /** 可选依据漂移策略（省略等同 `'content'`）。 */
+  basisPolicy?: NoteBasisPolicy;
+  /** 可选结构化流程步骤（仅 `kind === 'flow'` 允许）。 */
+  steps?: ReadonlyArray<NoteFlowStepV1>;
   /** 核验或写入时随 Git 提交的 basisFiles 指纹基准，保障跨 worktree/重建索引时不丢失漂移检测。 */
   basisHashes?: Readonly<Record<string, string>>;
   /** 核验或写入时捕获的依据文件公开导出声明指纹基准（`path -> { symbolName: sig1:... }`），用于免疫纯注释/实现体内部改动误报。 */
@@ -159,11 +186,12 @@ export function withinLocalKnowledgeDirectory(relPath: string): boolean {
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SHA_HEX_PATTERN = /^[a-f0-9]{40,64}$/;
 
-/** 统一校验安全的 noteId 片段（写入入口与解码器共用）。 */
+/** 统一校验安全的 noteId 片段（写入入口与解码器共用，拒绝孤立 UTF-16 代理码元）。 */
 export function isSafeNoteIdSegment(segment: string): boolean {
   return (
     typeof segment === 'string'
     && segment.length > 0
+    && segment.isWellFormed()
     && segment !== '.'
     && segment !== '..'
     && !segment.includes('/')
@@ -182,7 +210,7 @@ export function isValidIsoTimestamp(value: string): boolean {
  * Validate a relative path for `.workbench/` catalog entries (module paths, basisFiles, notes).
  */
 export function isSafeCatalogPath(raw: string): boolean {
-  if (typeof raw !== 'string' || raw.length === 0) return false;
+  if (typeof raw !== 'string' || raw.length === 0 || !raw.isWellFormed()) return false;
   if (raw.includes('\0') || raw.includes('\\') || raw.includes(':')) return false;
   if (raw.startsWith('/')) return false;
   if (raw === '.') return true;
@@ -422,21 +450,33 @@ export function decodeModuleFile(relPath: string, bytes: Uint8Array): ModuleFile
   };
 }
 
-export function parseAnchorString(raw: string): NoteAnchorV1 | null {
+/** 校验边锚点的 `key` 为非空、无控制字符/首尾空白且格式良构的稳定标识符（允许单行可打印内部空格，编码时经 encodeURIComponent 保护）。 */
+export function isSafeEdgeKey(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value.length > 0
+    && value === value.trim()
+    && value.isWellFormed()
+    && !/[\x00-\x1f\x7f]/.test(value)
+  );
+}
+
+function parseNodeAnchorString(raw: string): NodeAnchorV1 | null {
   const trimmed = raw.trim();
+  if (!trimmed.isWellFormed()) return null;
   if (trimmed.startsWith('module:')) {
     const moduleId = trimmed.slice('module:'.length).trim();
-    return moduleId.length > 0 ? { kind: 'module', moduleId } : null;
+    return moduleId.length > 0 && moduleId.isWellFormed() ? { kind: 'module', moduleId } : null;
   }
   if (trimmed.startsWith('interface:')) {
     const rest = trimmed.slice('interface:'.length).trim();
     const slash = rest.indexOf('/');
     if (slash <= 0 || slash === rest.length - 1) return null;
-    return {
-      kind: 'interface',
-      moduleId: rest.slice(0, slash),
-      interfaceId: rest.slice(slash + 1),
-    };
+    const moduleId = rest.slice(0, slash);
+    const interfaceId = rest.slice(slash + 1);
+    return moduleId.isWellFormed() && interfaceId.isWellFormed()
+      ? { kind: 'interface', moduleId, interfaceId }
+      : null;
   }
   if (trimmed.startsWith('file:')) {
     const path = trimmed.slice('file:'.length).trim();
@@ -445,6 +485,66 @@ export function parseAnchorString(raw: string): NoteAnchorV1 | null {
   return null;
 }
 
+/** 解析节点或边锚点字符串；边锚点各段经 `encodeURIComponent` 编码以无歧义还原特殊字符，并拒绝嵌套 edge。 */
+export function parseAnchorString(raw: string): NoteAnchorV1 | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('edge:')) {
+    return parseNodeAnchorString(trimmed);
+  }
+  const rest = trimmed.slice('edge:'.length);
+  const colonIdx = rest.indexOf(':');
+  if (colonIdx <= 0) return null;
+  const source = rest.slice(0, colonIdx);
+  const body = rest.slice(colonIdx + 1);
+  if (!body) return null;
+
+  if (source === 'import') {
+    if (body.includes('#')) return null;
+    const arrowParts = body.split('->');
+    if (arrowParts.length !== 2 || !arrowParts[0] || !arrowParts[1]) return null;
+    let fromRaw: string;
+    let toRaw: string;
+    try {
+      fromRaw = decodeURIComponent(arrowParts[0]);
+      toRaw = decodeURIComponent(arrowParts[1]);
+    } catch {
+      return null;
+    }
+    const from = parseNodeAnchorString(fromRaw);
+    const to = parseNodeAnchorString(toRaw);
+    if (!from || !to || from.kind !== 'file' || to.kind !== 'file') return null;
+    return { kind: 'edge', source: 'import', from, to };
+  }
+
+  if (source === 'formal' || source === 'dynamic') {
+    const hashParts = body.split('#');
+    if (hashParts.length !== 2 || !hashParts[0] || !hashParts[1]) return null;
+    const arrowParts = hashParts[0].split('->');
+    if (arrowParts.length !== 2 || !arrowParts[0] || !arrowParts[1]) return null;
+    // 禁止未编码原始空白出现在持久化字符串段中（含空格的 key 必须由 encodeURIComponent 编码为 %20）。
+    if (/\s/.test(arrowParts[0]) || /\s/.test(arrowParts[1]) || /\s/.test(hashParts[1])) {
+      return null;
+    }
+    let fromRaw: string;
+    let toRaw: string;
+    let key: string;
+    try {
+      fromRaw = decodeURIComponent(arrowParts[0]);
+      toRaw = decodeURIComponent(arrowParts[1]);
+      key = decodeURIComponent(hashParts[1]);
+    } catch {
+      return null;
+    }
+    const from = parseNodeAnchorString(fromRaw);
+    const to = parseNodeAnchorString(toRaw);
+    if (!from || !to || !isSafeEdgeKey(key)) return null;
+    return { kind: 'edge', source, from, to, key };
+  }
+
+  return null;
+}
+
+/** 格式化节点或边锚点为无歧义规范字符串。 */
 export function formatAnchorString(anchor: NoteAnchorV1): string {
   switch (anchor.kind) {
     case 'module':
@@ -453,19 +553,34 @@ export function formatAnchorString(anchor: NoteAnchorV1): string {
       return `interface:${anchor.moduleId}/${anchor.interfaceId}`;
     case 'file':
       return `file:${anchor.path}`;
+    case 'edge': {
+      const encFrom = encodeURIComponent(formatAnchorString(anchor.from));
+      const encTo = encodeURIComponent(formatAnchorString(anchor.to));
+      if (anchor.source === 'import') {
+        return `edge:import:${encFrom}->${encTo}`;
+      }
+      return `edge:${anchor.source}:${encFrom}->${encTo}#${encodeURIComponent(anchor.key)}`;
+    }
   }
 }
 
-function decodeNoteAnchor(value: unknown): NoteAnchorV1 | null {
+function decodeNodeAnchor(value: unknown): NodeAnchorV1 | null {
   if (!isRecord(value)) return null;
-  if (value['kind'] === 'module' && keysAre(value, ['kind', 'moduleId']) && isNonEmptyString(value['moduleId'])) {
+  if (
+    value['kind'] === 'module'
+    && keysAre(value, ['kind', 'moduleId'])
+    && isNonEmptyString(value['moduleId'])
+    && value['moduleId'].isWellFormed()
+  ) {
     return { kind: 'module', moduleId: value['moduleId'] };
   }
   if (
     value['kind'] === 'interface'
     && keysAre(value, ['kind', 'moduleId', 'interfaceId'])
     && isNonEmptyString(value['moduleId'])
+    && value['moduleId'].isWellFormed()
     && isNonEmptyString(value['interfaceId'])
+    && value['interfaceId'].isWellFormed()
   ) {
     return { kind: 'interface', moduleId: value['moduleId'], interfaceId: value['interfaceId'] };
   }
@@ -475,7 +590,78 @@ function decodeNoteAnchor(value: unknown): NoteAnchorV1 | null {
     && typeof value['path'] === 'string'
     && isSafeCatalogPath(value['path'])
   ) {
-    return { kind: 'file', path: value['path'] };
+    return { kind: 'file', path: normalizeDeclaredPath(value['path']) };
+  }
+  return null;
+}
+
+/** 统一解析并校验 `flow.steps`（供解码器、服务写入口与工具层共用，校验非空、键集合、类型与邻接连续性）。 */
+export function normalizeAndValidateFlowSteps(
+  rawSteps: unknown,
+  opts: { allowStringVia?: boolean; strictJsonKeys?: boolean } = {},
+): { ok: true; steps: NoteFlowStepV1[] } | { ok: false; reason: string } {
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+    return { ok: false, reason: 'steps must be a non-empty array' };
+  }
+  const decodedSteps: NoteFlowStepV1[] = [];
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const item = rawSteps[i];
+    if (!isRecord(item) || !keysAre(item, ['via'], ['label'])) {
+      return { ok: false, reason: `invalid step at index ${i}` };
+    }
+    const rawVia = item['via'];
+    const via =
+      opts.allowStringVia && typeof rawVia === 'string'
+        ? parseAnchorString(rawVia)
+        : decodeNoteAnchor(rawVia);
+    if (!via || via.kind !== 'edge') {
+      return { ok: false, reason: `step[${i}].via must be a valid edge anchor` };
+    }
+    let label: string | undefined;
+    const hasLabel = opts.strictJsonKeys
+      ? Object.hasOwn(item, 'label')
+      : Object.hasOwn(item, 'label') && item['label'] !== undefined;
+    if (hasLabel) {
+      if (!isNonEmptyString(item['label'])) {
+        return { ok: false, reason: `step[${i}].label must be a non-empty string` };
+      }
+      label = item['label'];
+    }
+    if (i > 0) {
+      const prevTo = formatAnchorString(decodedSteps[i - 1]!.via.to);
+      const curFrom = formatAnchorString(via.from);
+      if (prevTo !== curFrom) {
+        return {
+          ok: false,
+          reason: `step[${i - 1}].via.to (${prevTo}) must match step[${i}].via.from (${curFrom})`,
+        };
+      }
+    }
+    decodedSteps.push({ via, ...(label !== undefined ? { label } : {}) });
+  }
+  return { ok: true, steps: decodedSteps };
+}
+
+/** 结构化校验并解码节点或边锚点对象（禁止嵌套 edge）。 */
+export function decodeNoteAnchor(value: unknown): NoteAnchorV1 | null {
+  if (!isRecord(value)) return null;
+  if (value['kind'] !== 'edge') {
+    return decodeNodeAnchor(value);
+  }
+  const source = value['source'];
+  if (source === 'import') {
+    if (!keysAre(value, ['kind', 'source', 'from', 'to'])) return null;
+    const from = decodeNodeAnchor(value['from']);
+    const to = decodeNodeAnchor(value['to']);
+    if (!from || !to || from.kind !== 'file' || to.kind !== 'file') return null;
+    return { kind: 'edge', source: 'import', from, to };
+  }
+  if (source === 'formal' || source === 'dynamic') {
+    if (!keysAre(value, ['kind', 'source', 'from', 'to', 'key'])) return null;
+    const from = decodeNodeAnchor(value['from']);
+    const to = decodeNodeAnchor(value['to']);
+    if (!from || !to || !isSafeEdgeKey(value['key'])) return null;
+    return { kind: 'edge', source, from, to, key: value['key'] };
   }
   return null;
 }
@@ -494,6 +680,15 @@ export function encodeNoteFile(note: NoteHeaderV1 & { body: string }): Uint8Arra
   if (note.updatedBy !== undefined) payload['updatedBy'] = note.updatedBy;
   if (note.updatedAt !== undefined) payload['updatedAt'] = note.updatedAt;
   if (note.supersedes !== undefined) payload['supersedes'] = note.supersedes;
+  if (note.verifiedBy !== undefined) payload['verifiedBy'] = note.verifiedBy;
+  if (note.docOrder !== undefined) payload['docOrder'] = note.docOrder;
+  if (note.basisPolicy !== undefined) payload['basisPolicy'] = note.basisPolicy;
+  if (note.steps !== undefined) {
+    payload['steps'] = note.steps.map(step => ({
+      via: step.via as unknown as JsonValue,
+      ...(step.label !== undefined ? { label: step.label } : {}),
+    }));
+  }
   if (note.basisHashes !== undefined) {
     const keys = Object.keys(note.basisHashes).sort(compareAscii);
     if (keys.length > 0) {
@@ -577,7 +772,18 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     || !keysAre(
       parsed,
       ['anchor', 'extraAnchors', 'kind', 'topic', 'conclusion', 'basisFiles'],
-      ['trustState', 'updatedBy', 'updatedAt', 'supersedes', 'basisHashes', 'basisSymbolDigests'],
+      [
+        'trustState',
+        'updatedBy',
+        'updatedAt',
+        'supersedes',
+        'verifiedBy',
+        'docOrder',
+        'basisPolicy',
+        'steps',
+        'basisHashes',
+        'basisSymbolDigests',
+      ],
     )
   ) {
     return `${relPath}: note header missing required keys or contains unknown keys`;
@@ -634,6 +840,43 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
       return `${relPath}: supersedes must be a safe noteId`;
     }
     supersedes = parsed['supersedes'];
+  }
+
+  let verifiedBy: string | undefined;
+  if (Object.hasOwn(parsed, 'verifiedBy')) {
+    if (!isNonEmptyString(parsed['verifiedBy'])) {
+      return `${relPath}: verifiedBy must be a non-empty string`;
+    }
+    verifiedBy = parsed['verifiedBy'];
+  }
+
+  let docOrder: number | undefined;
+  if (Object.hasOwn(parsed, 'docOrder')) {
+    const rawOrder = parsed['docOrder'];
+    if (typeof rawOrder !== 'number' || !Number.isSafeInteger(rawOrder) || rawOrder < 0) {
+      return `${relPath}: docOrder must be a non-negative safe integer`;
+    }
+    docOrder = rawOrder;
+  }
+
+  let basisPolicy: NoteBasisPolicy | undefined;
+  if (Object.hasOwn(parsed, 'basisPolicy')) {
+    if (parsed['basisPolicy'] !== 'content' && parsed['basisPolicy'] !== 'export-contract') {
+      return `${relPath}: basisPolicy must be "content" or "export-contract"`;
+    }
+    basisPolicy = parsed['basisPolicy'];
+  }
+
+  let steps: NoteFlowStepV1[] | undefined;
+  if (Object.hasOwn(parsed, 'steps')) {
+    if (kind !== 'flow') {
+      return `${relPath}: steps is only allowed when kind is "flow"`;
+    }
+    const validatedSteps = normalizeAndValidateFlowSteps(parsed['steps'], { strictJsonKeys: true });
+    if (!validatedSteps.ok) {
+      return `${relPath}: ${validatedSteps.reason}`;
+    }
+    steps = validatedSteps.steps;
   }
 
   let basisHashes: Record<string, string> | undefined;
@@ -697,6 +940,10 @@ export function decodeNoteFile(relPath: string, bytes: Uint8Array): NoteFileV1 |
     ...(updatedBy !== undefined ? { updatedBy } : {}),
     ...(updatedAt !== undefined ? { updatedAt } : {}),
     ...(supersedes !== undefined ? { supersedes } : {}),
+    ...(verifiedBy !== undefined ? { verifiedBy } : {}),
+    ...(docOrder !== undefined ? { docOrder } : {}),
+    ...(basisPolicy !== undefined ? { basisPolicy } : {}),
+    ...(steps !== undefined ? { steps } : {}),
     ...(basisHashes !== undefined ? { basisHashes } : {}),
     ...(basisSymbolDigests !== undefined ? { basisSymbolDigests } : {}),
     body,

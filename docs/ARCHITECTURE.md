@@ -1,6 +1,6 @@
 # `dsh-workbench` 架构设计与上游契约对齐
 
-> **基线状态**：`main`（`788e12c`：M1–M5、Tracks 1–4、UI Polish / D10 分层布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级全部合入；SQLite `schema v3` 严格 6 表，5 包 **247** 单测 + **3** 真实 Host CLI E2E 全通过）。
+> **基线状态**：基于 `main`（`788e12c`：M1–M5、Tracks 1–4、UI Polish / D10 分层布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级）并包含当前工作区未提交的「单一拓扑知识实体 + 4 类按需视图 + 读侧维护信号与权限封洞」升级加固；SQLite `schema v3` 严格 **6** 张逻辑表（`5` 张普通业务表 + `1` 张 FTS5 虚表，不含 FTS5 内部影子表）。
 >
 > **定位**：本文是整个项目的**唯一架构与技术细节白皮书**——统一沉淀 DSH/Superagent 宿主接入契约、SQLite 6 表 DDL 唯一真源，以及底层**核心工程巧思与技术选型**（双图跨包联动状态机见 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)，单包心智逻辑导读见 `docs/modules/*.md`，后续特性演进见 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)）。引用自 `../refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 的宿主接口均经过源码实查。
 
@@ -134,7 +134,7 @@ flowchart LR
 
 ---
 
-## 3. 共享 SQLite 扩展 Schema（`schema v3`，严格 6 张表，≤ 6 红线）
+## 3. 共享 SQLite 扩展 Schema（`schema v3`，严格 6 张逻辑表：5 张普通表 + 1 张 FTS5 虚表，不含 FTS5 内部影子表，≤ 6 红线）
 
 与 [packages/workbench-graph/src/schema.ts](../packages/workbench-graph/src/schema.ts) 保持 100% 一致。所有表全部遵循**「核心关系列 + JSON 扩展列」**原则，运行在 `<stateDir>/orchestrator.sqlite`（单测为 `:memory:`），开启 `WAL` 与 `FTS5 trigram`：
 
@@ -186,7 +186,7 @@ CREATE TABLE IF NOT EXISTS workbench_arch_snapshots (
   id TEXT PRIMARY KEY,
   repo_key TEXT NOT NULL,
   commit_oid TEXT NOT NULL,
-  kind TEXT NOT NULL,                           -- 'observed' | 'formal_diff' | 'duplicates'
+  kind TEXT NOT NULL,                           -- 'observed' | 'formal_diff' | 'duplicates' | 'file_graph' | 'file_graph_seq'
   summary_json TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -288,9 +288,9 @@ flowchart TB
 - **Worker 侧仅增量挂载 5 个扁平工具**（所有内部参数如 `workspaceRoot`、`freshnessMode`、`writeThrough` 均由可信闭包或插件配置注入，绝不暴露给模型参数 Schema）：
   1. `code_symbols`（M1）：查询单文件/前缀的符号、定义、引用、导入或调用关系；支持 `limit` 分页截断。
   2. `workspace_diff`（M1）：对比 Git 变更行数及重复代码候选。
-  3. `graph_look`（M2）：查看架构总览、指定模块职责/依赖或具体文件归属（不直读业务源码，但可结合 M1 结构信息）。
-  4. `graph_find`（M2）：基于模块元数据（优先走 SQLite）+ FTS5 trigram（短词触发词表混合降级检索）快速检索模块与知识笔记。
-  5. `note_record`（M2）：把架构结论或踩坑笔记原子写回 `.workbench/notes/`（自动生成稳定前缀 + 更新 `workbench_knowledge_files` 与 FTS5）。
+  3. `graph_look`（M2）：支持 `view = 'doc' | 'tree' | 'trace'`、`direction = 'downstream' | 'upstream'` 与 `cursor` 分页，查看架构总览、3 层模块文档、`file_graph` 零冷扫描邻域拓扑树或 `flow.steps` 独立轨迹。
+  4. `graph_find`（M2）：基于 `meta_json.anchors[]`、模块元数据与 FTS5 trigram（短词触发词表混合降级）按相关性 + 有效状态排位检索，支持 `format = 'md' | 'json'` 与安全 `supersedes` 同域折叠。
+  5. `note_record`（M2）：把节点/边锚定（含 `EdgeAnchorV1`、`docOrder`、`basisPolicy`、`steps`）笔记原子写回 `.workbench/notes/` 并带 CAS 更新索引；Worker 强制禁止写入 `verified` 或声明 `supersedes`，可信闭包 `actorRole` 锁定 `updatedBy`。
 - **独立角色 Preset 工具限制**：4 个独立预设（`order: 92–95`）每轮只开放 **6–10 个**必要工具（含渐进式披露 `skill` 工具），远低于 `15` 个红线。
 
 ### 4.3 核心工程巧思、底层技术选型与控制平面
@@ -305,7 +305,7 @@ flowchart TB
 2. **M2 Git 明文真源、受控探针、混合检索与体检阈值（`workbench-graph`）**：
    - **为什么 `.workbench/` 放 Git、SQLite 只做可重建索引**：规范 ASCII JSON 与“一笔记一文件”支持多人/多机分布式协作与未来 Git 原生三方合并（二进制 SQLite 不可合并）；支撑现行分支与 Worktree 并发版本管理（`line_ref`）；让知识改动与代码改动在 Commit / PR / Eval 轨迹中并排呈现归因。
    - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`GIT_OPTIONAL_LOCKS=0`）解析变更与重命名，并经 `probeGitIgnoredPaths`（`git check-ignore -z --stdin`）识别被 `.gitignore` 规则遮蔽的已注册 `basisFiles`；非 Git 仓库同步计算 `.workbench/` 元信息指纹与 `basisFingerprint`。
-   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维护 `requestedGen` / `appliedGen`、`baselineEpoch`、`observedRepairKeys`、唯一 `inFlight` 与串行 `probeInFlight`/`probePending`。`ensureFresh('hybrid')` 在无 pending 且无在途任务时 **0 磁盘 / 0 Git I/O**（为高频只读延迟主动放弃对绕过钩子改盘的瞬时强一致）；触发 `tools/result`（写入 `.workbench/` 或已注册 `basisFiles` / 目录前缀 / 工作区别名，Reviewer 入口最先跳过零读库并透传 `lineRef`）或 Worker `agent/status === 'idle'` 时探测合并，运行期间有新写入自动闭环补跑（连错上限 3 次），`close()` 同时等待 `inFlight` 与 `probeInFlight` 落定；`strict` 等在途结束后实盘重扫。`runLook(note)` 共用 `evaluateNoteBasisFreshness`（`computeBasisHashes(..., { onFileBytes })` 流式提取 `computeSymbolSignatureMapFromBytes`），存在偏差时仅同步 `markDirtyForObservation` 做去重只读信号修复，且 `module:` / `file:` 查询走 SQL 下推（`depth=1` 0 次 `codeAnalysis` 调用）。
+   - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维护 `requestedGen` / `appliedGen`、`baselineEpoch`、`observedRepairKeys`、唯一 `inFlight` 与串行 `probeInFlight`/`probePending`。`ensureFresh('hybrid')` 在无 pending 且无在途任务时 **0 磁盘 / 0 Git I/O**（为高频只读延迟主动放弃对绕过钩子改盘的瞬时强一致）；触发 `tools/result`（写入 `.workbench/` 或已注册 `basisFiles` / 目录前缀 / 工作区别名，Reviewer 入口最先跳过零读库并透传 `lineRef`）或 Worker `agent/status === 'idle'` 时探测合并，运行期间有新写入自动闭环补跑（连错上限 3 次），`close()` 同时等待 `inFlight` 与 `probeInFlight` 落定；`strict` 等在途结束后实盘重扫。`runLook(note)` 共用 `evaluateNoteBasisFreshness`（`computeBasisHashes(..., { onFileBytes })` 流式提取 `computeSymbolSignatureMapFromBytes`，且仅 `basisPolicy === 'export-contract'` 允许签名一致豁免纯实现改动），存在偏差时仅同步 `markDirtyForObservation` 做去重只读信号修复，且 `module:`/`doc`/`tree`/`trace`（`depth=1`）均保持 **0 次** `codeAnalysis` 调用（`Tree`/`Trace` 仅复用 `workbench_arch_snapshots` 的 `kind='file_graph'` 快照）。
    - **中英文混合召回与中文适配体检阈值**：`runFind` 对 `>= 3` 字符走 FTS5 `trigram` + 加权 `bm25(0, 0, anchor:4, topic:6, conclusion:2, body:1)`，对 `< 3` 字符短词走精确子串过滤，统一按 `matchTier > fieldTier > intraScore` 排序；P2 默认阈值已调优为**单条正文 `4096 B`（硬读取上限 `4 MiB`）、单模块 `12` 条 / `16384 B`、未复核 `observed` 草稿 `16` 条**（适配阶段收口 Scribe 批整理），且 `classifyFragmentedModule` 仅数归属于本模块的子目录（排除外部文档引用）防误拆。
    - **Reviewer 隔离与停机顺序**（`workbench-graph/src/index.ts`）：对 Reviewer 既不注册图工具也不注入上下文（`RoleContextProvider` 先于读取返回 `restricted`）；停机先摘监听与定时器、等 `scheduler.close()` 收敛再关库。
 

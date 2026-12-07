@@ -2,8 +2,12 @@
  * `@dsh-workbench/workbench-graph` 核心门面服务：
  * 持有 SQLite Store、Reconcile 调度器与上下文投影绑定，将各领域操作委托至专用子模块。
  */
-import { realpath } from 'node:fs/promises';
-import { basename, dirname, resolve, sep } from 'node:path';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { link, lstat, mkdir, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { CodeAnalysisService, type FreshnessMode } from '@dsh-workbench/code-analysis';
 import { parseStoredAnchor, type SnapshotAnchors, type WorkspaceAnchor } from './anchor.js';
 import { runBootstrapArchitecture, runDeepenArchitecture } from './architecture-bootstrap.js';
@@ -21,13 +25,16 @@ import { isTrackedKnowledgePath, probeGitStatusV2 } from './git-probe.js';
 import { loadSqlBuiltinSlicePage, sqlScopeRevision } from './projection-sql.js';
 import { inSqliteReadSnapshot } from './sqlite-hash.js';
 import {
+  captureWorkspaceSnapshotWindow,
   hasIndexedKnowledgeRows,
   listIndexedNotes as runListIndexedNotes,
+  listNotesByAnchors as runListNotesByAnchors,
   listNotesLinkedToFile as runListNotesLinkedToFile,
   listNotesLinkedToModule as runListNotesLinkedToModule,
   listRegisteredBasisFiles,
   listStaleRows as runListStaleRows,
   loadCatalogFromSqlCache as runLoadCatalogFromSqlCache,
+  persistObservedFileGraphSnapshot,
   resolveUniqueNoteLocation as runResolveUniqueNoteLocation,
   scanKnowledgeFiles as runScanKnowledgeFiles,
   upsertCleanKnowledgeRow as runUpsertCleanKnowledgeRow,
@@ -67,14 +74,14 @@ import type { KnowledgeDriftReport, KnowledgeLintOptions } from './doc-linter.js
 import type { WorkbenchSqlStore } from './schema.js';
 import type {
   ArchiveNoteResult, BootstrapArchitectureOptions, BootstrapArchitectureResult, CompareArchitectureResult,
-  DeepenArchitectureOptions, DeepenArchitectureResult, GraphFindResult, GraphLookResult, GraphServiceHost,
-  LoadedArchitectureCatalog, ObservedDraftEntry, OverlayCollisionItem, OverlayCollisionKind, OverlayCollisionReport,
-  ReconcileReport, ReconcileTrigger, RecordNoteInput, RecordNoteResult, ScribeInvalidationBatch,
-  ScribeInvalidationBatchOptions, ScribeInvalidationTrigger, SemanticFlowRecord,
-  SemanticLinkCheckResult, SemanticLinkRecord, SharedContractNoteInput, SharedContractNoteRecord,
-  SuspectLedgerReport, SuspectNoteEntry, SuspectNoteReason, SymbolSignatureDeltaItem,
-  VerifyNoteResult, VerifyState, WorkbenchGraphServiceOptions, WorktreeOverlayInput, WorktreeOverlayRecord,
-  WorktreeOverlaySymbolTouch,
+  DeepenArchitectureOptions, DeepenArchitectureResult, GraphFindFormat, GraphFindResult, GraphLookResult,
+  GraphLookView, GraphServiceHost, GraphTreeDirection, LoadedArchitectureCatalog, ObservedDraftEntry,
+  ObservedFileGraphSnapshot, OverlayCollisionItem, OverlayCollisionKind, OverlayCollisionReport, ReconcileReport,
+  ReconcileTrigger, RecordNoteInput, RecordNoteResult, ScribeInvalidationBatch, ScribeInvalidationBatchOptions,
+  ScribeInvalidationTrigger, SemanticFlowRecord, SemanticLinkCheckResult, SemanticLinkRecord,
+  SharedContractNoteInput, SharedContractNoteRecord, SuspectLedgerReport, SuspectNoteEntry, SuspectNoteReason,
+  SymbolSignatureDeltaItem, VerifyNoteOptions, VerifyNoteResult, VerifyState, WorkbenchGraphServiceOptions, WorktreeOverlayInput,
+  WorktreeOverlayRecord, WorktreeOverlaySymbolTouch,
 } from './service-types.js';
 
 export {
@@ -90,11 +97,15 @@ export {
   type CompareArchitectureResult,
   type DeepenArchitectureOptions,
   type DeepenArchitectureResult,
+  type EffectiveNoteStatus,
   type ExistingKnowledgeRow,
+  type GraphFindFormat,
   type GraphFindHit,
   type GraphFindResult,
   type GraphLookResult,
+  type GraphLookView,
   type GraphServiceHost,
+  type GraphTreeDirection,
   type IndexedNoteSummary,
   type KnowledgeFileRow,
   type KnowledgeScanCoverage,
@@ -102,6 +113,7 @@ export {
   type LoadedArchitectureCatalog,
   type NoteRoutingCard,
   type ObservedDraftEntry,
+  type ObservedFileGraphSnapshot,
   type OverlayCollisionItem,
   type OverlayCollisionKind,
   type OverlayCollisionReport,
@@ -126,6 +138,7 @@ export {
   type SuspectNoteEntry,
   type SuspectNoteReason,
   type SymbolSignatureDeltaItem,
+  type VerifyNoteOptions,
   type VerifyNoteResult,
   type VerifyReason,
   type VerifyState,
@@ -134,6 +147,324 @@ export {
   type WorktreeOverlayRecord,
   type WorktreeOverlaySymbolTouch,
 } from './service-types.js';
+
+const LOCK_LEASE_MS = 30_000;
+const LOCK_HEARTBEAT_MS = 5_000;
+const MAX_LOCK_FILE_BYTES = 1024;
+const LOCK_ACQUIRE_TIMEOUT_MS = 5_000;
+/** 同进程全局锁队列：确保同一进程内多个 WorkbenchGraphService 实例也按 FIFO 严格串行访问同一锁键。 */
+const processNoteLocks = new Map<string, Promise<void>>();
+
+const DIR_OPEN_FLAGS =
+  fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+
+function isProcessDead(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as { code?: unknown } | null)?.code === 'ESRCH';
+  }
+}
+
+
+/**
+ * 在宿主每 UID 隔离临时目录（`<tmpdir>/dsh-workbench-locks-<uid>/<repoKey>`）逐段以 `O_DIRECTORY|O_NOFOLLOW` 打开锁目录，
+ * 校验归属 UID 与非常规目录，使工作区可写进程无法替换/破坏父目录。
+ */
+async function ensureSafeLockDirHandle(realRoot: string): Promise<{ dirFh: FileHandle; dirPath: string; uid: number | undefined }> {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const hostTmpRoot = await realpath(tmpdir());
+  const segments = [`dsh-workbench-locks-${uid ?? 'u'}`, repoKeyFor(realRoot)];
+  let curFh = await open(hostTmpRoot, DIR_OPEN_FLAGS);
+  let curPath = hostTmpRoot;
+  try {
+    for (const seg of segments) {
+      const nextViaFd = process.platform === 'linux' ? `/proc/self/fd/${curFh.fd}/${seg}` : join(curPath, seg);
+      let nextFh: FileHandle | null = null;
+      try {
+        nextFh = await open(nextViaFd, DIR_OPEN_FLAGS);
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code !== 'ENOENT') {
+          throw err;
+        }
+        try {
+          await mkdir(nextViaFd, { mode: 0o700 });
+        } catch (mkErr) {
+          if ((mkErr as { code?: unknown } | null)?.code !== 'EEXIST') {
+            throw mkErr;
+          }
+        }
+        nextFh = await open(nextViaFd, DIR_OPEN_FLAGS);
+      }
+      const st = await nextFh.stat();
+      if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) {
+        await nextFh.close().catch(() => undefined);
+        throw new Error(`Unsafe host lock directory owner or type for ${join(curPath, seg)}`);
+      }
+      const prevFh = curFh;
+      curFh = nextFh;
+      curPath = join(curPath, seg);
+      await prevFh.close();
+    }
+    const finalFh = curFh;
+    return { dirFh: finalFh, dirPath: curPath, uid };
+  } catch (err) {
+    await curFh.close().catch(() => undefined);
+    throw err;
+  }
+}
+
+
+async function readLockMetadataSafe(lockPath: string): Promise<{
+  token?: string;
+  pid?: number;
+  expiresAtMs?: number;
+  createdAtMs?: number;
+  mtimeMs: number;
+  dev: number;
+  ino: number;
+} | null> {
+  let fh;
+  try {
+    fh = await open(lockPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ELOOP') {
+      throw new Error(`Refusing symlinked lock file: ${lockPath}`);
+    }
+    throw err;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error(`Refusing non-regular lock file: ${lockPath}`);
+    }
+    if (st.size > MAX_LOCK_FILE_BYTES) {
+      return { mtimeMs: st.mtimeMs, dev: Number(st.dev), ino: Number(st.ino) };
+    }
+    const buf = Buffer.alloc(Math.max(1, Number(st.size)));
+    const { bytesRead } = await fh.read(buf, 0, Number(st.size), 0);
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown> | null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return {
+          ...(typeof parsed['token'] === 'string' ? { token: parsed['token'] } : {}),
+          ...(typeof parsed['pid'] === 'number' && Number.isFinite(parsed['pid']) ? { pid: parsed['pid'] } : {}),
+          ...(typeof parsed['expiresAtMs'] === 'number' && Number.isFinite(parsed['expiresAtMs'])
+            ? { expiresAtMs: parsed['expiresAtMs'] }
+            : {}),
+          ...(typeof parsed['createdAtMs'] === 'number' && Number.isFinite(parsed['createdAtMs'])
+            ? { createdAtMs: parsed['createdAtMs'] }
+            : {}),
+          mtimeMs: st.mtimeMs,
+          dev: Number(st.dev),
+          ino: Number(st.ino),
+        };
+      }
+    } catch {
+      // 损坏的锁文件内容仍返回基础 stat 供过期判定。
+    }
+    return { mtimeMs: st.mtimeMs, dev: Number(st.dev), ino: Number(st.ino) };
+  } finally {
+    await fh.close();
+  }
+}
+
+
+/**
+ * 非 Linux（或跨平台回退）排他文件锁：
+ * 1) 先在同目录 `O_CREAT|O_EXCL|O_NOFOLLOW` 写入完整 JSON staging 文件，再通过原子 `link(staging, lockPath)` 建锁，杜绝 0 字节竞争窗口；
+ * 2) 死锁/残留坏锁回收全程在排他 `.recover` 锁保护下验证并原子交接，心跳通过写临时文件 + `rename` 刷新（严禁 `truncate(0)`）。
+ */
+export async function withFallbackExclOsLock<T>(
+  lockPath: string,
+  lockSubject: string,
+  fn: (lease: { isValid: () => boolean }) => Promise<T>,
+): Promise<T> {
+  const token = `${process.pid}:${randomUUID()}`;
+  const deadline = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
+  const stagingPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`;
+  const recoverPath = `${lockPath}.recover`;
+
+  const stageFh = await open(
+    stagingPath,
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    await stageFh.writeFile(
+      JSON.stringify({ token, pid: process.pid, expiresAtMs: Date.now() + LOCK_LEASE_MS }),
+      'utf8',
+    );
+  } finally {
+    await stageFh.close().catch(() => undefined);
+  }
+
+  let acquired = false;
+  try {
+    while (!acquired) {
+      try {
+        await link(stagingPath, lockPath);
+        acquired = true;
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code !== 'EEXIST') {
+          throw error;
+        }
+        let reclaimedAndLinked = false;
+        const recoverToken = `${process.pid}:${randomUUID()}`;
+        const recoverStaging = `${recoverPath}.tmp.${process.pid}.${randomUUID()}`;
+        try {
+          const recStageFh = await open(
+            recoverStaging,
+            fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+            0o600,
+          );
+          try {
+            await recStageFh.writeFile(
+              JSON.stringify({ token: recoverToken, pid: process.pid, createdAtMs: Date.now() }),
+              'utf8',
+            );
+          } finally {
+            await recStageFh.close().catch(() => undefined);
+          }
+          try {
+            await link(recoverStaging, recoverPath);
+          } finally {
+            await unlink(recoverStaging).catch(() => undefined);
+          }
+
+          const recStatMeta = await readLockMetadataSafe(recoverPath);
+          try {
+            const meta = await readLockMetadataSafe(lockPath);
+            if (!meta) {
+              await link(stagingPath, lockPath);
+              acquired = true;
+              reclaimedAndLinked = true;
+            } else {
+              const deadHolder =
+                (meta.pid !== undefined && isProcessDead(meta.pid))
+                || (meta.pid === undefined && Date.now() - meta.mtimeMs >= 50);
+              if (deadHolder) {
+                const curSt = await lstat(lockPath);
+                if (!curSt.isSymbolicLink() && Number(curSt.dev) === meta.dev && Number(curSt.ino) === meta.ino) {
+                  await unlink(lockPath);
+                  await link(stagingPath, lockPath);
+                  acquired = true;
+                  reclaimedAndLinked = true;
+                }
+              }
+            }
+          } finally {
+            const curRecMeta = await readLockMetadataSafe(recoverPath).catch(() => null);
+            if (
+              curRecMeta
+              && recStatMeta
+              && curRecMeta.token === recoverToken
+              && curRecMeta.dev === recStatMeta.dev
+              && curRecMeta.ino === recStatMeta.ino
+            ) {
+              await unlink(recoverPath).catch(() => undefined);
+            }
+          }
+        } catch (recErr) {
+          await unlink(recoverStaging).catch(() => undefined);
+          const recCode = (recErr as { code?: unknown } | null)?.code;
+          if (recCode === 'EEXIST') {
+            const recMeta = await readLockMetadataSafe(recoverPath).catch(() => null);
+            const canReclaimDeadRecover =
+              recMeta !== null
+              && ((recMeta.pid !== undefined && isProcessDead(recMeta.pid))
+                || (recMeta.pid === undefined && Date.now() - recMeta.mtimeMs > 5_000));
+            if (canReclaimDeadRecover && recMeta) {
+              try {
+                const curRecSt = await lstat(recoverPath);
+                if (!curRecSt.isSymbolicLink() && Number(curRecSt.dev) === recMeta.dev && Number(curRecSt.ino) === recMeta.ino) {
+                  const staleRecTmp = `${recoverPath}.stale.${randomUUID()}`;
+                  await rename(recoverPath, staleRecTmp);
+                  await unlink(staleRecTmp).catch(() => undefined);
+                }
+              } catch {
+                // 另一竞争者已清理该死 .recover 锁。
+              }
+            }
+          } else {
+            throw recErr;
+          }
+        }
+        if (acquired) break;
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out acquiring OS note lock for ${lockSubject}`);
+        }
+        const jitterMs = reclaimedAndLinked ? 1 : 10 + Math.floor(Math.random() * 10);
+        await new Promise(r => setTimeout(r, jitterMs));
+      }
+    }
+  } finally {
+    await unlink(stagingPath).catch(() => undefined);
+  }
+
+  let leaseValid = true;
+  let released = false;
+  let heartbeatInFlight: Promise<void> | null = null;
+  const heartbeat = setInterval(() => {
+    if (released || heartbeatInFlight) return;
+    heartbeatInFlight = (async () => {
+      const hbPath = `${lockPath}.hb.${process.pid}.${randomUUID()}`;
+      try {
+        const meta = await readLockMetadataSafe(lockPath);
+        if (!meta || meta.token !== token) {
+          leaseValid = false;
+          return;
+        }
+        const hbFh = await open(
+          hbPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+          0o600,
+        );
+        try {
+          await hbFh.writeFile(
+            JSON.stringify({ token, pid: process.pid, expiresAtMs: Date.now() + LOCK_LEASE_MS }),
+            'utf8',
+          );
+        } finally {
+          await hbFh.close().catch(() => undefined);
+        }
+        await rename(hbPath, lockPath);
+      } catch {
+        leaseValid = false;
+      } finally {
+        await unlink(hbPath).catch(() => undefined);
+        heartbeatInFlight = null;
+      }
+    })();
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
+
+  try {
+    return await fn({ isValid: () => leaseValid });
+  } finally {
+    released = true;
+    clearInterval(heartbeat);
+    if (heartbeatInFlight) {
+      await Promise.resolve(heartbeatInFlight).catch(() => undefined);
+    }
+    try {
+      const meta = await readLockMetadataSafe(lockPath);
+      if (meta?.token === token) {
+        await unlink(lockPath);
+      }
+    } catch {
+      // 锁已被清理或不存在。
+    }
+  }
+}
+
 
 export class WorkbenchGraphService {
   private readonly store: WorkbenchSqlStore;
@@ -147,36 +478,184 @@ export class WorkbenchGraphService {
   private readonly knowledgeAnchorsByScope = new Map<string, WorkspaceAnchor>();
   // 进程内缓存经 PathBoundary 校验过的正式目录快照，供同步碰撞雷达直接复用而绝不裸读磁盘。
   private readonly verifiedCatalogCache = new Map<string, LoadedArchitectureCatalog>();
-  private readonly noteLocks = new Map<string, Promise<void>>();
   private readonly runReconcileBound = (
     workspaceRoot: string,
     opts: { lineRef?: string; trigger?: ReconcileTrigger },
     signal?: AbortSignal,
   ) => this.reconcile(workspaceRoot, opts, signal);
 
-  /** 按工作区与 noteId 串行化进程内笔记写/核验/归档操作，防止交错读取旧版本覆盖更新。 */
+  /**
+   * 按工作区与锁键串行化写/核验/归档操作：
+   * 进程内共享模块级 FIFO 互斥队列；跨进程通过宿主 per-UID 临时目录 `dsh-workbench-locks-<uid>/<repoKey>/<sha>.lock`
+   *（Linux 下内核 `flock` 持有并校验文件句柄属主，非 Linux 走原子 staging+`link` 锁与死 PID 恢复）互斥。
+   */
   private async withNoteLock<T>(
     realRoot: string,
     noteId: string,
-    fn: () => Promise<T>,
+    fn: (lease: { isValid: () => boolean }) => Promise<T>,
   ): Promise<T> {
     const lockKey = `${realRoot}\0${noteId}`;
-    const prev = this.noteLocks.get(lockKey) ?? Promise.resolve();
+    const prev = processNoteLocks.get(lockKey) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>(resolve => {
       release = resolve;
     });
     const tail = prev.then(() => gate, () => gate);
-    this.noteLocks.set(lockKey, tail);
+    processNoteLocks.set(lockKey, tail);
     await prev.catch(() => undefined);
     try {
-      return await fn();
+      return await this.withOsNoteLock(realRoot, noteId, fn);
     } finally {
       release();
-      if (this.noteLocks.get(lockKey) === tail) {
-        this.noteLocks.delete(lockKey);
+      if (processNoteLocks.get(lockKey) === tail) {
+        processNoteLocks.delete(lockKey);
       }
     }
+  }
+
+  private async withOsNoteLock<T>(
+    realRoot: string,
+    lockSubject: string,
+    fn: (lease: { isValid: () => boolean }) => Promise<T>,
+  ): Promise<T> {
+    const lockHash = createHash('sha256').update(lockSubject, 'utf8').digest('hex').slice(0, 24);
+    const { dirFh, dirPath, uid } = await ensureSafeLockDirHandle(realRoot);
+    const lockName = `${lockHash}.lock`;
+    const lockPath = join(dirPath, lockName);
+
+    if (process.platform === 'linux') {
+      const lockViaFd = `/proc/self/fd/${dirFh.fd}/${lockName}`;
+      let lockFh: FileHandle;
+      try {
+        lockFh = await open(
+          lockViaFd,
+          fsConstants.O_CREAT | fsConstants.O_RDWR | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+          0o600,
+        );
+      } finally {
+        await dirFh.close().catch(() => undefined);
+      }
+      try {
+        const st = await lockFh.stat();
+        if (!st.isFile() || (uid !== undefined && st.uid !== uid)) {
+          throw new Error(`Refusing non-regular or untrusted note lock file: ${lockPath}`);
+        }
+      } catch (err) {
+        await lockFh.close().catch(() => undefined);
+        throw err;
+      }
+
+      const timeoutSec = Math.max(1, Math.ceil(LOCK_ACQUIRE_TIMEOUT_MS / 1000));
+      const child = spawn(
+        '/bin/sh',
+        ['-c', `/usr/bin/flock -w ${timeoutSec} -x 3 || exit $?; printf READY\\n; IFS= read -r _`],
+        { stdio: ['pipe', 'pipe', 'pipe', lockFh.fd] },
+      );
+      child.stdin?.on('error', () => undefined);
+
+      let leaseValid = true;
+      let released = false;
+      const exitPromise = new Promise<void>(resolveExit => {
+        child.once('exit', () => {
+          if (!released) {
+            leaseValid = false;
+          }
+          resolveExit();
+        });
+        child.once('error', () => {
+          if (!released) {
+            leaseValid = false;
+          }
+          resolveExit();
+        });
+      });
+
+      try {
+        await new Promise<void>((resolveReady, rejectReady) => {
+          let out = '';
+          let errOut = '';
+          let settled = false;
+          const finishErr = (reason: string) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(watchdog);
+            child.kill('SIGKILL');
+            rejectReady(new Error(reason));
+          };
+          const watchdog = setTimeout(() => {
+            finishErr(`Timed out acquiring OS note lock for ${lockSubject}`);
+          }, LOCK_ACQUIRE_TIMEOUT_MS + 1000);
+          watchdog.unref?.();
+
+          child.stdout?.on('data', chunk => {
+            out += String(chunk);
+            if (!settled && out.includes('READY')) {
+              settled = true;
+              clearTimeout(watchdog);
+              resolveReady();
+            }
+          });
+          child.stderr?.on('data', chunk => {
+            errOut += String(chunk);
+          });
+          child.once('error', err => {
+            finishErr(`Failed to spawn flock for ${lockSubject}: ${err instanceof Error ? err.message : String(err)}`);
+          });
+          child.once('exit', code => {
+            if (!settled) {
+              finishErr(
+                code === 1
+                  ? `Timed out acquiring OS note lock for ${lockSubject}`
+                  : `flock exited (${String(code)}) before acquiring ${lockSubject}: ${errOut.trim()}`,
+              );
+            }
+          });
+        });
+        } catch (err) {
+          await exitPromise.catch(() => undefined);
+          await lockFh.close().catch(() => undefined);
+          throw err;
+        }
+
+        // 在 fn() 期间父进程保留 lockFh 打开，直到 finally 中 flock 子进程退出后再关闭以立即释放内核排他锁。
+        try {
+          return await fn({ isValid: () => leaseValid });
+        } finally {
+          released = true;
+          try {
+            child.stdin?.write('\n');
+            child.stdin?.end();
+          } catch {
+            // 忽略已退出子进程管道关闭。
+          }
+          let timedOut = false;
+          await Promise.race([
+            exitPromise,
+            new Promise<void>(resolveTimeout => {
+              const t = setTimeout(() => {
+                timedOut = true;
+                child.kill('SIGKILL');
+                resolveTimeout();
+              }, 500);
+              t.unref?.();
+            }),
+          ]);
+          if (timedOut) {
+            await exitPromise.catch(() => undefined);
+          }
+          await lockFh.close().catch(() => undefined);
+        }
+      }
+
+      await dirFh.close().catch(() => undefined);
+      return withFallbackExclOsLock(lockPath, lockSubject, fn);
+    }
+
+  private isNoteLocked(realRoot: string, noteId: string): boolean {
+    return (
+      processNoteLocks.has(`${realRoot}\0note:${noteId}`)
+      || processNoteLocks.has(`${realRoot}\0scope:__supersedes_root__`)
+    );
   }
 
   /** 联合检索 SQLite 与磁盘 `.workbench/notes/<bucket>/<noteId>.md`，唯一解析并拦截同名多副本冲突。 */
@@ -548,6 +1027,7 @@ export class WorkbenchGraphService {
       runReconcileBound: this.runReconcileBound,
       getCodeAnalysis: () => this.getCodeAnalysis(),
       withNoteLock: (realRoot, noteId, fn) => this.withNoteLock(realRoot, noteId, fn),
+      isNoteLocked: (realRoot, noteId) => this.isNoteLocked(realRoot, noteId),
       resolveUniqueNoteLocation: (realRoot, repoKey, lineRef, noteId) =>
         runResolveUniqueNoteLocation(this.asHost(), realRoot, repoKey, lineRef, noteId),
       upsertKnowledgeAndSyncFts: (repoKey, lineRef, relPath, kind, blobSha, verifyState, verifyReason, meta, entityId, decodedNote, now) =>
@@ -562,6 +1042,8 @@ export class WorkbenchGraphService {
         runListNotesLinkedToFile(this.asHost(), repoKey, lineRef, filePath),
       listNotesLinkedToModule: (repoKey, lineRef, moduleId) =>
         runListNotesLinkedToModule(this.asHost(), repoKey, lineRef, moduleId),
+      listNotesByAnchors: (repoKey, lineRef, anchorStrs) =>
+        runListNotesByAnchors(this.asHost(), repoKey, lineRef, anchorStrs),
       listStaleRows: (repoKey, lineRef) => runListStaleRows(this.asHost(), repoKey, lineRef),
       reconcile: (workspaceRoot, opts, signal) => this.reconcile(workspaceRoot, opts, signal),
       loadArchitecture: (workspaceRoot, signal) => this.loadArchitecture(workspaceRoot, signal),
@@ -665,7 +1147,11 @@ export class WorkbenchGraphService {
   async recordEpicReflection(workspaceRoot: string, input: EpicReflectionInput): Promise<RecordNoteResult> {
     return runRecordEpicReflection(this.asHost(), (root, noteIn) => this.recordNote(root, noteIn), workspaceRoot, input);
   }
-  async verifyNote(workspaceRoot: string, noteId: string, opts: { updatedBy?: string; lineRef?: string; expectedWriteRev?: number } = {}): Promise<VerifyNoteResult> {
+  async verifyNote(
+    workspaceRoot: string,
+    noteId: string,
+    opts: VerifyNoteOptions = {},
+  ): Promise<VerifyNoteResult> {
     return runVerifyNote(this.asHost(), workspaceRoot, noteId, opts);
   }
   async archiveNote(workspaceRoot: string, noteId: string, opts: { lineRef?: string; expectedWriteRev?: number } = {}): Promise<ArchiveNoteResult> {
@@ -674,11 +1160,49 @@ export class WorkbenchGraphService {
   async compareArchitecture(workspaceRoot: string, opts: { prefix?: string; persistSnapshot?: boolean; maxBytes?: number; lineRef?: string; freshnessMode?: FreshnessMode } = {}, signal?: AbortSignal): Promise<CompareArchitectureResult> {
     return runCompareArchitecture(this.asHost(), workspaceRoot, opts, signal);
   }
-  async find(workspaceRoot: string, query: string, opts: { kind?: 'module' | 'file' | 'note' | 'all'; limit?: number; lineRef?: string; freshnessMode?: FreshnessMode } = {}, signal?: AbortSignal): Promise<GraphFindResult> {
+  async find(
+    workspaceRoot: string,
+    query: string,
+    opts: { kind?: 'module' | 'file' | 'note' | 'all'; limit?: number; lineRef?: string; freshnessMode?: FreshnessMode; format?: GraphFindFormat } = {},
+    signal?: AbortSignal,
+  ): Promise<GraphFindResult> {
     return runFind(this.asHost(), workspaceRoot, query, opts, signal);
   }
-  async look(workspaceRoot: string, target: string, opts: { depth?: number; lineRef?: string; freshnessMode?: FreshnessMode } = {}, signal?: AbortSignal): Promise<GraphLookResult> {
+  async look(
+    workspaceRoot: string,
+    target: string,
+    opts: { depth?: number; lineRef?: string; freshnessMode?: FreshnessMode; view?: GraphLookView; direction?: GraphTreeDirection; cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<GraphLookResult> {
     return runLook(this.asHost(), workspaceRoot, target, opts, signal);
+  }
+  /** 显式预热并持久化工作区观测文件图快照（供 Tree/Trace 视图零扫描复用）。 */
+  async warmObservedFileGraph(workspaceRoot: string, signal?: AbortSignal): Promise<ObservedFileGraphSnapshot> {
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const repoKey = repoKeyFor(realRoot);
+    const host = this.asHost();
+    const beforeWindow = await captureWorkspaceSnapshotWindow(host, realRoot, {
+      repoKey,
+      allocateTicket: true,
+      signal,
+    });
+    if (!beforeWindow.valid) {
+      return { status: 'cold' };
+    }
+    const graphRes = await this.getCodeAnalysis().captureFileGraph(realRoot, { freshnessMode: 'strict' }, signal);
+    if (graphRes.status !== 'ready') {
+      return { status: 'cold' };
+    }
+    const afterWindow = await captureWorkspaceSnapshotWindow(host, realRoot, { signal });
+    if (!afterWindow.valid) {
+      return { status: 'cold' };
+    }
+    return persistObservedFileGraphSnapshot(host, realRoot, repoKey, graphRes.value, {
+      beforeWindow,
+      afterWindow,
+      captureMode: 'fresh',
+      signal,
+    });
   }
   async lintKnowledge(workspaceRoot: string, opts: KnowledgeLintOptions = {}, signal?: AbortSignal): Promise<KnowledgeDriftReport> {
     return runLintKnowledge(this.asHost(), workspaceRoot, opts, signal);
@@ -710,4 +1234,3 @@ export class WorkbenchGraphService {
     }
   }
 }
-

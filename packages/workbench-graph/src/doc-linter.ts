@@ -69,6 +69,13 @@ export interface FlowCoverageSummary {
   readonly danglingFlowHops: number;
 }
 
+/** `supersedes` 替代链异常（成环或同作用域存在多个已核验竞争后继）。 */
+export interface SupersedesIssue {
+  readonly noteId: string;
+  readonly path: string;
+  readonly reason: string;
+}
+
 /** `lintKnowledge` 的可配置确定性阈值，所有默认值均有清晰工程语义。 */
 export interface KnowledgeLintOptions {
   readonly lineRef?: string;
@@ -94,6 +101,8 @@ export interface KnowledgeDriftReport {
   readonly totalNotes: number;
   /** 标识源码文件图是否完成扫描；不可用时不掩盖 P0/P1 文本检查，仅标明源码覆盖缺口。 */
   readonly codeCoverageStatus: 'ready' | 'unavailable';
+  /** 当存在 `import` 边笔记但窗口发生漂移/跳过快照核验时显式标注 `'skipped'`，避免误以为已确认边存在。 */
+  readonly importEdgeCoverageStatus?: 'ready' | 'skipped';
   readonly p0Broken: {
     readonly catalogConflicts: number;
     readonly decodeErrors: readonly DecodeErrorIssue[];
@@ -117,6 +126,7 @@ export interface KnowledgeDriftReport {
     readonly unverifiedObservedCount: number;
   };
   readonly flowCoverage: FlowCoverageSummary;
+  readonly supersedesIssues?: readonly SupersedesIssue[];
   readonly severity: DriftSeverity;
   readonly triggeredRules: readonly string[];
 }
@@ -125,6 +135,7 @@ export interface EvaluateKnowledgeDriftInput {
   readonly anchor: WorkspaceAnchor;
   readonly totalNotes: number;
   readonly codeCoverageStatus: 'ready' | 'unavailable';
+  readonly importEdgeCoverageStatus?: 'ready' | 'skipped';
   readonly catalogConflicts: number;
   readonly decodeErrors: readonly DecodeErrorIssue[];
   readonly brokenAnchors: readonly BrokenAnchorIssue[];
@@ -139,6 +150,7 @@ export interface EvaluateKnowledgeDriftInput {
   readonly fragmentedModules: readonly FragmentedModuleIssue[];
   readonly unverifiedObservedCount: number;
   readonly flowCoverage: FlowCoverageSummary;
+  readonly supersedesIssues?: readonly SupersedesIssue[];
   readonly options?: KnowledgeLintOptions;
 }
 
@@ -237,6 +249,10 @@ export function evaluateKnowledgeDrift(
   if (input.unbaselinedBasisNotes.length > 0) {
     triggeredRules.push('p1:basis_unbaselined');
   }
+  if (input.supersedesIssues && input.supersedesIssues.length > 0) {
+    triggeredRules.push('p1:supersedes_issues');
+    hasRecommendedP1 = true;
+  }
 
   // P2：上下文卫生（任意超长笔记统一记录 p2:oversized_notes，避免 advisory 空规则）。
   let hasP2 = false;
@@ -272,6 +288,7 @@ export function evaluateKnowledgeDrift(
     anchor: input.anchor,
     totalNotes: input.totalNotes,
     codeCoverageStatus: input.codeCoverageStatus,
+    ...(input.importEdgeCoverageStatus ? { importEdgeCoverageStatus: input.importEdgeCoverageStatus } : {}),
     p0Broken: {
       catalogConflicts: input.catalogConflicts,
       decodeErrors: input.decodeErrors,
@@ -294,6 +311,7 @@ export function evaluateKnowledgeDrift(
       unverifiedObservedCount: input.unverifiedObservedCount,
     },
     flowCoverage: input.flowCoverage,
+    ...(input.supersedesIssues && input.supersedesIssues.length > 0 ? { supersedesIssues: input.supersedesIssues } : {}),
     severity,
     triggeredRules,
   };

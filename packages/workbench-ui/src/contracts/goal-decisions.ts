@@ -119,6 +119,12 @@ export type DecisionSourceV1 = {
     | 'node_review' | 'skill_candidate';
   key: string; subject: DecisionSubjectV1; pins: VersionPin[];
   goalBases?: GoalDecisionBasisV1[];
+  /** `note_review` 复核卡绑定的笔记文件 SHA，防止卡签发后内容发生并发改写。 */
+  expectedBlobSha?: string;
+  /** `note_review` 复核卡签发时观测到的 `basisFiles` 内容 SHA 快照，防止批准核验已漂移的新内容。 */
+  observedBasisHashes?: Readonly<Record<string, string>>;
+  /** 服务端对 `note_review` 完整核验快照（projectId/noteId/writeRev/blobSha/observedBasisHashes）的 HMAC 签名令牌。 */
+  reviewToken?: string;
 };
 
 /** The one narrowing read for a decision source, card or notice whose subject is already checked: a goal subject

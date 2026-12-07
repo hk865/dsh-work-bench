@@ -6,6 +6,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { NoteTrustState } from './codec.js';
+import { TRUSTED_VERIFIER_ROLES } from './note-helpers.js';
 import type { GraphServiceHost, RecordNoteResult } from './service-types.js';
 
 export interface EpicReflectionInput {
@@ -20,6 +21,7 @@ export interface EpicReflectionInput {
   readonly completedNodeCount?: number;
   readonly totalNodeCount?: number;
   readonly trustState?: NoteTrustState;
+  readonly actorRole?: string;
   readonly updatedBy?: string;
 }
 
@@ -73,6 +75,7 @@ export async function runRecordEpicReflection(
     basisPaths?: string[];
     trustState?: NoteTrustState;
     updatedBy?: string;
+    actorRole?: string;
     bucket?: string;
     body: string;
   }) => Promise<RecordNoteResult>,
@@ -133,6 +136,10 @@ export async function runRecordEpicReflection(
     sections.push('本次 Epic 顺畅收口，无额外返工或边界冲突。');
   }
 
+  // 仅依据显式传入的 actorRole 鉴权；缺省或非可信角色一律降级为 observed，绝不从 updatedBy 反推权限。
+  const actorRole = input.actorRole?.trim() || 'unknown';
+  const isTrusted = TRUSTED_VERIFIER_ROLES.has(actorRole);
+  const updatedBy = actorRole !== 'unknown' ? actorRole : (input.updatedBy?.trim() || undefined);
   return recordNote(workspaceRoot, {
     noteId: `reflection-${sanitizeReflectionSlug(input.epicId)}`,
     kind: 'reflection',
@@ -141,8 +148,9 @@ export async function runRecordEpicReflection(
     topic: `Epic 周期反思：${input.epicTitle}`,
     conclusion,
     basisPaths: cleanBasis,
-    trustState: input.trustState ?? 'verified',
-    updatedBy: input.updatedBy ?? 'scribe',
+    trustState: isTrusted ? (input.trustState ?? 'verified') : 'observed',
+    ...(updatedBy !== undefined ? { updatedBy } : {}),
+    actorRole,
     body: sections.join('\n\n'),
   });
 }

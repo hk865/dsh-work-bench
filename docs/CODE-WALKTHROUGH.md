@@ -1,6 +1,6 @@
 # `dsh-workbench` 端到端源码导读（Code Walkthrough）
 
-> **基线声明**：本文已同步至 `main`（`788e12c`，包含 Track 0、Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级）；所有文件路径、核心符号与行为均经源码及 **247 单测 + 3 E2E** 核实。
+> **基线声明**：本文基于 `main`（`788e12c`，含 Track 0、Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级，原提交基线 247 单测 + 3 E2E）并同步至当前工作区未提交的「单一拓扑知识实体 + 4 类按需视图 + 读侧维护信号与权限封洞」升级与加固；SQLite 保持 `schema v3` 严格 6 张逻辑表（5 张普通表 + 1 张 FTS5 虚表，不含影子表）。
 >
 > **读者对象**：首次接手项目，或准备修改任务图调度、Worktree 隔离合并、Pre-PR 门禁与 UI 投影的工程师。按“一条工程目标从提出到落地 UI”的真实调用链串联全系统，做到**单篇自洽、无需来回跳链就能读通**。
 >
@@ -92,8 +92,8 @@ sequenceDiagram
 
 1. **为什么必须在 `agent/created` 现场挂载自有工具**：上游 `dsh-superagent` 会对 Worker 会话调用 `agent.ctx.tools.restrict({ allow: ... })` 限制全局注册的工具，但 DSH 框架本身会放行直接挂在 `agent.ctx.tools`（即 `own.candidates`）上的工具。因此 `code-analysis` 与 `workbench-graph` 都在 `agent/created` 事件中就地绑定只属于当前会话的工具闭包：
    - 静态分析工具（`code_symbols`、`workspace_diff`）：经 `PathBoundary` 过滤 `.git`/`.workbench/local`/`.env`，并用 Tree Probe 与失效代次机制精准刷掉改过路径的 L1 LRU / L2 `workbench_code_files` 缓存，防止异步慢解析返回“已过期旧符号”把新缓存写脏。
-   - 知识图谱工具（`graph_look`、`graph_find`、`note_record`）：在 [createWorkbenchGraphTools](../packages/workbench-graph/src/tools.ts#L64) 中通过**可信闭包绑定 `actorRole`**，绝不把这个字段暴露给模型传参。
-2. **一线热笔记怎么写才既实时又不频频惊动 Scribe**：当 Worker 调用 `note_record` 解释修改或记录踩坑时，[runRecordNote](../packages/workbench-graph/src/note-ops.ts#L118) 自动将 Worker 的产物标注为 `trustState: 'observed'`，采集依据源码 SHA-1 写入笔记头 `basisHashes`，经磁盘 `writeFileAtomicUnderRoot` 和库内 `write_rev` CAS 提交。这保证了一线意图在节点内**零额外模型调用、即时可检索**；只有等攒到阶段收口或 Pre-PR 时，才由 Scribe 一次复核收编，平时 Linter 对未复核 `observed` 草稿容忍到 `16` 条才亮黄灯。
+   - 知识图谱工具（`graph_look`、`graph_find`、`note_record`）：在 [createWorkbenchGraphTools](../packages/workbench-graph/src/tools.ts#L67) 中通过**可信闭包绑定 `actorRole`**，绝不把这个字段暴露给模型传参；`graph_look` 支持 `doc` / `tree`（零冷扫描 `file_graph` 快照）/ `trace`（`flow.steps` 逐步独立核验），`graph_find` 支持 `format: 'md' | 'json'` 与安全 `supersedes` 同域折叠。
+2. **一线热笔记怎么写才既实时又不频频惊动 Scribe**：当 Worker 调用 `note_record` 解释修改或记录踩坑时，[runRecordNote](../packages/workbench-graph/src/note-ops.ts#L326)（与 `note_record` 均在省略 `kind` 时保留原值）自动锁定 `updatedBy = actorRole`、禁止非 `scribe`/`human` 角色写入 `trustState: 'verified'` 或声明/清除 `supersedes`、对实质内容改动把既有 `verified` 笔记修订重置为 `observed` 并剥离 `verifiedBy`（默认 `basisPolicy: 'content'`，仅显式 `'export-contract'` 启用导出签名豁免），采集依据源码 SHA-1 写入笔记头 `basisHashes`，经宿主隔离锁目录 `<tmpdir>/dsh-workbench-locks-<uid>/<repoKey>/` 的跨进程 `flock`、磁盘 `writeFileAtomicUnderRoot` 和库内 `write_rev` CAS 提交（活租约下冲突有条件回滚磁盘）。这保证了一线意图在节点内**零额外模型调用、即时可检索**；只有等攒到阶段收口或 Pre-PR 时，才由 Scribe 一次复核收编，平时 Linter 对未复核 `observed` 草稿容忍到 `16` 条才亮黄灯。
 
 > **延伸阅读**：缓存失效代次见 [code-analysis 模块手册](modules/code-analysis.md)；CAS 与 FTS5 `trigram` 细节见 [workbench-graph 模块手册](modules/workbench-graph.md)。
 

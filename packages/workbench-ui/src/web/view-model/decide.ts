@@ -615,10 +615,13 @@ export function noteReviewTitleOf(card: DecisionCardV1): string {
   const noteObj = objects.find(
     (entry) => asText(entry.kind) === 'aggregate' && asText(asRecord(asRecord(entry.pin).ref).aggregateType) === 'NoteHead',
   );
+  const obsObj = objects.find((entry) => asText(entry.kind) === 'observation');
   const label = objects.length > 0 ? asText(objects[0]!.label) : '';
   const summary = noteObj !== undefined
     ? asText(noteObj.label).trim()
-    : noteReviewSummaryFromLabel(label, noteId);
+    : obsObj !== undefined
+      ? asText(obsObj.label).trim()
+      : noteReviewSummaryFromLabel(label, noteId);
   return '注记复核：' + noteReviewIdentityOf(noteId) + (summary === '' ? '' : '：' + summary);
 }
 

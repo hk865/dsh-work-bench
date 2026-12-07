@@ -192,6 +192,7 @@ export interface ScribeInvalidationServicePort {
       completedNodeCount?: number;
       totalNodeCount?: number;
       trustState?: 'observed' | 'verified';
+      actorRole?: string;
       updatedBy?: string;
     },
   ): Promise<unknown>;
@@ -1660,6 +1661,7 @@ export class EpicDispatcher {
                 completedNodeCount,
                 totalNodeCount: updated.nodes.length,
                 trustState: 'verified',
+                actorRole: 'scribe',
                 updatedBy: 'scribe',
               });
             } catch {

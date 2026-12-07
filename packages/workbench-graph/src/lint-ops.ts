@@ -80,8 +80,15 @@ import {
   type KnowledgeLintOptions,
   type MissingBasisIssue,
   type OversizedNoteIssue,
+  type SupersedesIssue,
   type UnbaselinedBasisIssue,
 } from './doc-linter.js';
+import {
+  captureWorkspaceSnapshotWindow,
+  computeCompleteSourcePaths,
+  persistObservedFileGraphSnapshot,
+} from './knowledge-store-ops.js';
+import { analyzeSupersedesIssues } from './topology-views.js';
 import {
   compareFormalObservedGraphs,
   pathOwnershipOf,
@@ -108,7 +115,7 @@ const {
   anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, extractTextSnippet,
   extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
   matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
-  repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
+  repoKeyFor, resolveContainment, resolveFormalEdgeForAnchor, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
   validateSafeRelativeSegment, writeFileAtomicUnderRoot,
 } = helpers;
 
@@ -187,7 +194,19 @@ export async function runLintKnowledge(
     };
 
     const brokenAnchors: BrokenAnchorIssue[] = [];
-    const validateOneAnchor = async (note: IndexedNoteSummary, rawAnchor: NoteAnchorV1 | null, rawStr: string): Promise<void> => {
+    const deferredImportChecks: Array<{
+      note: IndexedNoteSummary;
+      rawStr: string;
+      fromPath: string;
+      toPath: string;
+    }> = [];
+
+    const validateOneAnchor = async (
+      note: IndexedNoteSummary,
+      rawAnchor: NoteAnchorV1 | null,
+      rawStr: string,
+      isPrimary = false,
+    ): Promise<void> => {
       if (!rawAnchor) {
         brokenAnchors.push({ noteId: note.noteId, path: note.path, anchor: rawStr, reason: 'unparseable_anchor' });
         return;
@@ -223,14 +242,57 @@ export async function runLintKnowledge(
             reason: check.reason ?? `missing_target_file:${rawAnchor.path}`,
           });
         }
+      } else if (rawAnchor.kind === 'edge') {
+        await validateOneAnchor(note, rawAnchor.from, formatAnchorString(rawAnchor.from), false);
+        await validateOneAnchor(note, rawAnchor.to, formatAnchorString(rawAnchor.to), false);
+        if (rawAnchor.source === 'formal') {
+          const formalRes = resolveFormalEdgeForAnchor(rawAnchor, catalog);
+          if (formalRes.status !== 'matched') {
+            // unknown_module/unknown_interface 已由上文对起止端点的 validateOneAnchor 校验上报，这里仅补充归属与边匹配问题。
+            if (
+              formalRes.status === 'dangling'
+              || formalRes.status === 'ambiguous'
+              || formalRes.reason.startsWith('unowned_file:')
+              || formalRes.reason.startsWith('ambiguous_owner:')
+            ) {
+              brokenAnchors.push({
+                noteId: note.noteId,
+                path: note.path,
+                anchor: rawStr,
+                reason: formalRes.reason,
+              });
+            }
+          }
+        } else if (rawAnchor.source === 'import') {
+          deferredImportChecks.push({
+            note,
+            rawStr,
+            fromPath: rawAnchor.from.path,
+            toPath: rawAnchor.to.path,
+          });
+        } else if (rawAnchor.source === 'dynamic') {
+          if (isPrimary && note.basisFiles.length === 0) {
+            brokenAnchors.push({
+              noteId: note.noteId,
+              path: note.path,
+              anchor: rawStr,
+              reason: 'dynamic_edge_missing_basis',
+            });
+          }
+        }
       }
     };
 
     const allBasisPaths = new Set<string>();
     for (const note of notes) {
-      await validateOneAnchor(note, note.anchor, note.anchorStr);
+      await validateOneAnchor(note, note.anchor, note.anchorStr, true);
       for (const extraStr of note.extraAnchors) {
-        await validateOneAnchor(note, parseAnchorString(extraStr), extraStr);
+        await validateOneAnchor(note, parseAnchorString(extraStr), extraStr, false);
+      }
+      if (note.steps) {
+        for (const step of note.steps) {
+          await validateOneAnchor(note, step.via, formatAnchorString(step.via), false);
+        }
       }
       for (const bp of note.basisFiles) {
         allBasisPaths.add(bp);
@@ -293,7 +355,7 @@ export async function runLintKnowledge(
           noteUnbaselined.push(bp);
         } else if (actual !== undefined && actual !== expected) {
           const baselineSyms = note.basisSymbolDigests?.[bp];
-          if (baselineSyms && Object.keys(baselineSyms).length > 0) {
+          if (note.basisPolicy === 'export-contract' && baselineSyms && Object.keys(baselineSyms).length > 0) {
             const liveSymRes = await getLiveSymbolMap(bp);
             if (liveSymRes?.status === 'ready') {
               const diff = diffSymbolSignatureMaps(baselineSyms, liveSymRes.byName);
@@ -334,11 +396,52 @@ export async function runLintKnowledge(
     const unownedDirSet = new Set<string>();
     const moduleSourceCounts = new Map<string, number>();
     let codeCoverageStatus: 'ready' | 'unavailable' = 'unavailable';
-    if (catalog.modules.length > 0) {
+    let importEdgeCoverageStatus: 'ready' | 'skipped' = 'ready';
+    if (catalog.modules.length > 0 || deferredImportChecks.length > 0) {
       try {
-        const graphRes = await host.getCodeAnalysis().captureFileGraph(realRoot, {}, signal);
+        const beforeWindow = await captureWorkspaceSnapshotWindow(host, realRoot, {
+          repoKey,
+          allocateTicket: true,
+          signal,
+        });
+        const graphRes = await host.getCodeAnalysis().captureFileGraph(realRoot, { freshnessMode: 'strict' }, signal);
         if (graphRes.status === 'ready') {
           codeCoverageStatus = 'ready';
+          let snapshotPersisted = false;
+          if (beforeWindow.valid) {
+            const afterWindow = await captureWorkspaceSnapshotWindow(host, realRoot, { signal });
+            const persisted = await persistObservedFileGraphSnapshot(host, realRoot, repoKey, graphRes.value, {
+              beforeWindow,
+              afterWindow,
+              captureMode: 'fresh',
+              signal,
+            });
+            snapshotPersisted = persisted.status === 'ready';
+          }
+          if (snapshotPersisted) {
+            const completeFromSet = new Set(computeCompleteSourcePaths(graphRes.value));
+            const edgeSet = new Set(graphRes.value.edges.map(e => `${e.from}\0${e.to}`));
+            let skippedAnyImportCheck = false;
+            for (const imp of deferredImportChecks) {
+              if (!completeFromSet.has(imp.fromPath)) {
+                skippedAnyImportCheck = true;
+                continue;
+              }
+              if (!edgeSet.has(`${imp.fromPath}\0${imp.toPath}`)) {
+                brokenAnchors.push({
+                  noteId: imp.note.noteId,
+                  path: imp.note.path,
+                  anchor: imp.rawStr,
+                  reason: 'dangling_import_edge',
+                });
+              }
+            }
+            if (skippedAnyImportCheck) {
+              importEdgeCoverageStatus = 'skipped';
+            }
+          } else if (deferredImportChecks.length > 0) {
+            importEdgeCoverageStatus = 'skipped';
+          }
           for (const node of graphRes.value.nodes) {
             if (node.language === 'other' || !isSafeCatalogPath(node.path)) continue;
             const ownership = pathOwnershipOf(
@@ -354,16 +457,23 @@ export async function runLintKnowledge(
               }
             }
           }
+        } else if (deferredImportChecks.length > 0) {
+          importEdgeCoverageStatus = 'skipped';
         }
       } catch (error) {
         if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
           throw error;
         }
         codeCoverageStatus = 'unavailable';
+        if (deferredImportChecks.length > 0) {
+          importEdgeCoverageStatus = 'skipped';
+        }
       }
     } else {
       codeCoverageStatus = 'ready';
     }
+
+    const supersedesIssues: SupersedesIssue[] = analyzeSupersedesIssues(notes);
 
     // P2：超长笔记、模块级碎片堆积与 observed 草稿统计。
     const oversizedNotes: OversizedNoteIssue[] = [];
@@ -441,6 +551,7 @@ export async function runLintKnowledge(
       anchor,
       totalNotes: notes.length,
       codeCoverageStatus,
+      ...(deferredImportChecks.length > 0 ? { importEdgeCoverageStatus } : {}),
       catalogConflicts,
       decodeErrors,
       brokenAnchors,
@@ -455,6 +566,7 @@ export async function runLintKnowledge(
       fragmentedModules,
       unverifiedObservedCount,
       flowCoverage,
+      supersedesIssues,
       options: opts,
     });
   }

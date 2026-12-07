@@ -4,9 +4,10 @@
  * 维护服务引用、读缓存、局部 UI 状态持久化和 RunStepStore，
  * 并按业务域将 HTTP 路由分发给 `./adapter/routes-*.ts` 子模块。
  */
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
-import type { CodeAnalysisService } from '@dsh-workbench/code-analysis';
+import { gitBlobId, type CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import type { GateRunRecord, QualityGateService } from '@dsh-workbench/quality-gate';
 import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
 import { decodeNoteFile, type KnowledgeDriftReport, type LoadedArchitectureCatalog, type NoteFileV1, type WorkbenchGraphService } from '@dsh-workbench/workbench-graph';
@@ -98,6 +99,7 @@ export class WorkbenchHostAdapter {
   private readonly changeFeed?: WorkbenchChangeFeed;
   private readonly persistUiState: boolean;
   private readonly runStepStore: RunStepStore;
+  private readonly reviewSnapshotSecret = randomBytes(32);
 
   constructor(options: WorkbenchHostAdapterOptions = {}) {
     this.codeAnalysis = options.codeAnalysis;
@@ -446,7 +448,9 @@ export class WorkbenchHostAdapter {
       lintSafe: (ws) => this.lintSafe(ws),
       saveLocalState: (ws) => this.saveLocalState(ws),
       readDecodedNoteSafe: (root, relPath) => this.readDecodedNoteSafe(root, relPath),
-      readNoteReviewSourceSafe: (root, relPath) => this.readNoteReviewSourceSafe(root, relPath),
+      readNoteReviewSourceSafe: (root, relPath, noteIdHint) => this.readNoteReviewSourceSafe(root, relPath, noteIdHint),
+      signNoteReviewSnapshot: (input) => this.signNoteReviewSnapshot(input),
+      verifyNoteReviewToken: (input) => this.verifyNoteReviewToken(input),
       findAttemptByRunId: (ws, runId) => this.findAttemptByRunId(ws, runId),
       handleBootstrap: (includeChangesHead) => this.handleBootstrap(includeChangesHead),
       buildSettingsSnapshot: () => this.buildSettingsSnapshot(),
@@ -533,27 +537,122 @@ export class WorkbenchHostAdapter {
   }
 
   /**
-   * D01：读取复核卡需要的笔记文件，并给出经过安全路径校验的 `lstat` 存储时间。
-   * 旧笔记没有 `updatedAt` 时，路由层用 `fileMtimeAt` / `fileCreatedAt` 回退，保证 `openedAt`
-   * 不随每次轮询的请求时刻漂移；路径边界与符号链接检查失败时返回 null。
+   * D01：通过单次一致性快照读取复核卡所需的笔记文件、乐观锁版本、blob SHA、依据快照与 `lstat` 时间。
+   * 当索引读不可用、无合法 `writeRev` 或磁盘 SHA 与索引不一致时，仅返回只读展示元数据（省略 `writeRev` 与校验绑定以禁用 `verify_note`）。
    */
-  private async readNoteReviewSourceSafe(root: string, relPath?: string): Promise<NoteReviewSourceRead | null> {
+  private async readNoteReviewSourceSafe(
+    root: string,
+    relPath?: string,
+    noteIdHint?: string,
+  ): Promise<NoteReviewSourceRead | null> {
     if (!relPath) return null;
     try {
-      const note = await this.readDecodedNoteSafe(root, relPath);
-      if (!note) return null;
+      const diskFile = await readWorkspaceFileSafe(root, relPath);
+      const diskBytes = Buffer.from(diskFile.content, 'utf8');
+      const decodedDisk = decodeNoteFile(relPath, diskBytes);
+      if (typeof decodedDisk === 'string') return null;
+
       const { targetPath } = await resolveWorkspacePathSafe(root, relPath);
       const st = await lstat(targetPath);
       if (st.isSymbolicLink() || !st.isFile()) return null;
       const mtimeMs = st.mtime.getTime();
       const birthMs = st.birthtime.getTime();
-      return {
-        note,
+      const timingFields = {
         ...(Number.isFinite(mtimeMs) ? { fileMtimeAt: new Date(mtimeMs).toISOString() } : {}),
         fileCreatedAt: Number.isFinite(birthMs) && birthMs > 0 ? new Date(birthMs).toISOString() : null,
+      };
+
+      const diskBlobSha = gitBlobId(diskBytes, 'sha1');
+      const targetNoteId = noteIdHint?.trim() || decodedDisk.id;
+      if (this.workbenchGraph && typeof this.workbenchGraph.look === 'function') {
+        const lookRes = await this.workbenchGraph
+          .look(root, `note:${targetNoteId}`, { freshnessMode: 'cache_first' })
+          .catch(() => null);
+        const lookData = lookRes?.status === 'ready' ? lookRes.data : undefined;
+        const lookNote = lookData?.['note'] as NoteFileV1 | undefined;
+        const lookBlobSha = typeof lookData?.['blobSha'] === 'string' ? lookData['blobSha'] : undefined;
+        const rawRev = lookData?.['writeRev'];
+        const rawLiveBasis = lookData?.['liveBasisHashes'];
+        const validRev = typeof rawRev === 'number' && Number.isSafeInteger(rawRev) && rawRev >= 1 ? rawRev : undefined;
+        const validBasis =
+          rawLiveBasis !== null && typeof rawLiveBasis === 'object' && !Array.isArray(rawLiveBasis)
+            ? (rawLiveBasis as Record<string, unknown>)
+            : null;
+        if (
+          lookNote
+          && lookNote.id === decodedDisk.id
+          && lookBlobSha === diskBlobSha
+          && validRev !== undefined
+          && validBasis !== null
+        ) {
+          const observedBasisHashes: Record<string, string> = {};
+          for (const [k, v] of Object.entries(validBasis)) {
+            if (typeof v === 'string') {
+              Object.defineProperty(observedBasisHashes, k, {
+                value: v,
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            }
+          }
+          return {
+            note: lookNote,
+            writeRev: validRev,
+            blobSha: lookBlobSha,
+            basisFiles: lookNote.basisFiles,
+            observedBasisHashes,
+            ...timingFields,
+          };
+        }
+      }
+
+      return {
+        note: decodedDisk,
+        ...timingFields,
       };
     } catch {
       return null;
     }
+  }
+
+  private canonicalNoteReviewPayload(input: {
+    projectId: string;
+    noteId: string;
+    writeRev: number;
+    blobSha: string;
+    observedBasisHashes: Readonly<Record<string, string>>;
+  }): string {
+    const sortedEntries = Object.keys(input.observedBasisHashes)
+      .sort()
+      .map((k) => [k, input.observedBasisHashes[k]]);
+    return JSON.stringify([input.projectId, input.noteId, input.writeRev, input.blobSha, sortedEntries]);
+  }
+
+  private signNoteReviewSnapshot(input: {
+    projectId: string;
+    noteId: string;
+    writeRev: number;
+    blobSha: string;
+    observedBasisHashes: Readonly<Record<string, string>>;
+  }): string {
+    return createHmac('sha256', this.reviewSnapshotSecret)
+      .update(this.canonicalNoteReviewPayload(input), 'utf8')
+      .digest('hex');
+  }
+
+  private verifyNoteReviewToken(input: {
+    projectId: string;
+    noteId: string;
+    writeRev: number;
+    blobSha: string;
+    observedBasisHashes: Readonly<Record<string, string>>;
+    token: string;
+  }): boolean {
+    if (!/^[0-9a-f]{64}$/i.test(input.token)) return false;
+    const expectedHex = this.signNoteReviewSnapshot(input);
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    const actualBuf = Buffer.from(input.token.toLowerCase(), 'hex');
+    return expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
   }
 }
