@@ -2540,4 +2540,43 @@ describe('运行时路径解析与最小环境变量裁剪', () => {
       await rm(tmpWs, { recursive: true, force: true });
     }
   });
+
+  it('并发 warmPathCache 单飞合并：ensureWorkspace 不覆盖孤立常驻分析器且 close() 零残留子进程', async () => {
+    const tmpWs = await mkdtemp(join(tmpdir(), 'dsh-ca-singleflight-'));
+    const svc = new CodeAnalysisService({ pythonPath: PYTHON_PATH });
+    try {
+      await writeFile(join(tmpWs, 'helper.py'), 'def py_helper(x: int) -> int:\n    return x + 1\n', 'utf8');
+      await writeFile(join(tmpWs, 'solver.cpp'), 'int cpp_solve(int n) { return n * 2; }\n', 'utf8');
+      await writeFile(join(tmpWs, 'baseline.cpp'), 'int cpp_base(int n) { return n + 2; }\n', 'utf8');
+
+      // 模拟单步并发多次 read 触发并发 warmPathCache（原 bug 会创建多个 WorkspaceEntry 并孤立常驻子进程）
+      const results = await Promise.all([
+        svc.warmPathCache(tmpWs, 'solver.cpp'),
+        svc.warmPathCache(tmpWs, 'helper.py'),
+        svc.warmPathCache(tmpWs, 'baseline.cpp'),
+        svc.warmPathCache(tmpWs, 'solver.cpp'),
+      ]);
+      expect(results.some(Boolean)).toBe(true);
+
+      const entriesMap = (svc as unknown as { entries: Map<string, unknown> }).entries;
+      expect(entriesMap.size).toBe(1);
+
+      await svc.close();
+      expect(entriesMap.size).toBe(0);
+
+      // 验证当前进程下无残留的 *-source-query.py 常驻子进程
+      if (process.platform === 'linux') {
+        const { execFileSync } = await import('node:child_process');
+        const psOut = execFileSync('ps', ['-eo', 'ppid=,args='], { encoding: 'utf8' });
+        const myChildren = psOut
+          .split('\n')
+          .map(l => l.trim())
+          .filter(l => l.startsWith(`${process.pid} `) && l.includes('source-query.py'));
+        expect(myChildren).toEqual([]);
+      }
+    } finally {
+      await svc.close();
+      await rm(tmpWs, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

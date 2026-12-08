@@ -147,6 +147,8 @@ export { captureWorktreeTreeOid, cleanupWorkspaceProbeEnv, getWorkspaceProbeGitE
 export class CodeAnalysisService {
   private static readonly MAX_WORKSPACE_ENTRIES = 16;
   private readonly entries = new Map<string, WorkspaceEntry>();
+  private readonly pendingEntries = new Map<string, Promise<WorkspaceEntry>>();
+  private closeGen = 0;
   private readonly symbolIndexes = new Map<string, PersistentCodeSymbolIndex>();
   private readonly deniedPrefixes: readonly string[];
   private readonly workingSet: WorkingSetCodeIndex;
@@ -481,99 +483,145 @@ export class CodeAnalysisService {
     const resolvedRoot = resolve(workspaceRoot);
     const blind = Boolean(opts?.excludeKnowledgeDir);
     const entryKey = blind ? `${resolvedRoot}\0blind` : resolvedRoot;
-    // 每次建立/复用入口都重新解析绑定解释器：运行期 PATH 或 venv 切换必须被检测到。
-    const pyExe = resolvePythonExecutable(this.options.pythonPath);
-    const existing = this.entries.get(entryKey);
-    if (existing) {
-      if (existing.pythonExecutable === pyExe) {
+
+    const callerCloseGen = this.closeGen;
+    for (;;) {
+      // 每次建立/复用入口都重新解析绑定解释器：运行期 PATH 或 venv 切换必须被检测到。
+      const pyExe = resolvePythonExecutable(this.options.pythonPath);
+      const inflight = this.pendingEntries.get(entryKey);
+      if (inflight) {
+        const resolved = await inflight;
+        if (
+          this.closeGen !== callerCloseGen
+          || (resolved.pythonExecutable === pyExe && this.entries.get(entryKey) === resolved)
+        ) {
+          return resolved;
+        }
+        continue;
+      }
+
+      const existing = this.entries.get(entryKey);
+      if (existing && existing.pythonExecutable === pyExe) {
         // LRU touch
         this.entries.delete(entryKey);
         this.entries.set(entryKey, existing);
         return existing;
       }
-      // 解释器已变化：先释放旧常驻分析器，再按新解释器重建，避免旧 venv 进程继续服务新缓存键。
-      await this.closeWorkspaceEntry(existing);
-      this.entries.delete(entryKey);
-    }
 
-    // 独立盲审查询必须将 `.workbench` 压入底层 PathBoundary 拒绝前缀，确保遍历与读取前即彻底跳过。
-    const effectiveDenied = blind ? [...new Set([...this.deniedPrefixes, '.workbench'])] : this.deniedPrefixes;
-    const boundary = await PathBoundary.create(resolvedRoot, {
-      deniedPrefixes: effectiveDenied,
-      maxFileBytes: 32 * 1024 * 1024,
-    });
-    const workspace: WorkspaceRef = {
-      aggregateType: 'Workspace',
-      projectId: 'dsh-workbench',
-      workspaceId: workspaceIdFor(resolvedRoot),
-    };
-    const access = createWorkspaceAccessFactory({
-      resolveRoot: async req => {
-        if (req.workspaceId !== workspace.workspaceId) {
-          return { status: 'rejected', code: 'not_found', reason: 'workspace mismatch' };
+      const startCloseGen = this.closeGen;
+      const createPromise = (async (): Promise<WorkspaceEntry> => {
+        if (existing) {
+          // 解释器已变化：先摘除并释放旧常驻分析器，再按新解释器重建，避免旧 venv 进程继续服务新缓存键。
+          this.entries.delete(entryKey);
+          await this.closeWorkspaceEntry(existing);
         }
-        return { status: 'ready', value: { root: boundary.root, workspaceRevision: 1 } };
-      },
-      authorize: async () => ({
-        status: 'ready',
-        value: {
-          subjectKey: blind ? 'dsh-workbench-reviewer' : 'dsh-workbench',
-          permissionRevision: '1',
-          allowsRead: rel => boundary.isAllowedPath(rel),
-        },
-      }),
-    });
 
-    const sourceAnalyzers = {
-      pythonPath: pyExe,
-      ...(this.options.cppLibraryPath ? { cppLibraryPath: this.options.cppLibraryPath } : {}),
-      ...(this.options.unitTimeoutMs !== undefined ? { unitTimeoutMs: this.options.unitTimeoutMs } : {}),
-      ...(this.options.languageTimeoutMs !== undefined ? { languageTimeoutMs: this.options.languageTimeoutMs } : {}),
-    };
-    const handle = createWorkspaceTools({
-      access,
-      now: () => new Date().toISOString(),
-      limits: { ...DEFAULT_WORKSPACE_LIMITS },
-      sourceAnalyzers,
-      deniedPrefixes: effectiveDenied,
-    });
-    const native = createNativeSingleFile({
-      readWorkspaceFiles: handle.readWorkspaceFiles,
-      sourceAnalyzers: {
-        pythonPath: pyExe,
-        ...(this.options.cppLibraryPath ? { cppLibraryPath: this.options.cppLibraryPath } : {}),
-      },
-    });
-    const projectSourceAccess: ProjectSourceAccess = {
-      allowed: rel => boundary.isAllowedPath(rel),
-      inventory: sig => boundary.listFiles(DEFAULT_WORKSPACE_LIMITS.maxInventoryFiles, { signal: sig }),
-      sourceIdentity: () => readSourceIdentity(boundary.root, boundary.identity),
-      read: (rel, maxBytes) => boundary.read(rel, maxBytes),
-      hostRoot: boundary.root,
-    };
-    const cppIndex = new CppSourceIndex(projectSourceAccess, {
-      pythonPath: pyExe,
-      ...(this.options.cppLibraryPath ? { libraryPath: this.options.cppLibraryPath } : {}),
-    });
-    const entry: WorkspaceEntry = {
-      root: resolvedRoot,
-      scopeId: scopeIdFor(boundary.identity, effectiveDenied),
-      workspace,
-      boundary,
-      handle,
-      native,
-      cppIndex,
-      pythonExecutable: pyExe,
-    };
-    if (this.entries.size >= CodeAnalysisService.MAX_WORKSPACE_ENTRIES) {
-      const oldest = this.entries.entries().next().value as [string, WorkspaceEntry] | undefined;
-      if (oldest) {
-        this.entries.delete(oldest[0]);
-        await this.closeWorkspaceEntry(oldest[1]);
+        // 独立盲审查询必须将 `.workbench` 压入底层 PathBoundary 拒绝前缀，确保遍历与读取前即彻底跳过。
+        const effectiveDenied = blind ? [...new Set([...this.deniedPrefixes, '.workbench'])] : this.deniedPrefixes;
+        const boundary = await PathBoundary.create(resolvedRoot, {
+          deniedPrefixes: effectiveDenied,
+          maxFileBytes: 32 * 1024 * 1024,
+        });
+        const workspace: WorkspaceRef = {
+          aggregateType: 'Workspace',
+          projectId: 'dsh-workbench',
+          workspaceId: workspaceIdFor(resolvedRoot),
+        };
+        const access = createWorkspaceAccessFactory({
+          resolveRoot: async req => {
+            if (req.workspaceId !== workspace.workspaceId) {
+              return { status: 'rejected', code: 'not_found', reason: 'workspace mismatch' };
+            }
+            return { status: 'ready', value: { root: boundary.root, workspaceRevision: 1 } };
+          },
+          authorize: async () => ({
+            status: 'ready',
+            value: {
+              subjectKey: blind ? 'dsh-workbench-reviewer' : 'dsh-workbench',
+              permissionRevision: '1',
+              allowsRead: rel => boundary.isAllowedPath(rel),
+            },
+          }),
+        });
+
+        const sourceAnalyzers = {
+          pythonPath: pyExe,
+          ...(this.options.cppLibraryPath ? { cppLibraryPath: this.options.cppLibraryPath } : {}),
+          ...(this.options.unitTimeoutMs !== undefined ? { unitTimeoutMs: this.options.unitTimeoutMs } : {}),
+          ...(this.options.languageTimeoutMs !== undefined ? { languageTimeoutMs: this.options.languageTimeoutMs } : {}),
+        };
+        const handle = createWorkspaceTools({
+          access,
+          now: () => new Date().toISOString(),
+          limits: { ...DEFAULT_WORKSPACE_LIMITS },
+          sourceAnalyzers,
+          deniedPrefixes: effectiveDenied,
+        });
+        const native = createNativeSingleFile({
+          readWorkspaceFiles: handle.readWorkspaceFiles,
+          sourceAnalyzers: {
+            pythonPath: pyExe,
+            ...(this.options.cppLibraryPath ? { cppLibraryPath: this.options.cppLibraryPath } : {}),
+          },
+        });
+        const projectSourceAccess: ProjectSourceAccess = {
+          allowed: rel => boundary.isAllowedPath(rel),
+          inventory: sig => boundary.listFiles(DEFAULT_WORKSPACE_LIMITS.maxInventoryFiles, { signal: sig }),
+          sourceIdentity: () => readSourceIdentity(boundary.root, boundary.identity),
+          read: (rel, maxBytes) => boundary.read(rel, maxBytes),
+          hostRoot: boundary.root,
+        };
+        const cppIndex = new CppSourceIndex(projectSourceAccess, {
+          pythonPath: pyExe,
+          ...(this.options.cppLibraryPath ? { libraryPath: this.options.cppLibraryPath } : {}),
+        });
+        const entry: WorkspaceEntry = {
+          root: resolvedRoot,
+          scopeId: scopeIdFor(boundary.identity, effectiveDenied),
+          workspace,
+          boundary,
+          handle,
+          native,
+          cppIndex,
+          pythonExecutable: pyExe,
+        };
+
+        // 若创建过程中发生 close()，立即释放新入口避免孤立常驻子进程。
+        if (this.closeGen !== startCloseGen) {
+          await this.closeWorkspaceEntry(entry);
+          return entry;
+        }
+
+        while (this.entries.size >= CodeAnalysisService.MAX_WORKSPACE_ENTRIES) {
+          const oldest = this.entries.entries().next().value as [string, WorkspaceEntry] | undefined;
+          if (!oldest) break;
+          this.entries.delete(oldest[0]);
+          await this.closeWorkspaceEntry(oldest[1]);
+        }
+
+        if (this.closeGen !== startCloseGen) {
+          await this.closeWorkspaceEntry(entry);
+          return entry;
+        }
+
+        const displaced = this.entries.get(entryKey);
+        if (displaced && displaced !== entry) {
+          this.entries.delete(entryKey);
+          await this.closeWorkspaceEntry(displaced);
+        }
+        this.entries.set(entryKey, entry);
+        return entry;
+      })();
+
+      this.pendingEntries.set(entryKey, createPromise);
+      try {
+        return await createPromise;
+      } finally {
+        if (this.pendingEntries.get(entryKey) === createPromise) {
+          this.pendingEntries.delete(entryKey);
+        }
       }
     }
-    this.entries.set(entryKey, entry);
-    return entry;
   }
 
   private getPersistentSymbolIndex(
@@ -1019,7 +1067,11 @@ export class CodeAnalysisService {
    * Release all cached workspace handles, clear in-memory working-set cache, and shut down resident Python / libclang analyzers.
    */
   async close(): Promise<void> {
+    this.closeGen += 1;
     await this.waitForPendingProbes();
+    while (this.pendingEntries.size > 0) {
+      await Promise.allSettled([...this.pendingEntries.values()]);
+    }
     const roots = [...new Set([...[...this.entries.values()].map(e => e.root), ...this.lastShellTreeByWorkspace.keys()])];
     this.workingSet.clear();
     this.fileGraphCache.clear();
