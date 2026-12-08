@@ -67,6 +67,7 @@ import {
   type WorkspaceEntry,
 } from './service-types.js';
 import { executeSymbolQuery } from './symbol-query.js';
+import { PersistentCodeSymbolIndex } from './symbol-index.js';
 import {
   captureWorktreeTreeOid,
   cleanupWorkspaceProbeEnv,
@@ -144,7 +145,9 @@ export { computeSymbolSignatureMapFromBytes, computeSymbolSurfaceDigest, diffSym
 export { captureWorktreeTreeOid, cleanupWorkspaceProbeEnv, getWorkspaceProbeGitEnv } from './tree-probe.js';
 
 export class CodeAnalysisService {
+  private static readonly MAX_WORKSPACE_ENTRIES = 16;
   private readonly entries = new Map<string, WorkspaceEntry>();
+  private readonly symbolIndexes = new Map<string, PersistentCodeSymbolIndex>();
   private readonly deniedPrefixes: readonly string[];
   private readonly workingSet: WorkingSetCodeIndex;
   private readonly maxRecordBytes: number;
@@ -482,7 +485,12 @@ export class CodeAnalysisService {
     const pyExe = resolvePythonExecutable(this.options.pythonPath);
     const existing = this.entries.get(entryKey);
     if (existing) {
-      if (existing.pythonExecutable === pyExe) return existing;
+      if (existing.pythonExecutable === pyExe) {
+        // LRU touch
+        this.entries.delete(entryKey);
+        this.entries.set(entryKey, existing);
+        return existing;
+      }
       // 解释器已变化：先释放旧常驻分析器，再按新解释器重建，避免旧 venv 进程继续服务新缓存键。
       await this.closeWorkspaceEntry(existing);
       this.entries.delete(entryKey);
@@ -557,8 +565,42 @@ export class CodeAnalysisService {
       cppIndex,
       pythonExecutable: pyExe,
     };
+    if (this.entries.size >= CodeAnalysisService.MAX_WORKSPACE_ENTRIES) {
+      const oldest = this.entries.entries().next().value as [string, WorkspaceEntry] | undefined;
+      if (oldest) {
+        this.entries.delete(oldest[0]);
+        await this.closeWorkspaceEntry(oldest[1]);
+      }
+    }
     this.entries.set(entryKey, entry);
     return entry;
+  }
+
+  private getPersistentSymbolIndex(
+    workspaceRoot: string,
+    opts?: { excludeKnowledgeDir?: boolean },
+  ): PersistentCodeSymbolIndex | null {
+    const resolvedRoot = resolve(workspaceRoot);
+    const blind = Boolean(opts?.excludeKnowledgeDir);
+    const key = blind ? `${resolvedRoot}\0blind` : resolvedRoot;
+    const existing = this.symbolIndexes.get(key);
+    if (existing && existing.isOpen()) {
+      this.symbolIndexes.delete(key);
+      this.symbolIndexes.set(key, existing);
+      return existing;
+    }
+    const created = new PersistentCodeSymbolIndex(resolvedRoot, {
+      disableDisk: blind || Boolean(this.options.disableCache),
+    });
+    if (this.symbolIndexes.size >= CodeAnalysisService.MAX_WORKSPACE_ENTRIES) {
+      const oldest = this.symbolIndexes.entries().next().value as [string, PersistentCodeSymbolIndex] | undefined;
+      if (oldest) {
+        this.symbolIndexes.delete(oldest[0]);
+        oldest[1].close();
+      }
+    }
+    this.symbolIndexes.set(key, created);
+    return created;
   }
 
   private callContext(entry: WorkspaceEntry, signal?: AbortSignal): CoreCallContext {
@@ -579,6 +621,7 @@ export class CodeAnalysisService {
       defaultFreshnessMode: this.options.freshnessMode ?? 'hybrid',
       ensureWorkspace: (root, ensureOpts) => this.ensureWorkspace(root, ensureOpts),
       callContext: (entry, sig) => this.callContext(entry, sig),
+      getPersistentSymbolIndex: (root, symOpts) => this.getPersistentSymbolIndex(root, symOpts),
       resolveCachedSingleFileSymbols: (entry, ctx, language, relPath, file, freshnessMode) =>
         this.resolveCachedSingleFileSymbols(entry, ctx, language, relPath, file, freshnessMode),
     };
@@ -639,7 +682,14 @@ export class CodeAnalysisService {
       const graphRes = await entry.handle.tools.captureFileGraph(ctx, { capture: cap.value.ref });
       if (graphRes.status !== 'ready') return graphRes;
 
-      if (canUseCache && (this.fileGraphGen.get(entry.root) ?? 0) === genAtStart) {
+      if (!this.options.disableCache && (this.fileGraphGen.get(entry.root) ?? 0) === genAtStart) {
+        if (!canUseCache) {
+          // strict 模式强制实读，但读取完毕后同步采样 freshnessSig 回填 L1 LRU，使紧随其后的 hybrid 调用命中热缓存。
+          const st = await computeWorkspaceFreshnessState(entry.root, entry);
+          currentSig = st.sig;
+          currentHeadOid = st.headOid;
+          currentClean = st.isClean;
+        }
         const evictedRoots = this.fileGraphCache.put(entry.root, {
           gen: genAtStart,
           freshnessSig: currentSig,
@@ -975,6 +1025,10 @@ export class CodeAnalysisService {
     this.fileGraphCache.clear();
     this.externalFactCache.clear();
     this.lastShellTreeByWorkspace.clear();
+    for (const symIdx of this.symbolIndexes.values()) {
+      symIdx.close();
+    }
+    this.symbolIndexes.clear();
     const closing = [...this.entries.values()].map(entry => this.closeWorkspaceEntry(entry));
     this.entries.clear();
     await Promise.allSettled(closing);

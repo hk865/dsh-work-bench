@@ -2,6 +2,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { lstat, mkdir, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, posix, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -572,6 +573,31 @@ export async function runLintKnowledge(
   }
 
 
+function formatStaleSummaryFromRows(rows: ReadonlyArray<{ path: string; verifyReason: VerifyReason }>): string | null {
+  if (rows.length === 0) return null;
+  const listed = rows
+    .slice(0, 8)
+    .map(r => `- ${r.path} (${r.verifyReason ?? 'external_edit'})`)
+    .join('\n');
+  const suffix = rows.length > 8 ? `\n- ...and ${rows.length - 8} more` : '';
+  return `[.workbench/ verification needed]\n${listed}${suffix}`;
+}
+
+export function runGetStaleSummarySync(
+  host: GraphServiceHost,
+  workspaceRoot: string,
+  lineRef?: string,
+): string | null {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(resolve(workspaceRoot));
+  } catch {
+    return null;
+  }
+  const rows = host.listStaleRows(repoKeyFor(realRoot), lineRef ?? host.defaultLineRef);
+  return formatStaleSummaryFromRows(rows);
+}
+
 export async function runGetStaleSummary(
   host: GraphServiceHost,workspaceRoot: string, lineRef?: string): Promise<string | null> {
     let realRoot: string;
@@ -581,12 +607,6 @@ export async function runGetStaleSummary(
       return null;
     }
     const rows = host.listStaleRows(repoKeyFor(realRoot), lineRef ?? host.defaultLineRef);
-    if (rows.length === 0) return null;
-    const listed = rows
-      .slice(0, 8)
-      .map(r => `- ${r.path} (${r.verifyReason ?? 'external_edit'})`)
-      .join('\n');
-    const suffix = rows.length > 8 ? `\n- ...and ${rows.length - 8} more` : '';
-    return `[.workbench/ verification needed]\n${listed}${suffix}`;
+    return formatStaleSummaryFromRows(rows);
   }
 

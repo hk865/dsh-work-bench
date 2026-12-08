@@ -54,7 +54,8 @@ export interface DshAgentLike {
       context(spec: {
         name: string;
         order?: number;
-        text: string | (() => string | Promise<string>);
+        interpolate?: boolean;
+        text: string | (() => string);
       }): () => void;
     };
   };

@@ -128,7 +128,7 @@ const {
   formatEffectiveStatusBadge, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
   matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
   repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
-  unicodeCaseFold, unicodeFtsRequiresExactScan, validateSafeRelativeSegment, writeFileAtomicUnderRoot,
+  normalizeForFtsTrigram, unicodeCaseFold, unicodeFtsRequiresExactScan, validateSafeRelativeSegment, writeFileAtomicUnderRoot,
 } = helpers;
 
 
@@ -160,11 +160,10 @@ export async function runFind(
     const fullPhraseLower = unicodeCaseFold(trimmed);
     const rawTerms = trimmed.length > 0 ? trimmed.split(/\s+/).filter(Boolean) : [];
     const termsLower = [...new Set(rawTerms.map(t => unicodeCaseFold(t)))];
-    const longTerms = rawTerms.filter(t => Array.from(t).length >= 3);
+    const normalizedTerms = rawTerms.map(t => normalizeForFtsTrigram(t));
+    const longTerms = normalizedTerms.filter(t => Array.from(t).length >= 3);
     const shortTermsLower = termsLower.filter(t => Array.from(t).length < 3);
-    const requiresUnicodeExactScan = rawTerms.some(
-      t => unicodeFtsRequiresExactScan(t) || unicodeFtsRequiresExactScan(unicodeCaseFold(t)),
-    );
+    const requiresUnicodeExactScan = rawTerms.some(t => unicodeFtsRequiresExactScan(t));
 
     type RankedHit = {
       hit: GraphFindHit;
@@ -202,6 +201,14 @@ export async function runFind(
       };
 
       let rows: NoteCandidateRow[];
+      const derivedIndex = host.getDerivedIndex(realRoot);
+      const isPureCjkQuery =
+        longTerms.length === 0
+        && rawTerms.length > 0
+        && rawTerms.length <= 8
+        && !requiresUnicodeExactScan
+        && rawTerms.every(t => /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u.test(t));
+
       if (longTerms.length > 0 && longTerms.length <= 8 && !requiresUnicodeExactScan) {
         ensureSqliteScopeHash(host.store.db);
         const matchExpr = longTerms.map(t => ftsTrigramPhrase(t)).join(' AND ');
@@ -219,34 +226,60 @@ export async function runFind(
           )
           .all(repoKey, lineRef, matchExpr) as NoteCandidateRow[];
 
-        // extraAnchors 不在 FTS 列内；以 json_each + 参数化 LIKE 结合 Unicode 大小写规范化拉取潜在候选，随后由 matchPositionMetrics 校验全词命中。
+        // 通过派生索引 `derived_blob_anchors` 覆盖索引查找 extraAnchors 命中，消除全表 `json_each(meta_json)` 扫描。
         const seenDocIds = new Set(rows.map(r => Number(r.doc_id)));
-        const anchorLikeClauses = longTerms
-          .map(() => `wb_unicode_lower(a.value) LIKE ? ESCAPE '\\'`)
-          .join(' OR ');
-        const anchorLikeParams = longTerms.map(t => `%${escapeSqlLike(unicodeCaseFold(t))}%`);
-        const extraRows = host.store.db
-          .prepare(
-            `SELECT kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json,
-                    f.note_id, f.anchor, f.topic, f.conclusion, f.body,
-                    0.0 AS raw_bm25, '' AS body_snippet, '' AS auto_snippet
-             FROM workbench_knowledge_files kf
-             JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
-             WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'
-               AND json_valid(kf.meta_json) = 1
-               AND json_type(kf.meta_json) = 'object'
-               AND json_type(kf.meta_json, '$.anchors') = 'array'
-               AND EXISTS (
-                 SELECT 1 FROM json_each(kf.meta_json, '$.anchors') a
-                 WHERE a.type = 'text' AND (${anchorLikeClauses})
-               )`,
-          )
-          .all(repoKey, lineRef, ...anchorLikeParams) as NoteCandidateRow[];
-        for (const er of extraRows) {
-          if (!seenDocIds.has(Number(er.doc_id))) {
-            seenDocIds.add(Number(er.doc_id));
-            rows.push(er);
+        const anchorCandidateIds = derivedIndex
+          .findDocIdsByAnchorTerms(host.store.db, repoKey, lineRef, longTerms.map(t => unicodeCaseFold(t)))
+          .filter(id => !seenDocIds.has(id));
+        if (anchorCandidateIds.length > 0) {
+          const placeholders = anchorCandidateIds.map(() => '?').join(', ');
+          const extraRows = host.store.db
+            .prepare(
+              `SELECT kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json,
+                      f.note_id, f.anchor, f.topic, f.conclusion, f.body,
+                      0.0 AS raw_bm25, '' AS body_snippet, '' AS auto_snippet
+               FROM workbench_knowledge_files kf
+               JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+               WHERE kf.doc_id IN (${placeholders})`,
+            )
+            .all(...anchorCandidateIds) as NoteCandidateRow[];
+          for (const er of extraRows) {
+            if (!seenDocIds.has(Number(er.doc_id))) {
+              seenDocIds.add(Number(er.doc_id));
+              rows.push(er);
+            }
           }
+        }
+      } else if (isPureCjkQuery) {
+        // 2 字及以上或单字中文查询直接走派生索引无正文 CJK 2-gram/1-gram FTS5，避免全表扫正文。
+        const candidateDocIds = derivedIndex.searchNoteDocIds(host.store.db, repoKey, lineRef, rawTerms);
+        if (candidateDocIds !== null) {
+          if (candidateDocIds.length === 0) {
+            rows = [];
+          } else {
+            const placeholders = candidateDocIds.map(() => '?').join(', ');
+            rows = host.store.db
+              .prepare(
+                `SELECT kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json,
+                        f.note_id, f.anchor, f.topic, f.conclusion, f.body,
+                        0.0 AS raw_bm25, '' AS body_snippet, '' AS auto_snippet
+                 FROM workbench_knowledge_files kf
+                 JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+                 WHERE kf.doc_id IN (${placeholders})`,
+              )
+              .all(...candidateDocIds) as NoteCandidateRow[];
+          }
+        } else {
+          rows = host.store.db
+            .prepare(
+              `SELECT kf.doc_id, kf.path, kf.blob_sha, kf.verify_state, kf.verify_reason, kf.meta_json,
+                      f.note_id, f.anchor, f.topic, f.conclusion, f.body,
+                      0.0 AS raw_bm25, '' AS body_snippet, '' AS auto_snippet
+               FROM workbench_knowledge_files kf
+               JOIN workbench_notes_fts f ON f.rowid = kf.doc_id
+               WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note'`,
+            )
+            .all(repoKey, lineRef) as NoteCandidateRow[];
         }
       } else {
         rows = host.store.db
@@ -272,9 +305,12 @@ export async function runFind(
         const extraAnchors = Array.isArray(meta['extraAnchors'])
           ? meta['extraAnchors'].filter((x): x is string => typeof x === 'string')
           : [];
+        const allAnchors = Array.isArray(meta['anchors'])
+          ? meta['anchors'].filter((x): x is string => typeof x === 'string')
+          : [];
         const fieldsByTier = [
           { tier: 3, values: [row.topic] },
-          { tier: 2, values: [row.anchor, ...extraAnchors, row.conclusion] },
+          { tier: 2, values: [row.anchor, ...extraAnchors, ...allAnchors, row.conclusion] },
           { tier: 1, values: [row.body] },
         ] as const;
 

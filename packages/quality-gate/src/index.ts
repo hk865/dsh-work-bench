@@ -231,6 +231,20 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     return id.slice('worker-'.length) || id;
   };
 
+const SAFE_READONLY_OR_TEST_CMD_RE =
+  /^\s*(?:(?:pnpm|npm|yarn)\s+(?:(?:-r|--recursive|--filter\s+\S+)\s+)*(?:test|typecheck|lint|check)\b|(?:npx\s+)?(?:vitest|jest|pytest|tsc\s+--noEmit|eslint|ruff)\b|git\s+(?:status|diff|log|show|rev-parse|branch\s+(?:-a|-v|--list))\b|(?:grep|rg|ls|cat|head|tail|wc|find)\b)/i;
+const SHELL_MUTATION_OPERATOR_RE = /[><]|&&|\|\||;|\$\(|`|\b(?:rm|mv|cp|chmod|chown|git\s+(?:push|commit|reset|clean|checkout|merge|rebase)|npm\s+install|pnpm\s+(?:add|install)|curl|wget)\b/i;
+
+function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): boolean {
+  if (toolName !== 'bash' && toolName !== 'pwsh' && toolName !== 'shell') return false;
+  const cmd =
+    args && typeof args === 'object' && typeof (args as { command?: unknown }).command === 'string'
+      ? (args as { command: string }).command.trim()
+      : '';
+  if (!cmd || SHELL_MUTATION_OPERATOR_RE.test(cmd)) return false;
+  return SAFE_READONLY_OR_TEST_CMD_RE.test(cmd);
+}
+
   const k3Tracker = createAgentK3Tracker();
   const activeEvaluations = new Set<Promise<unknown>>();
   let closing = false;
@@ -245,9 +259,11 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     const args = rawExec.arguments ?? rawExec.args;
     // Pre-PR 触发器本身的 result 不作为普通活动污染下一窗口。
     if (service.isPrePrInterceptTarget(rawExec.name, args)) return;
+    const isErr = isErrorToolResult(rawResult);
     k3Tracker.recordToolResult(agentId, rawExec.name, {
       callId: extractToolCallId(rawExec),
-      isError: isErrorToolResult(rawResult),
+      isError: isErr,
+      containedError: isErr && isContainedReadonlyOrTestShellError(rawExec.name, args),
     });
   });
 

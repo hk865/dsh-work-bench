@@ -1,6 +1,7 @@
 /** `@dsh-workbench/workbench-graph` 服务公共类型、常量与内部宿主协作者契约。 */
 
 import type { CodeAnalysisService, FreshnessMode, ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
+import type { DerivedWorkbenchIndex } from './derived-index.js';
 
 import type { SnapshotAnchors, WorkspaceAnchor } from './anchor.js';
 
@@ -615,6 +616,7 @@ export interface GraphServiceHost {
     signal?: AbortSignal,
   ) => Promise<ReconcileReport>;
   getCodeAnalysis(): CodeAnalysisService;
+  getDerivedIndex(workspaceRoot: string): DerivedWorkbenchIndex;
   withNoteLock<T>(realRoot: string, noteId: string, fn: (lease: { isValid: () => boolean }) => Promise<T>): Promise<T>;
   isNoteLocked?(realRoot: string, noteId: string): boolean;
   resolveUniqueNoteLocation(realRoot: string, repoKey: string, lineRef: string, noteId: string): Promise<

@@ -38,6 +38,13 @@ export interface WorkspaceGitReadAccess {
     Promise<WorkspaceResult<{ commit: string; bytes: Uint8Array }>>;
   readTree(input: { commit: string; prefix: string | null; maxEntries: number; maxBytes: number }):
     Promise<WorkspaceResult<{ commit: string; files: readonly ({ path: string } & GitFileIdentity)[] }>>;
+  /** Optional batch blob reader (`git cat-file --batch`) eliminating per-file git subprocess storms. */
+  readBlobsBatch?(input: {
+    commit: string;
+    objectIds: readonly string[];
+    maxFileBytes: number;
+    maxTotalBytes: number;
+  }): Promise<WorkspaceResult<Map<string, Uint8Array>>>;
   /** §10 item 1 observation inventory at the authorized root (which may be a repo subdirectory). */
   listProjectFiles(): Promise<GitProjectFileListing>;
   /** §11.4 ignored compile databases in a git work tree; outside one the caller must not use them. */

@@ -358,10 +358,11 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
 
     const tsPage1 = await service.querySymbols(repo, { language: 'typescript', prefix: 'src', limit: 1, offset: 0 });
     expect(tsPage1.status).toBe('ready');
+    expect(tsPage1.engine).toBe('typescript-persistent-index');
     expect(tsPage1.items).toHaveLength(1);
     expect(tsPage1.hasMore).toBe(true);
     expect(tsPage1.nextOffset).toBe(1);
-    expect(tsCaptureCalls).toBe(1);
+    expect(tsCaptureCalls).toBe(0);
 
     // 2) Python >50 files must report complete=false and coverageReason
     await mkdir(join(repo, 'py_many'), { recursive: true });
@@ -2508,4 +2509,35 @@ describe('运行时路径解析与最小环境变量裁剪', () => {
     },
     30_000,
   );
+
+  it('Phase 1 持久符号索引：走 PathBoundary 读取、前缀查询不驱逐兄弟缓存、文件转二进制清除旧符号且 Python 列号精确', async () => {
+    const { extractPythonSymbolsFast } = await import('../src/symbol-index.js');
+    const pySyms = extractPythonSymbolsFast('def f():\n    return 1\n');
+    expect(pySyms[0]).toMatchObject({ name: 'f', line: 1, column: 5 });
+
+    const tmpWs = await mkdtemp(join(tmpdir(), 'dsh-ca-symidx-'));
+    const svc = new CodeAnalysisService();
+    try {
+      await mkdir(join(tmpWs, 'a'), { recursive: true });
+      await mkdir(join(tmpWs, 'b'), { recursive: true });
+      await writeFile(join(tmpWs, 'a/alpha.ts'), 'export function alphaToken() { return 1; }\n', 'utf8');
+      await writeFile(join(tmpWs, 'b/beta.ts'), 'export function betaToken() { return 2; }\n', 'utf8');
+
+      // 先全仓索引，再按 prefix='a' 查询，验证不会误删 b/beta.ts
+      const full1 = await svc.querySymbols(tmpWs, { language: 'typescript', query: 'Token' });
+      expect(full1.items.map(i => i.name).sort()).toEqual(['alphaToken', 'betaToken']);
+      const prefixA = await svc.querySymbols(tmpWs, { language: 'typescript', prefix: 'a', query: 'Token' });
+      expect(prefixA.items.map(i => i.name)).toEqual(['alphaToken']);
+      const full2 = await svc.querySymbols(tmpWs, { language: 'typescript', query: 'betaToken' });
+      expect(full2.items.map(i => i.name)).toEqual(['betaToken']);
+
+      // 把 a/alpha.ts 覆写为含 NUL 二进制文件，旧符号必须立即清除而非返回幽灵命中
+      await writeFile(join(tmpWs, 'a/alpha.ts'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+      const afterBinary = await svc.querySymbols(tmpWs, { language: 'typescript', query: 'alphaToken' });
+      expect(afterBinary.items).toEqual([]);
+    } finally {
+      await svc.close();
+      await rm(tmpWs, { recursive: true, force: true });
+    }
+  });
 });

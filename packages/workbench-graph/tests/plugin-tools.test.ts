@@ -62,8 +62,8 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
     });
 
     const workerTools: DshToolDefinition[] = [];
-    const workerContexts: Array<{ name: string; text: string | (() => string | Promise<string>) }> = [];
-    const masterContexts: Array<{ name: string; text: string | (() => string | Promise<string>) }> = [];
+    const workerContexts: Array<{ name: string; interpolate?: boolean; text: string | (() => string) }> = [];
+    const masterContexts: Array<{ name: string; interpolate?: boolean; text: string | (() => string) }> = [];
 
     const mockWorker = {
       id: 'worker-t1',
@@ -76,7 +76,7 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
           },
         },
         systemPrompt: {
-          context: (spec: { name: string; order?: number; text: string | (() => string | Promise<string>) }) => {
+          context: (spec: { name: string; order?: number; interpolate?: boolean; text: string | (() => string) }) => {
             workerContexts.push(spec);
             return () => undefined;
           },
@@ -92,7 +92,7 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
           register: () => () => undefined,
         },
         systemPrompt: {
-          context: (spec: { name: string; order?: number; text: string | (() => string | Promise<string>) }) => {
+          context: (spec: { name: string; order?: number; interpolate?: boolean; text: string | (() => string) }) => {
             masterContexts.push(spec);
             return () => undefined;
           },
@@ -144,14 +144,19 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
     expect(looked['status']).toBe('ready');
     expect(String(looked['summary'])).toContain('Module `app`');
 
-    // Verify dynamic systemPrompt.context updates lazily after external edit
+    // Verify dynamic systemPrompt.context is strictly synchronous (no Promise) with interpolate: false
+    expect(workerContexts[0]!.interpolate).toBe(false);
     const provider = workerContexts[0]!.text;
     expect(typeof provider).toBe('function');
     if (typeof provider === 'function') {
-      expect(await provider()).toBe('');
+      const firstVal = provider();
+      expect(typeof firstVal).toBe('string');
+      expect(firstVal).toBe('');
       await writeFile(join(repo, '.workbench/architecture.json'), '{"crossWorkspace":{"contains":[],"dependsOn":[]},"modules":[]}\n', 'utf8');
       await ctx.workbenchGraph.reconcile(repo, { trigger: 'manual' });
-      expect(await provider()).toContain('.workbench/architecture.json');
+      const secondVal = provider();
+      expect(typeof secondVal).toBe('string');
+      expect(secondVal).toContain('.workbench/architecture.json');
     }
   }, 20_000);
 

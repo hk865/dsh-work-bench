@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeForFtsTrigram } from './note-helpers.js';
 
 export const WORKBENCH_SCHEMA_VERSION = 3;
 
@@ -123,6 +124,9 @@ const INDEX_STATEMENTS: readonly string[] = [
     ON workbench_epics (repo_key, status, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS workbench_gate_ticket
     ON workbench_gate_runs (ticket_id, attempt DESC)`,
+  `CREATE INDEX IF NOT EXISTS workbench_gate_epic_node
+    ON workbench_gate_runs (json_extract(evidence_json, '$.epicId'), json_extract(evidence_json, '$.nodeId'), created_at ASC, attempt ASC)
+    WHERE json_valid(evidence_json) = 1`,
 ];
 
 function extractLegacyEntityId(kind: string, metaJson: string): string | null {
@@ -232,10 +236,10 @@ function migrateKnowledgeFilesV1ToV2(db: DatabaseSync): void {
         docIds[0]!,
         row.repo_key,
         row.note_id,
-        row.anchor,
-        row.topic,
-        row.conclusion,
-        row.body,
+        normalizeForFtsTrigram(row.anchor),
+        normalizeForFtsTrigram(row.topic),
+        normalizeForFtsTrigram(row.conclusion),
+        normalizeForFtsTrigram(row.body),
       );
     }
   }
@@ -383,6 +387,58 @@ export function ensureWorkbenchSchema(store: WorkbenchSqlStore): void {
 
     for (const ddl of INDEX_STATEMENTS) {
       store.db.exec(ddl);
+    }
+
+    // 一次性幂等规范化既有 FTS5 文本中的非 ASCII 连字与特殊大小写折叠字符（不改动表结构，仅对变化行原地重写）。
+    let ftsNormDone = false;
+    if (kv.present) {
+      const normRow = store.db
+        .prepare(
+          kv.keyCol === 'k'
+            ? 'SELECT v AS val FROM kv WHERE k = ?'
+            : 'SELECT value AS val FROM kv WHERE "key" = ?',
+        )
+        .get('workbench-fts-norm') as { val?: unknown } | undefined;
+      ftsNormDone = normRow?.val === '1';
+    }
+    if (!ftsNormDone) {
+      const ftsRows = store.db
+        .prepare('SELECT rowid, repo_key, note_id, anchor, topic, conclusion, body FROM workbench_notes_fts')
+        .all() as Array<{
+          rowid: number | bigint;
+          repo_key: string;
+          note_id: string;
+          anchor: string;
+          topic: string;
+          conclusion: string;
+          body: string;
+        }>;
+      const delStmt = store.db.prepare('DELETE FROM workbench_notes_fts WHERE rowid = ?');
+      const insStmt = store.db.prepare(
+        'INSERT INTO workbench_notes_fts (rowid, repo_key, note_id, anchor, topic, conclusion, body) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const r of ftsRows) {
+        const na = normalizeForFtsTrigram(r.anchor);
+        const nt = normalizeForFtsTrigram(r.topic);
+        const nc = normalizeForFtsTrigram(r.conclusion);
+        const nb = normalizeForFtsTrigram(r.body);
+        if (na !== r.anchor || nt !== r.topic || nc !== r.conclusion || nb !== r.body) {
+          const rid = Number(r.rowid);
+          delStmt.run(rid);
+          insStmt.run(rid, r.repo_key, r.note_id, na, nt, nc, nb);
+        }
+      }
+      if (kv.present) {
+        if (kv.keyCol === 'k') {
+          store.db
+            .prepare('INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')
+            .run('workbench-fts-norm', '1');
+        } else {
+          store.db
+            .prepare('INSERT INTO kv("key", value) VALUES (?, ?) ON CONFLICT("key") DO UPDATE SET value = excluded.value')
+            .run('workbench-fts-norm', '1');
+        }
+      }
     }
 
     if (kv.present && (storedVersion === null || storedVersion < WORKBENCH_SCHEMA_VERSION)) {

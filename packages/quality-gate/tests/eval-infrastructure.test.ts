@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EpicRecord, OverlapGateRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
 import {
   candidateSlugOf,
+  createAgentK3Tracker,
   deriveWorkspaceSkillCandidates,
+  effectsOf,
   exportEpicEvalBundle,
   extractSkillCandidatesFromEvidence,
   formatEvalBundleJsonl,
@@ -289,5 +291,50 @@ describe('@dsh-workbench/quality-gate online Eval infrastructure', () => {
     const symlinkTarget = join(workspace, '.workbench', 'skills', 'eval-symlink.md');
     await symlink('/etc/hosts', symlinkTarget);
     await expect(writeWorkspaceSkillOverrideSafe(workspace, 'eval-symlink', md)).rejects.toThrow(/符号链接/);
+
+    // Once installed in .workbench/skills/, deriving candidates again skips duplicate rework boilerplate.
+    const derivedAfterInstall = deriveWorkspaceSkillCandidates({
+      epics: [epic, { ...epic, id: 'epic-9999-second' } as unknown as EpicRecord],
+      gateRunsByEpic: gateRuns,
+      workspaceRoot: workspace,
+    });
+    expect(derivedAfterInstall).toHaveLength(0);
+  });
+
+  it('deduplicates skill candidates across multiple epics and prevents K3 false-positives on read-only/contained errors', () => {
+    const epic1 = {
+      id: 'epic_aaa',
+      title: 'Epic 1',
+      nodes: [{ id: 'n1', attempts: [{ status: 'failed' }, { status: 'passed' }] }],
+    } as unknown as EpicRecord;
+    const epic2 = {
+      id: 'epic_bbb',
+      title: 'Epic 2',
+      nodes: [{ id: 'n2', attempts: [{ status: 'failed' }, { status: 'passed' }] }],
+    } as unknown as EpicRecord;
+
+    const deduped = deriveWorkspaceSkillCandidates({
+      epics: [epic1, epic2],
+      gateRunsByEpic: new Map(),
+      workspaceRoot: workspace,
+    });
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]!.candidate.evidenceNodeIds).toEqual(['n1', 'n2']);
+
+    const tracker = createAgentK3Tracker();
+    // Read-only error (e.g. missing file / grep 0 matches) must NOT lock K3 to unknown.
+    tracker.recordPreExecute('w-k3', 'read', 'r1');
+    tracker.recordToolResult('w-k3', 'read', { callId: 'r1', isError: true });
+    expect(effectsOf(tracker.snapshot('w-k3'))).toBe('none');
+
+    // Contained test error (e.g. TDD red vitest run) must NOT lock K3 to unknown.
+    tracker.recordPreExecute('w-k3', 'bash', 'b1');
+    tracker.recordToolResult('w-k3', 'bash', { callId: 'b1', isError: true, containedError: true });
+    expect(effectsOf(tracker.snapshot('w-k3'))).toBe('none');
+
+    // Uncontained mutating process error STILL locks K3 to unknown.
+    tracker.recordPreExecute('w-k3', 'bash', 'b2');
+    tracker.recordToolResult('w-k3', 'bash', { callId: 'b2', isError: true });
+    expect(effectsOf(tracker.snapshot('w-k3'))).toBe('unknown');
   });
 });

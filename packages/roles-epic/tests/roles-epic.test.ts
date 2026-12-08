@@ -406,10 +406,13 @@ describe('@dsh-workbench/roles-epic', () => {
         c => (c as { name?: string }).name === 'dsh-workbench-role-context',
       );
       expect(advisorRoleContexts).toHaveLength(1);
+      expect((advisorRoleContexts[0] as { interpolate?: boolean }).interpolate).toBe(false);
       const renderedAdvisorCtx =
         typeof advisorRoleContexts[0]!.text === 'function'
-          ? await advisorRoleContexts[0]!.text()
+          ? advisorRoleContexts[0]!.text()
           : advisorRoleContexts[0]!.text;
+      // 严禁返回 Promise（DSH SystemPrompt.context 为同步装配协议）
+      expect(typeof renderedAdvisorCtx).toBe('string');
       expect(renderedAdvisorCtx).toContain('[architecture_summary @');
       expect(renderedAdvisorCtx).toContain('core-mod');
 

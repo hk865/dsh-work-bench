@@ -22,6 +22,7 @@ import {
   type StaleKnowledgeProjectionRow,
 } from './context-projection.js';
 import { isTrackedKnowledgePath, probeGitStatusV2 } from './git-probe.js';
+import { DerivedWorkbenchIndex, deleteDerivedIndexFiles, resolveDerivedIndexPath } from './derived-index.js';
 import { loadSqlBuiltinSlicePage, sqlScopeRevision } from './projection-sql.js';
 import { inSqliteReadSnapshot } from './sqlite-hash.js';
 import {
@@ -40,7 +41,7 @@ import {
   upsertCleanKnowledgeRow as runUpsertCleanKnowledgeRow,
   upsertKnowledgeAndSyncFts as runUpsertKnowledgeAndSyncFts,
 } from './knowledge-store-ops.js';
-import { runGetStaleSummary, runLintKnowledge } from './lint-ops.js';
+import { runGetStaleSummary, runGetStaleSummarySync, runLintKnowledge } from './lint-ops.js';
 import { hasDecodeError, parseMetaJson, repoKeyFor, unicodeCaseFold } from './note-helpers.js';
 import { runArchiveNote, runRecordNote, runVerifyNote } from './note-ops.js';
 import { runFind, runLook } from './query-ops.js';
@@ -478,6 +479,8 @@ export class WorkbenchGraphService {
   private readonly knowledgeAnchorsByScope = new Map<string, WorkspaceAnchor>();
   // 进程内缓存经 PathBoundary 校验过的正式目录快照，供同步碰撞雷达直接复用而绝不裸读磁盘。
   private readonly verifiedCatalogCache = new Map<string, LoadedArchitectureCatalog>();
+  // 可随时删除重建的派生索引库（`.workbench/local/index.sqlite` 或 `:memory:`），最多保留 16 个工作区句柄。
+  private readonly derivedIndexes = new Map<string, DerivedWorkbenchIndex>();
   private readonly runReconcileBound = (
     workspaceRoot: string,
     opts: { lineRef?: string; trigger?: ReconcileTrigger },
@@ -1026,6 +1029,7 @@ export class WorkbenchGraphService {
       knowledgeAnchorsByScope: this.knowledgeAnchorsByScope,
       runReconcileBound: this.runReconcileBound,
       getCodeAnalysis: () => this.getCodeAnalysis(),
+      getDerivedIndex: workspaceRoot => this.getDerivedIndex(workspaceRoot),
       withNoteLock: (realRoot, noteId, fn) => this.withNoteLock(realRoot, noteId, fn),
       isNoteLocked: (realRoot, noteId) => this.isNoteLocked(realRoot, noteId),
       resolveUniqueNoteLocation: (realRoot, repoKey, lineRef, noteId) =>
@@ -1207,6 +1211,9 @@ export class WorkbenchGraphService {
   async lintKnowledge(workspaceRoot: string, opts: KnowledgeLintOptions = {}, signal?: AbortSignal): Promise<KnowledgeDriftReport> {
     return runLintKnowledge(this.asHost(), workspaceRoot, opts, signal);
   }
+  getStaleSummarySync(workspaceRoot: string, lineRef?: string): string | null {
+    return runGetStaleSummarySync(this.asHost(), workspaceRoot, lineRef);
+  }
   async getStaleSummary(workspaceRoot: string, lineRef?: string): Promise<string | null> {
     return runGetStaleSummary(this.asHost(), workspaceRoot, lineRef);
   }
@@ -1226,8 +1233,51 @@ export class WorkbenchGraphService {
     return runCheckSemanticLinks(this.asHost(), workspaceRoot, requests);
   }
 
+  /**
+   * 获取或惰性打开工作区的可重建派生索引库（`.workbench/local/index.sqlite` 或 `:memory:`）。
+   * 若磁盘文件被外部删除，可调用 `resetDerivedIndex` 或下次冷启动自动重建。
+   */
+  getDerivedIndex(workspaceRoot: string): DerivedWorkbenchIndex {
+    const key = resolve(workspaceRoot);
+    const existing = this.derivedIndexes.get(key);
+    if (existing && existing.isOpen()) {
+      // LRU touch
+      this.derivedIndexes.delete(key);
+      this.derivedIndexes.set(key, existing);
+      return existing;
+    }
+    const dbPath = resolveDerivedIndexPath(key);
+    const created = new DerivedWorkbenchIndex(dbPath);
+    if (this.derivedIndexes.size >= 16) {
+      const oldest = this.derivedIndexes.entries().next().value as [string, DerivedWorkbenchIndex] | undefined;
+      if (oldest) {
+        this.derivedIndexes.delete(oldest[0]);
+        oldest[1].close();
+      }
+    }
+    this.derivedIndexes.set(key, created);
+    return created;
+  }
+
+  /** 关闭并删除工作区的派生索引缓存（用于灾备测试或手动重建，零数据丢失）。 */
+  resetDerivedIndex(workspaceRoot: string, removeFiles = false): void {
+    const key = resolve(workspaceRoot);
+    const existing = this.derivedIndexes.get(key);
+    if (existing) {
+      this.derivedIndexes.delete(key);
+      existing.close();
+    }
+    if (removeFiles) {
+      deleteDerivedIndexFiles(key);
+    }
+  }
+
   async close(): Promise<void> {
     await this.scheduler.close();
+    for (const idx of this.derivedIndexes.values()) {
+      idx.close();
+    }
+    this.derivedIndexes.clear();
     if (this.ownedCodeAnalysis) {
       await this.ownedCodeAnalysis.close();
       this.ownedCodeAnalysis = null;

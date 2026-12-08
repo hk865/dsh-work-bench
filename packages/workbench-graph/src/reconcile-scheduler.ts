@@ -68,6 +68,7 @@ type ProbeBaseline =
       oid: string | null;
       head: string | null;
       dirtyPaths: Set<string>;
+      dirtyPathsFingerprint: string | null;
       ignoredBasisFingerprint: string | null;
     }
   | {
@@ -446,11 +447,18 @@ export class ReconcileScheduler {
                 }
               }
 
+              let dirtyPathsFingerprint: string | null = '';
+              if (currentRelevantDirty.size > 0) {
+                dirtyPathsFingerprint = await this.computeBasisFingerprint(
+                  realRoot,
+                  [...currentRelevantDirty],
+                  this.lifecycle.signal,
+                );
+                if (this.closing) break;
+              }
+
               const prev = state.baseline;
               const hasPending = this.hasPending(repoKey, lineRef);
-              const unionHasRelevant =
-                currentRelevantDirty.size > 0
-                || (prev?.kind === 'git' && prev.dirtyPaths.size > 0);
               const changed =
                 hasPending
                 || uncoveredBasis
@@ -459,7 +467,8 @@ export class ReconcileScheduler {
                 || prev.kind !== 'git'
                 || prev.oid !== probe.oid
                 || prev.head !== probe.head
-                || unionHasRelevant
+                || dirtyPathsFingerprint === null
+                || prev.dirtyPathsFingerprint !== dirtyPathsFingerprint
                 || !sameStringSet(prev.dirtyPaths, currentRelevantDirty)
                 || prev.ignoredBasisFingerprint !== ignoredBasisFingerprint;
 
@@ -525,6 +534,7 @@ export class ReconcileScheduler {
                   oid: probe.oid,
                   head: probe.head,
                   dirtyPaths: currentRelevantDirty,
+                  dirtyPathsFingerprint,
                   ignoredBasisFingerprint,
                 };
               } else {

@@ -7,6 +7,7 @@ import { MAX_COMPARISON_BYTES, scopeContains } from './workspace-read.js';
 import { OBSERVATION_INVENTORY_CAPACITY, isSafeSourcePath, isSourcePath, ProjectSourceFailure } from './project-source-snapshot.js';
 import { captureTextSource, type TextSourceSnapshot } from './text-source-snapshot.js';
 import { duplicateCandidates, DUPLICATE_LIMITS } from './duplicate-candidates.js';
+import { gitBlobId, pickObjectFormat } from './workspace-change-capture.js';
 
 /**
  * Trusted binding for one already-authorized WorkspaceReadAccess. The root-handle getter is
@@ -474,6 +475,72 @@ export function createWorkspaceGitReadAccess(binding: WorkspaceGitReadBinding): 
         return { status: 'ready', value: { commit: input.commit, files } };
       } finally { await closeHandle(handle); }
     },
+    async readBlobsBatch(input) {
+      binding.live();
+      if (!isCompleteCommitOid(input.commit)) return rejected('invalid', 'commit must be a full lowercase commit id');
+      if (!Number.isSafeInteger(input.maxFileBytes) || input.maxFileBytes < 1) return rejected('invalid', 'maxFileBytes must be a positive safe integer');
+      if (!Number.isSafeInteger(input.maxTotalBytes) || input.maxTotalBytes < 1) return rejected('invalid', 'maxTotalBytes must be a positive safe integer');
+      const uniqueOids = [...new Set(input.objectIds)];
+      if (uniqueOids.length === 0) return { status: 'ready', value: new Map<string, Uint8Array>() };
+      for (const oid of uniqueOids) {
+        if (!isCompleteCommitOid(oid)) return rejected('invalid', 'blob object id must be a full lowercase OID');
+      }
+      const handle = await binding.acquireRootHandle();
+      try {
+        if (binding.signal.aborted) return cancelled();
+        const repository = await openRepository(handle, binding.signal);
+        if (repository.status !== 'ready') return repository;
+        const verified = await checkCommit(repository.value.cwd, input.commit, repository.value.objectFormat, binding.signal);
+        if (verified.status !== 'ready') return verified;
+        const headerBudget = uniqueOids.length * 128;
+        const maxStdout = input.maxTotalBytes + headerBudget;
+        const stdin = Buffer.from(uniqueOids.join('\n') + '\n', 'ascii');
+        const batch = await runGitProcess({
+          cwd: repository.value.cwd,
+          args: ['cat-file', '--batch'],
+          stdin,
+          maxStdout,
+          signal: binding.signal,
+        });
+        if (batch.aborted) return cancelled();
+        if (batch.timedOut || batch.stderrOverflow) return rejected('unavailable', 'the historical blobs could not be read');
+        if (batch.stdoutOverflow) return rejected('capacity', 'the historical side exceeds the configured content capacity; choose a narrower prefix');
+        if (batch.code !== 0) return rejected('unavailable', 'the historical blobs could not be read');
+
+        const buf = batch.stdout;
+        const result = new Map<string, Uint8Array>();
+        let offset = 0;
+        let totalBlobBytes = 0;
+        for (const expectedOid of uniqueOids) {
+          const nl = buf.indexOf(10, offset);
+          if (nl < 0) return rejected('unavailable', 'Git batch output truncated');
+          const headerLine = buf.subarray(offset, nl).toString('ascii');
+          offset = nl + 1;
+          if (headerLine.endsWith(' missing')) {
+            return rejected('not_found', `the referenced blob is missing from this repository: ${expectedOid}`);
+          }
+          const parts = headerLine.split(' ');
+          if (parts.length !== 3) return rejected('unavailable', 'Git returned a malformed batch header');
+          const [oid, objectType, sizeStr] = parts;
+          if (oid !== expectedOid) return rejected('unavailable', 'Git returned an unexpected batch object order');
+          if (objectType !== 'blob') return unsupported('the tree entry is not a regular blob');
+          const size = Number(sizeStr);
+          if (!Number.isSafeInteger(size) || size < 0) return rejected('unavailable', 'Git returned an invalid blob size');
+          if (size > input.maxFileBytes) {
+            return rejected('capacity', 'the historical blob exceeds maxBytes; retry with a larger trusted limit');
+          }
+          totalBlobBytes += size;
+          if (totalBlobBytes > input.maxTotalBytes) {
+            return rejected('capacity', 'the historical side exceeds the configured content capacity; choose a narrower prefix');
+          }
+          if (offset + size + 1 > buf.length) return rejected('unavailable', 'Git batch body truncated');
+          const body = Buffer.from(buf.subarray(offset, offset + size));
+          offset += size + 1; // skip trailing '\n'
+          result.set(oid, body);
+        }
+        return { status: 'ready', value: result };
+      } finally { await closeHandle(handle); }
+    },
     async listProjectFiles() {
       binding.live();
       const handle = await binding.acquireRootHandle();
@@ -655,32 +722,28 @@ export async function compareGitWorkingTree(
     ? { before: gitVersion, after: { kind: 'working_tree' } }
     : { before: { kind: 'working_tree' }, after: gitVersion };
 
-  // Historical side: one bounded tree listing, then the existing strict single-file reader for
-  // the original bytes. The real Git tree mode is carried straight through; digest/sizeBytes are
-  // the raw blob bytes, never the Git object id and never a re-encoding of the decoded body.
+  // Historical side: one bounded tree listing. Current side: single bounded text pass (using git's
+  // ignore-aware observation inventory when available so gitignored binaries like node_modules/*.node
+  // do not reject the diff). Unmodified files reuse current bytes with 0 git blob subprocesses;
+  // only modified/deleted historical blobs are fetched in ONE `git cat-file --batch` subprocess.
   const tree = await git.readTree({ commit, prefix, maxEntries: limits.maxInventoryFiles, maxBytes: GIT_TREE_OUTPUT_LIMIT_BYTES });
   if (tree.status !== 'ready') return tree;
-  const gitFiles = new Map<string, WorkspaceContentModeIdentity>();
-  // The same read's decoded text is kept only for the optional duplicate material.
-  const gitTexts = new Map<string, string>();
-  let gitBytes = 0;
-  for (const entry of tree.value.files) {
-    const file = await readGitWorkspaceFile(access, { commit, path: entry.path, maxBytes: limits.maxFileBytes }, now);
-    if (file.status !== 'ready') return file;
-    gitBytes += file.value.sizeBytes;
-    if (gitBytes > limits.maxCaptureBytes)
-      return rejected('capacity', 'the historical side exceeds the configured content capacity; choose a narrower prefix');
-    gitFiles.set(entry.path, { digest: file.value.digest, digestBasis: 'raw_bytes', sizeBytes: file.value.sizeBytes, mode: entry.mode });
-    if (input.duplicates) gitTexts.set(entry.path, file.value.content);
-  }
 
-  // Current side: exactly one bounded text observation through the same trusted access. The local
-  // forwarder records the mode the Kernel returned for that very read; authorization, inventory,
-  // signal, root and every other method still belong to the one access, so no second owner is
-  // created and the digest is never recomputed from the decoded content.
   const modes = new Map<string, number | undefined>();
   const observingAccess: WorkspaceReadAccess = {
     ...access,
+    listFiles: async (limit) => {
+      if (access.listObservationFiles) {
+        const obs = await access.listObservationFiles(signal);
+        if (obs.source === 'git') {
+          if (obs.paths.length > limit) {
+            return { paths: obs.paths.slice(0, limit), truncated: true };
+          }
+          return { paths: obs.paths, truncated: false };
+        }
+      }
+      return access.listFiles(limit);
+    },
     read: async (path, maxBytes) => {
       const file = await access.read(path, maxBytes);
       modes.set(path, file.mode);
@@ -695,12 +758,80 @@ export async function compareGitWorkingTree(
     return mapMixedTextFailure(error);
   }
   const workFiles = new Map<string, WorkspaceContentModeIdentity>();
+  const workFileByPath = new Map<string, { content: string; digest: string; byteLength: number; mode: '100644' | '100755' }>();
   for (const file of observed.files.values()) {
     const mode = modes.get(file.path);
     // A missing mode cannot be defaulted to ordinary text/100644: the whole comparison is unsupported.
     if (mode === undefined) return unsupported('a current file did not report a mode; the mixed comparison cannot classify it');
-    workFiles.set(file.path, { digest: file.digest, digestBasis: 'raw_bytes', sizeBytes: file.byteLength,
-      mode: (mode & 0o100) !== 0 ? '100755' : '100644' });
+    const gitMode: '100644' | '100755' = (mode & 0o100) !== 0 ? '100755' : '100644';
+    workFiles.set(file.path, { digest: file.digest, digestBasis: 'raw_bytes', sizeBytes: file.byteLength, mode: gitMode });
+    workFileByPath.set(file.path, { content: file.content, digest: file.digest, byteLength: file.byteLength, mode: gitMode });
+  }
+
+  const gitFiles = new Map<string, WorkspaceContentModeIdentity>();
+  const gitTexts = new Map<string, string>();
+  let gitBytes = 0;
+  const objectFormat = pickObjectFormat(commit);
+  const neededEntries: Array<{ path: string } & GitFileIdentity> = [];
+
+  for (const entry of tree.value.files) {
+    const cur = workFileByPath.get(entry.path);
+    if (cur) {
+      const utf8Bytes = Buffer.from(cur.content, 'utf8');
+      // 仅当无 BOM 剥离（原始字节长与 UTF-8 编码长一致）且 Git blob OID 精确匹配时，历史内容必然逐字节一致。
+      if (utf8Bytes.byteLength === cur.byteLength && gitBlobId(utf8Bytes, objectFormat) === entry.objectId) {
+        gitBytes += cur.byteLength;
+        if (gitBytes > limits.maxCaptureBytes) {
+          return rejected('capacity', 'the historical side exceeds the configured content capacity; choose a narrower prefix');
+        }
+        gitFiles.set(entry.path, { digest: cur.digest, digestBasis: 'raw_bytes', sizeBytes: cur.byteLength, mode: entry.mode });
+        if (input.duplicates) gitTexts.set(entry.path, cur.content);
+        continue;
+      }
+    }
+    neededEntries.push(entry);
+  }
+
+  if (neededEntries.length > 0) {
+    if (git.readBlobsBatch) {
+      const batchRes = await git.readBlobsBatch({
+        commit,
+        objectIds: neededEntries.map(e => e.objectId),
+        maxFileBytes: limits.maxFileBytes,
+        maxTotalBytes: Math.max(1, limits.maxCaptureBytes - gitBytes),
+      });
+      if (batchRes.status !== 'ready') return batchRes;
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      for (const entry of neededEntries) {
+        const rawBytes = batchRes.value.get(entry.objectId);
+        if (!rawBytes) return rejected('not_found', `the referenced blob is missing from this repository: ${entry.path}`);
+        let content: string;
+        try { content = decoder.decode(rawBytes); }
+        catch { return unsupported('the historical blob is not valid UTF-8 text'); }
+        if (content.includes('\0')) return unsupported('the historical blob contains NUL and is not text');
+        gitBytes += rawBytes.byteLength;
+        if (gitBytes > limits.maxCaptureBytes) {
+          return rejected('capacity', 'the historical side exceeds the configured content capacity; choose a narrower prefix');
+        }
+        gitFiles.set(entry.path, {
+          digest: sha256Bytes(rawBytes),
+          digestBasis: 'raw_bytes',
+          sizeBytes: rawBytes.byteLength,
+          mode: entry.mode,
+        });
+        if (input.duplicates) gitTexts.set(entry.path, content);
+      }
+    } else {
+      for (const entry of neededEntries) {
+        const file = await readGitWorkspaceFile(access, { commit, path: entry.path, maxBytes: limits.maxFileBytes }, now);
+        if (file.status !== 'ready') return file;
+        gitBytes += file.value.sizeBytes;
+        if (gitBytes > limits.maxCaptureBytes)
+          return rejected('capacity', 'the historical side exceeds the configured content capacity; choose a narrower prefix');
+        gitFiles.set(entry.path, { digest: file.value.digest, digestBasis: 'raw_bytes', sizeBytes: file.value.sizeBytes, mode: entry.mode });
+        if (input.duplicates) gitTexts.set(entry.path, file.value.content);
+      }
+    }
   }
 
   // Path-union add/delete/modified with the caller's direction preserved. Unlike the frozen

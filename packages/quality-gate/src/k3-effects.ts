@@ -200,7 +200,7 @@ export interface AgentK3Tracker {
   recordToolResult(
     agentId: string,
     toolName: string,
-    options?: { callId?: string | null; isError?: boolean },
+    options?: { callId?: string | null; isError?: boolean; containedError?: boolean },
   ): void;
   snapshot(agentId: string): RunActivityFactsLike;
   rotateWindow(agentId: string): void;
@@ -287,12 +287,19 @@ export function createAgentK3Tracker(): AgentK3Tracker {
       }
 
       state.pending.delete(matchedKey);
-      if (options.isError) {
-        state.unresolvedOrError += 1;
-        return;
-      }
       if (!containedByHostStop(toolName)) {
         state.uncoveredCount += 1;
+        return;
+      }
+      if (options.isError) {
+        const callKind = unknownCallKindOf(toolName);
+        // 只读工具（文件不存在、grep 0 命中等）与受控只读/测试命令的常规非零退出不会产生未知外部副作用；
+        // 有状态平台写工具（如 note_record rejected）与写文件/进程错误仍保持 fail-closed。
+        if (callKind === 'read_only' || options.containedError === true) {
+          state.cleanPairedCount += 1;
+          return;
+        }
+        state.unresolvedOrError += 1;
         return;
       }
       state.cleanPairedCount += 1;

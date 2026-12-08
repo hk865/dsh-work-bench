@@ -1,7 +1,7 @@
 /** 内置 SQLite 记忆检索：常规/空查询 SQL 分页，短词有界游标扫描，真实 FTS 故障直接传播。 */
 import { createHash } from 'node:crypto';
 import type { KnowledgeMemoryItem, KnowledgeMemoryQueryRequest, KnowledgeMemoryQueryResult, KnowledgeMemorySource, RoleKind } from './context-projection.js';
-import { compareAscii, hasDecodeError, parseMetaJson, unicodeCaseFold, unicodeFtsRequiresExactScan } from './note-helpers.js';
+import { compareAscii, hasDecodeError, normalizeForFtsTrigram, parseMetaJson, unicodeCaseFold, unicodeFtsRequiresExactScan } from './note-helpers.js';
 import type { WorkbenchSqlStore } from './schema.js';
 import { ensureSqliteScopeHash, inSqliteReadSnapshot } from './sqlite-hash.js';
 import type { VerifyState } from './service-types.js';
@@ -50,10 +50,12 @@ function planMemoryQuery(rawQuery: string): MemoryQueryPlan {
   const foldedQuery = unicodeCaseFold(rawQuery);
   if (rawQuery.includes('\0')) return { kind: 'exact_scan', needles: [foldedQuery], foldedQuery };
   const tokens = rawQuery.split(/\s+/).filter(Boolean);
-  const longTokens = tokens.filter(t => [...t].length >= 3 || [...unicodeCaseFold(t)].length >= 3);
+  const longTokens = tokens
+    .map(t => normalizeForFtsTrigram(t))
+    .filter(t => [...t].length >= 3);
   if (longTokens.length === 0) return { kind: 'exact_scan', needles: [foldedQuery], foldedQuery };
-  if (longTokens.some(t => unicodeFtsRequiresExactScan(t) || unicodeFtsRequiresExactScan(unicodeCaseFold(t)) || [...t].length < 3)) {
-    return { kind: 'exact_scan', needles: [...new Set(longTokens.map(t => unicodeCaseFold(t)))], foldedQuery };
+  if (tokens.some(t => unicodeFtsRequiresExactScan(t)) || longTokens.some(t => unicodeFtsRequiresExactScan(t))) {
+    return { kind: 'exact_scan', needles: [...new Set(tokens.map(t => unicodeCaseFold(t)))], foldedQuery };
   }
   return { kind: 'fts', ftsMatch: longTokens.map(t => `"${t.replace(/"/g, '""')}"`).join(' OR '), foldedQuery };
 }
@@ -62,11 +64,13 @@ function rowToMemoryItem(row: JoinedNoteRow): KnowledgeMemoryItem | null {
   const noteId = row.note_id || row.entity_id || row.path;
   const topic = row.topic || (typeof meta['topic'] === 'string' ? meta['topic'] : noteId);
   const conclusion = row.conclusion || (typeof meta['conclusion'] === 'string' ? meta['conclusion'] : '');
-  return { id: noteId, title: `${meta['kind'] === 'reflection' ? '[反思] ' : ''}${topic}`, summary: conclusion, path: row.path, anomaly: row.verify_state === 'needs_verification' };
+  const noteKind = meta['noteKind'] ?? meta['kind'];
+  return { id: noteId, title: `${noteKind === 'reflection' ? '[反思] ' : ''}${topic}`, summary: conclusion, path: row.path, anomaly: row.verify_state === 'needs_verification' };
 }
 const VALID_META_SQL = `json_valid(kf.meta_json) AND wb_has_decode_error(kf.meta_json) = 0`;
 const PROJECTION_COLUMNS = `kf.path, kf.blob_sha, kf.verify_state, kf.updated_at, kf.entity_id, kf.meta_json, f.note_id, f.topic, f.conclusion`;
-const PRIORITY_SQL = `CASE WHEN json_extract(kf.meta_json,'$.kind')='reflection' THEN 0 WHEN json_extract(kf.meta_json,'$.kind')='decision' AND kf.verify_state IS NOT 'needs_verification' THEN 1 WHEN kf.verify_state IS NOT 'needs_verification' THEN 2 ELSE 3 END`;
+const NOTE_KIND_SQL = `COALESCE(json_extract(kf.meta_json,'$.noteKind'),json_extract(kf.meta_json,'$.kind'))`;
+const PRIORITY_SQL = `CASE WHEN ${NOTE_KIND_SQL}='reflection' THEN 0 WHEN ${NOTE_KIND_SQL}='decision' AND kf.verify_state IS NOT 'needs_verification' THEN 1 WHEN kf.verify_state IS NOT 'needs_verification' THEN 2 ELSE 3 END`;
 /** 版本只读取本作用域元数据与 FTS 摘要列；规范写入会同步更新 blob_sha/write_rev/updated_at。 */
 function scopeVersion(store: WorkbenchSqlStore, repoKey: string, lineRef: string, query: string): string {
   ensureSqliteScopeHash(store.db);
@@ -243,9 +247,9 @@ export function createHybridRrfMemorySource(
 
       const offset = parseOffsetCursor(req.cursor);
       const maxItems = Math.max(1, Math.min(req.maxItems ?? defaultLimit, 100));
-      const MAX_PAGES_PER_SOURCE = 1_000;
+      const MAX_PAGES_PER_SOURCE = 200;
 
-      // 拉取每个子源全部分页（仅受 seenCursors 防死循环与 1000 页安全上限保护；若触达硬上限则标记 unavailable，绝不静默截断充完整）。
+      // 拉取每个子源分页（受 seenCursors 与 200 页安全上限保护；若触达硬上限仍带游标则 fail-closed 返回 unavailable）。
       const fetchAllFromSource = async (
         src: KnowledgeMemorySource,
       ): Promise<{ status: KnowledgeMemoryQueryResult['status']; sourceVersion: string; items: KnowledgeMemoryItem[] }> => {

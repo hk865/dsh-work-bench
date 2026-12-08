@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeArchitectureFile, encodeModuleFile, noteRefFromFilePath } from '../src/codec.js';
 import { createWorkbenchContextProvider, type ContextProjectionBackend } from '../src/context-projection.js';
 import { createFtsKnowledgeMemorySource } from '../src/memory-source.js';
-import { hasDecodeError, unicodeCaseFold, unicodeFtsRequiresExactScan } from '../src/note-helpers.js';
+import { SqlCodeIndexStore } from '../src/code-index-store.js';
+import { DerivedWorkbenchIndex, deleteDerivedIndexFiles } from '../src/derived-index.js';
+import { hasDecodeError, normalizeForFtsTrigram, unicodeCaseFold, unicodeFtsRequiresExactScan } from '../src/note-helpers.js';
 import { ensureWorkbenchSchema, wrapDatabaseSync, type WorkbenchSqlStore } from '../src/schema.js';
 import { ensureSqliteScopeHash } from '../src/sqlite-hash.js';
 import { runListSharedContractsForProjection } from '../src/overlay-ops.js';
@@ -17,7 +19,7 @@ function insertNote(store: WorkbenchSqlStore, id: number, opts: { topic?: string
   const topic = opts.topic ?? `性能主题 ${id}`; const conclusion = opts.conclusion ?? `结论 ${id}`; const body = opts.body ?? `正文 ${id}`;
   const meta = opts.meta ?? JSON.stringify({ kind: opts.kind ?? 'pitfall', topic, conclusion });
   store.db.prepare(`INSERT INTO workbench_knowledge_files(doc_id,repo_key,line_ref,path,kind,blob_sha,verify_state,meta_json,updated_at,entity_id,write_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, opts.repoKey ?? 'repo', opts.lineRef ?? 'main', opts.path ?? `note-${id}.md`, 'note', `sha-${id}`, opts.verify ?? 'verified', meta, opts.updatedAt ?? `2026-01-01T00:00:${String(id % 60).padStart(2, '0')}.000Z`, opts.entityId === undefined ? `note-${id}` : opts.entityId, 1);
-  store.db.prepare('INSERT INTO workbench_notes_fts(rowid,repo_key,note_id,anchor,topic,conclusion,body) VALUES(?,?,?,?,?,?,?)').run(id, opts.repoKey ?? 'repo', `note-${id}`, opts.anchor ?? 'file:x', topic, conclusion, body);
+  store.db.prepare('INSERT INTO workbench_notes_fts(rowid,repo_key,note_id,anchor,topic,conclusion,body) VALUES(?,?,?,?,?,?,?)').run(id, opts.repoKey ?? 'repo', `note-${id}`, normalizeForFtsTrigram(opts.anchor ?? 'file:x'), normalizeForFtsTrigram(topic), normalizeForFtsTrigram(conclusion), normalizeForFtsTrigram(body));
 }
 
 function insertSharedContract(store: WorkbenchSqlStore, id: number, lineRef: string, summary: string, version = 1): void {
@@ -220,7 +222,7 @@ describe('Phase 5A P0：SQL 下推分页与原子投影', () => {
     expect(expanded.items.map(item => item.id).sort()).toEqual(['note-1', 'note-2']);
   });
 
-  it('仅含 ևx 的正文对 ligature、展开及大写展开查询返回相同结果且不走 trigram MATCH', async () => {
+  it('仅含 ևx 的正文经写/查双端标准化后对 ligature、展开及大写展开查询返回相同结果且走 trigram MATCH', async () => {
     insertNote(store, 1, { topic: '亚美尼亚', conclusion: '唯一命中', body: 'ևx' });
     const source = createFtsKnowledgeMemorySource(store);
     const scan = spyOnExactScanStatements(db);
@@ -235,9 +237,22 @@ describe('Phase 5A P0：SQL 下推分页与原子投影', () => {
     }
     expect(ligature.items.map(item => item.id)).toEqual(['note-1']);
     const sql = vi.mocked(db.prepare).mock.calls.map(call => String(call[0]));
+    expect(sql.some(statement => statement.includes(' MATCH '))).toBe(true);
+    expect(scan.prepared).toHaveLength(0);
+  });
+
+  it('含组合音标展开（如 İ）仍正确回退精确扫描且保持等价命中', async () => {
+    insertNote(store, 1, { topic: '土耳其', conclusion: '组合音标', body: 'İstanbul' });
+    const source = createFtsKnowledgeMemorySource(store);
+    const scan = spyOnExactScanStatements(db);
+    const req = { repoKey: 'repo', workspaceRoot: '/tmp', lineRef: 'main', maxItems: 10 };
+    const dotted = await source.query({ ...req, query: 'İstanbul' });
+    const decomposed = await source.query({ ...req, query: 'i\u0307stanbul' });
+    expect(dotted.items.map(item => item.id)).toEqual(['note-1']);
+    expect(decomposed.items).toEqual(dotted.items);
+    const sql = vi.mocked(db.prepare).mock.calls.map(call => String(call[0]));
     expect(sql.some(statement => statement.includes(' MATCH '))).toBe(false);
-    expect(scan.prepared).toHaveLength(3); expect(scan.iterated).toHaveLength(3); expect(scan.all).toHaveLength(0);
-    expect(scan.prepared.every(statement => !/LIMIT \?/.test(statement))).toBe(true);
+    expect(scan.prepared).toHaveLength(2);
   });
 
   it('常规 MATCH 阶段本身故障直接向上抛错且不降级短词全表扫描', async () => {
@@ -786,12 +801,14 @@ describe('Phase 5A P0：SQL 下推分页与原子投影', () => {
     expect(actual.text).toBe(expected.text); expect(actual.totalItems ?? 0).toBe(0); expect(expected.totalItems ?? 0).toBe(0);
   });
 
-  it('ASCII 展开拼写走精确扫描而常规英文与中文仍走 MATCH', () => {
-    for (const query of ['性能主题', 'apple plums', 'apple', 'migration']) expect(unicodeFtsRequiresExactScan(query)).toBe(false);
-    for (const query of ['STRASSE', 'Straße', 'FILE', 'ﬁle']) expect(unicodeFtsRequiresExactScan(query)).toBe(true);
+  it('写/查双端标准化后英文常用词与连字均直接命中 FTS5 MATCH（零绕过）', () => {
+    for (const query of ['性能主题', 'apple plums', 'apple', 'migration', 'status', 'config', 'STRASSE', 'Straße', 'FILE', 'ﬁle']) {
+      expect(unicodeFtsRequiresExactScan(query)).toBe(false);
+    }
+    expect(unicodeFtsRequiresExactScan('İstanbul')).toBe(true);
   });
 
-  it('仅 anchor 命中 Straße 时大小写展开查询返回相同条目且均绕过 MATCH', async () => {
+  it('仅 anchor 命中 Straße 时大小写展开查询返回相同条目且走 MATCH', async () => {
     insertNote(store, 1, { anchor: 'file:src/Straße.ts', topic: '无关主题', conclusion: '无关结论', body: '无关正文' });
     const source = createFtsKnowledgeMemorySource(store);
     const spy = vi.spyOn(db, 'prepare');
@@ -799,7 +816,17 @@ describe('Phase 5A P0：SQL 下推分页与原子投影', () => {
     const byOriginal = await source.query({ repoKey: 'repo', workspaceRoot: '/tmp', lineRef: 'main', query: 'Straße', maxItems: 10 });
     expect(byExpanded.status).toBe('ready'); expect(byOriginal.status).toBe('ready'); expect(byOriginal.items).toEqual(byExpanded.items);
     expect(byExpanded.items.map(item => item.id)).toEqual(['note-1']);
-    expect(spy.mock.calls.map(call => String(call[0])).some(sql => sql.includes(' MATCH '))).toBe(false);
+    expect(spy.mock.calls.map(call => String(call[0])).some(sql => sql.includes(' MATCH '))).toBe(true);
+  });
+
+  it('meta_json 使用 noteKind 字段时仍正确应用 reflection P0 > decision P1 > pitfall P2 优先级与 [反思] 前缀', async () => {
+    insertNote(store, 1, { topic: 'alpha pitfall', meta: JSON.stringify({ noteKind: 'pitfall', topic: 'alpha pitfall', conclusion: 'p2' }), updatedAt: '2026-01-03T00:00:00.000Z' });
+    insertNote(store, 2, { topic: 'alpha decision', meta: JSON.stringify({ noteKind: 'decision', topic: 'alpha decision', conclusion: 'p1' }), updatedAt: '2026-01-02T00:00:00.000Z' });
+    insertNote(store, 3, { topic: 'alpha reflection', meta: JSON.stringify({ noteKind: 'reflection', topic: 'alpha reflection', conclusion: 'p0' }), updatedAt: '2026-01-01T00:00:00.000Z' });
+    const source = createFtsKnowledgeMemorySource(store);
+    const res = await source.query({ repoKey: 'repo', workspaceRoot: '/tmp', lineRef: 'main', query: 'alpha', maxItems: 10 });
+    expect(res.items.map(i => i.id)).toEqual(['note-3', 'note-2', 'note-1']);
+    expect(res.items[0]?.title).toBe('[反思] alpha reflection');
   });
 
   it('notes_digest 重复 JSON 键按最后值检索并与旧全量路径一致', async () => {
@@ -863,6 +890,96 @@ describe('Phase 5A P0：SQL 下推分页与原子投影', () => {
     expect(page.items).toHaveLength(1); expect(page.items[0]?.id).toBe('note-1'); expect(page.nextCursor).toBeUndefined();
     expect(scan.prepared).toHaveLength(1); expect(scan.iterated).toHaveLength(1); expect(scan.all).toHaveLength(0);
     expect(scan.prepared[0]).not.toMatch(/LIMIT \?/);
+  });
+
+  it('Phase 1 派生索引支持 2 字中文 CJK 2-gram 召回、删库重建零丢失与多 Worktree 内容寻址去重', async () => {
+    const ws = await mkdtemp(join(tmpdir(), 'dsh-wb-derived-phase1-'));
+    try {
+      await mkdir(join(ws, '.workbench', 'notes', 'files'), { recursive: true });
+      await graph.recordNote(ws, {
+        noteId: 'note-auth-cjk',
+        kind: 'decision',
+        anchor: 'file:src/auth.ts',
+        topic: '鉴权网关设计',
+        conclusion: '所有接口统一走鉴权中间件校验令牌。',
+        basisPaths: [],
+        trustState: 'verified',
+        actorRole: 'scribe',
+        updatedBy: 'scribe',
+        body: '本模块负责网关鉴权与会话令牌轮转。',
+      });
+
+      const beforeDelete = await graph.find(ws, '鉴权', { kind: 'note' });
+      expect(beforeDelete.hits.map(h => h.id)).toEqual(['note-auth-cjk']);
+      const statsBefore = graph.getDerivedIndex(ws).getStats();
+      expect(statsBefore.fileBacked).toBe(true);
+      expect(statsBefore.noteRefCount).toBeGreaterThanOrEqual(1);
+
+      // 删除 `.workbench/local/index.sqlite` 后自动冷重建，检索结果逐条一致（零数据丢失）。
+      graph.resetDerivedIndex(ws, true);
+      const afterRebuild = await graph.find(ws, '鉴权', { kind: 'note' });
+      expect(afterRebuild.hits.map(h => h.id)).toEqual(beforeDelete.hits.map(h => h.id));
+
+      // 验证单篇修改走文档级增量同步（仅同步 1 篇而不全量重读），且 runMaintenance 清理孤儿 blob。
+      await graph.recordNote(ws, {
+        noteId: 'note-extra-1',
+        kind: 'understanding',
+        anchor: 'file:src/extra.ts',
+        topic: '缓存设计',
+        conclusion: '使用本地缓存加速。',
+        basisPaths: [],
+        trustState: 'observed',
+        actorRole: 'worker',
+        updatedBy: 'worker',
+        body: '局部缓存策略说明。',
+      });
+      const hitAfterAdd = await graph.find(ws, '缓存', { kind: 'note' });
+      expect(hitAfterAdd.hits.map(h => h.id)).toEqual(['note-extra-1']);
+      graph.getDerivedIndex(ws).runMaintenance();
+
+      // 内容寻址 Zstd 代码索引：5 个 Worktree 相同 blobSha 仅存 1 份 derived_code_blobs。
+      const derived = new DerivedWorkbenchIndex(':memory:');
+      const codeStore = new SqlCodeIndexStore(store, { derivedIndex: derived });
+      try {
+        for (let wt = 0; wt < 5; wt += 1) {
+          const ok = codeStore.upsertIfUnchanged(
+            {
+              repoKey: 'repo-dedup',
+              scopeId: `wt-${wt}`,
+              path: 'src/shared.ts',
+              language: 'typescript',
+              blobAlgo: 'raw-sha256',
+              blobSha: 'deadbeef'.repeat(8),
+              parserKey: 'ts-v1',
+              coverage: 'full',
+              exact: true,
+              byteSize: 2048,
+              nonBlankLines: 60,
+              facts: {
+                v: 1,
+                symbols: [{ kind: 'symbol', path: 'src/shared.ts', name: 'sharedFn', symbolKind: 'function', startLine: 1, startColumn: 1 }],
+              },
+              updatedAt: '2026-12-09T00:00:00.000Z',
+              writeRev: 1,
+            },
+            null,
+          );
+          expect(ok).toBe(true);
+        }
+        const codeStats = derived.getStats();
+        expect(codeStats.codeRefCount).toBe(5);
+        expect(codeStats.codeBlobCount).toBe(1);
+        const fetched = codeStore.getByPath('repo-dedup', 'wt-4', 'src/shared.ts');
+        expect(fetched?.facts.symbols[0]?.name).toBe('sharedFn');
+      } finally {
+        codeStore.markClosed();
+        derived.close();
+      }
+    } finally {
+      graph.resetDerivedIndex(ws, true);
+      deleteDerivedIndexFiles(ws);
+      await rm(ws, { recursive: true, force: true });
+    }
   });
 
 });

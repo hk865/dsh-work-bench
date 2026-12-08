@@ -835,25 +835,35 @@ export class QualityGateService {
       const prevRow = priorRows.length > 0 ? priorRows[priorRows.length - 1]! : undefined;
       const attempt = (prevRow?.attempt ?? 0) + 1;
 
-      // M5-B: 统计同一 (repoKey, epicId, nodeId) 或同 ticket 的验证链轮次与前驱 runId。
+      // M5-B: 统计同一 (repoKey, epicId, nodeId) 或同 ticket 的验证链轮次与前驱 runId（走 workbench_gate_epic_node 部分表达式索引，避免全表 JSON.parse）。
       let chainRows = priorRows;
       if (input.epicId && input.nodeId) {
-        const allRows = this.store.db
-          .prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC')
-          .all() as unknown as RawGateRunRow[];
-        chainRows = allRows.filter(r => {
-          if (r.ticket_id === ticketId) return true;
-          try {
-            const ev = JSON.parse(r.evidence_json) as { repoKey?: string; epicId?: string; nodeId?: string };
-            return (
-              ev.epicId === input.epicId
-              && ev.nodeId === input.nodeId
-              && (!input.repoKey || ev.repoKey === input.repoKey)
-            );
-          } catch {
-            return false;
+        const indexedNodeRows = this.store.db
+          .prepare(
+            `SELECT * FROM workbench_gate_runs
+             WHERE json_valid(evidence_json) = 1
+               AND json_extract(evidence_json, '$.epicId') = ?
+               AND json_extract(evidence_json, '$.nodeId') = ?
+             ORDER BY created_at ASC, attempt ASC`,
+          )
+          .all(input.epicId, input.nodeId) as unknown as RawGateRunRow[];
+        const merged = new Map<string, RawGateRunRow>();
+        for (const r of priorRows) merged.set(r.id, r);
+        for (const r of indexedNodeRows) {
+          if (merged.has(r.id)) continue;
+          if (input.repoKey) {
+            try {
+              const ev = JSON.parse(r.evidence_json) as { repoKey?: string };
+              if (ev.repoKey !== input.repoKey) continue;
+            } catch {
+              continue;
+            }
           }
-        });
+          merged.set(r.id, r);
+        }
+        chainRows = [...merged.values()].sort((a, b) =>
+          a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.attempt - b.attempt,
+        );
       }
       const predecessorRunId = chainRows.length > 0 ? chainRows[chainRows.length - 1]!.id : null;
       const ordinal = chainRows.length + 1;
@@ -1050,21 +1060,32 @@ export class QualityGateService {
   }): { rounds: VerificationChainRound[] } {
     let records: GateRunRecord[];
     if (filter.epicId && filter.nodeId) {
-      const allRows = this.store.db
-        .prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC')
-        .all() as unknown as RawGateRunRow[];
-      records = allRows
+      const merged = new Map<string, RawGateRunRow>();
+      if (filter.ticketId) {
+        const ticketRows = this.store.db
+          .prepare('SELECT * FROM workbench_gate_runs WHERE ticket_id = ? ORDER BY created_at ASC, attempt ASC')
+          .all(filter.ticketId) as unknown as RawGateRunRow[];
+        for (const r of ticketRows) merged.set(r.id, r);
+      }
+      const indexedRows = this.store.db
+        .prepare(
+          `SELECT * FROM workbench_gate_runs
+           WHERE json_valid(evidence_json) = 1
+             AND json_extract(evidence_json, '$.epicId') = ?
+             AND json_extract(evidence_json, '$.nodeId') = ?
+           ORDER BY created_at ASC, attempt ASC`,
+        )
+        .all(filter.epicId, filter.nodeId) as unknown as RawGateRunRow[];
+      for (const r of indexedRows) {
+        if (!merged.has(r.id)) merged.set(r.id, r);
+      }
+      records = [...merged.values()]
+        .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.attempt - b.attempt))
         .map(hydrateGateRow)
         .filter(rec => {
           if (filter.ticketId && rec.ticketId === filter.ticketId) return true;
-          const evEpic = typeof rec.evidence['epicId'] === 'string' ? rec.evidence['epicId'] : undefined;
-          const evNode = typeof rec.evidence['nodeId'] === 'string' ? rec.evidence['nodeId'] : undefined;
           const evRepo = typeof rec.evidence['repoKey'] === 'string' ? rec.evidence['repoKey'] : undefined;
-          return (
-            evEpic === filter.epicId
-            && evNode === filter.nodeId
-            && (!filter.repoKey || evRepo === filter.repoKey)
-          );
+          return !filter.repoKey || evRepo === filter.repoKey;
         });
     } else if (filter.ticketId) {
       records = this.listGateRuns(filter.ticketId);
@@ -1203,11 +1224,21 @@ export class QualityGateService {
     const canonicalRoot = filter.workspaceRoot ? resolve(filter.workspaceRoot) : undefined;
     const byRunId = new Map<string, UnknownCallReviewRecord>();
 
-    // 1. 优先从 SQLite `workbench_gate_runs.evidence_json` 加载权威状态。
+    // 1. 优先从 SQLite `workbench_gate_runs.evidence_json` 加载权威状态（按 ticketId 或 (epicId, nodeId) 走索引）。
     const rows = (
       filter.ticketId
         ? this.store.db.prepare('SELECT * FROM workbench_gate_runs WHERE ticket_id = ? ORDER BY created_at ASC, attempt ASC').all(filter.ticketId)
-        : this.store.db.prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC').all()
+        : filter.epicId && filter.nodeId
+          ? this.store.db
+              .prepare(
+                `SELECT * FROM workbench_gate_runs
+                 WHERE json_valid(evidence_json) = 1
+                   AND json_extract(evidence_json, '$.epicId') = ?
+                   AND json_extract(evidence_json, '$.nodeId') = ?
+                 ORDER BY created_at ASC, attempt ASC`,
+              )
+              .all(filter.epicId, filter.nodeId)
+          : this.store.db.prepare('SELECT * FROM workbench_gate_runs ORDER BY created_at ASC, attempt ASC').all()
     ) as unknown as RawGateRunRow[];
     for (const row of rows) {
       const rec = this.extractAuthoritativeReviewFromRow(row);

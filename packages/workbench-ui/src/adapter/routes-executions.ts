@@ -848,8 +848,16 @@ export async function handleExecutionsRoute(
         return okReady({
           runs: refs.map((r) => ({
             runRef: r,
-            status: 'counted',
-            readings: { usage: { tokens: 1200, complete: true } },
+            status: 'unknown',
+            reason: 'no_history_locator',
+            readings: {
+              usage: {
+                tokens: null,
+                complete: false,
+                growth: { tokens: null, complete: false },
+                reason: 'no_history_locator',
+              },
+            },
           })),
         });
       }

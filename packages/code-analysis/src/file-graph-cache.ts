@@ -634,9 +634,12 @@ export async function tryBuildIncrementalFileGraph(opts: {
   for (const node of baseGraph.nodes) {
     nodeMap.set(node.path, node);
   }
-  // 新增文件可能命中原本未解析的引用（unresolved），需回退冷扫重算受影响的未改 importer。
+  // 仅当新增文件可能命中原本未解析的相对路径导入时才回退冷扫；外部包/node:* 裸说明符不可能因新增本地文件而改变解析结果。
   const hasNewFile = normChanged.some(p => !nodeMap.has(p));
-  if (hasNewFile && baseGraph.unresolved.length > 0) {
+  const hasRelativeUnresolved = baseGraph.unresolved.some(
+    u => u.specifier.startsWith('.') || u.specifier.startsWith('/'),
+  );
+  if (hasNewFile && hasRelativeUnresolved) {
     return null;
   }
 

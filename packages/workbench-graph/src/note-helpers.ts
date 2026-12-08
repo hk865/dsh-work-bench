@@ -252,21 +252,45 @@ export function unicodeCaseFold(value: string): string {
   return caseFoldNfd(first).normalize('NFC');
 }
 
-// 多码点 full folding 的输入与输出片段都不能交给 trigram MATCH：FTS 不会展开它们。
-const UNICODE_FTS_ASCII_EXPANSIONS = [...new Set(Object.values(UNICODE_CASE_FOLD_FULL).filter(v => /^[\x00-\x7f]+$/.test(v)))];
-const UNICODE_FTS_EXACT_CHARS = new Set<string>([
-  ...Object.keys(UNICODE_CASE_FOLD_FULL),
-  ...Object.keys(UNICODE_CASE_FOLD_SINGLE).filter(ch => ch.codePointAt(0)! > 0x7f),
-  ...Object.values(UNICODE_CASE_FOLD_SINGLE).filter(v => v.codePointAt(0)! > 0x7f),
-  ...[...Object.values(UNICODE_CASE_FOLD_FULL)].join(''),
-]);
+/**
+ * 写入期与查询期共用的 FTS5 trigram 规范化：
+ * 仅展开非 ASCII 连字与特殊大小写折叠字符（如 `ß -> ss`、`ﬁ -> fi`、`ς -> σ`、`ſ -> s`、`և -> եւ`），
+ * 保留普通 ASCII 大小写与可读片段，彻底消除常规英文词（含 `ss/ff/fi/fl/st`）绕过 FTS5 触发全表扫描的问题。
+ */
+export function normalizeForFtsTrigram(value: string): string {
+  const nfc = value.normalize('NFC');
+  let out = '';
+  let changed = false;
+  for (const ch of nfc) {
+    const cp = ch.codePointAt(0)!;
+    if (cp > 0x7f) {
+      const mapped = UNICODE_CASE_FOLD_FULL[ch] ?? UNICODE_CASE_FOLD_SINGLE[ch];
+      if (mapped !== undefined) {
+        out += mapped;
+        changed = true;
+        continue;
+      }
+      if (cp >= 0xab70 && cp <= 0xabbf) {
+        out += String.fromCodePoint(cp - 0xab70 + 0x13a0);
+        changed = true;
+        continue;
+      }
+      if (cp >= 0x13f8 && cp <= 0x13fd) {
+        out += String.fromCodePoint(cp - 8);
+        changed = true;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return changed ? out.normalize('NFC') : nfc;
+}
 
-/** ASCII 与无折叠/组合附加符的中文仍走 MATCH；多字符折叠及组合序列走精确有界扫描。 */
+/** 仅当规范化后仍包含组合附加符（如 `\p{Mark}`，含 `İ -> i\u0307`）时回退精确扫描；常规英文词与连字展开全部走 FTS5 `MATCH`。 */
 export function unicodeFtsRequiresExactScan(value: string): boolean {
-  const folded = unicodeCaseFold(value);
-  if (UNICODE_FTS_ASCII_EXPANSIONS.some(seq => folded.includes(seq))) return true;
-  for (const ch of value.normalize('NFD')) {
-    if (ch.codePointAt(0)! > 0x7f && (UNICODE_FTS_EXACT_CHARS.has(ch) || /\p{Mark}/u.test(ch))) return true;
+  const normalized = normalizeForFtsTrigram(value);
+  for (const ch of normalized) {
+    if (ch.codePointAt(0)! > 0x7f && /\p{Mark}/u.test(ch)) return true;
   }
   return false;
 }

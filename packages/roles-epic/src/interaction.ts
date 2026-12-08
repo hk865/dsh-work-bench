@@ -23,7 +23,7 @@ export interface AgentScopeLike {
       restrict?: (restriction: { allow?: readonly string[]; deny?: readonly string[] }) => unknown;
     };
     systemPrompt?: {
-      context?: (spec: { name: string; order: number; text: string | (() => string | Promise<string>) }) => unknown;
+      context?: (spec: { name: string; order: number; interpolate?: boolean; text: string | (() => string) }) => unknown;
     };
   };
 }
@@ -122,6 +122,7 @@ function applyReadOnlyScope(scope: AgentScopeLike['ctx'] | undefined, input: Ask
     scope.systemPrompt.context({
       name: 'dsh-workbench-ask-readonly',
       order: 96,
+      interpolate: false,
       text: `[Read-Only Ask Fork]\nAnswer without modifying workspace files or mutating parent session history.${rootHint}\nQuestion: ${input.question}`,
     });
     contextInjected = true;

@@ -379,6 +379,19 @@ export async function runCompareArchitecture(
             }),
             now,
           );
+        // 仅保留每仓最近 5 条 formal_diff 快照，避免 workbench_arch_snapshots 无限膨胀。
+        host.store.db
+          .prepare(
+            `DELETE FROM workbench_arch_snapshots
+             WHERE repo_key = ? AND kind = 'formal_diff'
+               AND id NOT IN (
+                 SELECT id FROM workbench_arch_snapshots
+                 WHERE repo_key = ? AND kind = 'formal_diff'
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 5
+               )`,
+          )
+          .run(repoKey, repoKey);
       });
     }
 

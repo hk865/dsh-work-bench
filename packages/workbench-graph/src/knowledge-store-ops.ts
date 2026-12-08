@@ -110,7 +110,7 @@ const execFileAsync = promisify(execFile);
 const {
   anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, extractTextSnippet,
   extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
-  matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
+  matchPositionMetrics, moduleGroupingForPath, normalizeForFtsTrigram, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
   repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
   validateSafeRelativeSegment, writeFileAtomicUnderRoot,
 } = helpers;
@@ -244,10 +244,10 @@ export function upsertKnowledgeAndSyncFts(
           docId,
           repoKey,
           decodedNote.id,
-          formatAnchorString(decodedNote.anchor),
-          decodedNote.topic,
-          decodedNote.conclusion,
-          decodedNote.body,
+          normalizeForFtsTrigram(formatAnchorString(decodedNote.anchor)),
+          normalizeForFtsTrigram(decodedNote.topic),
+          normalizeForFtsTrigram(decodedNote.conclusion),
+          normalizeForFtsTrigram(decodedNote.body),
         );
     }
     return docId;

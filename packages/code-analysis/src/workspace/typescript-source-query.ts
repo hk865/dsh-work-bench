@@ -300,6 +300,16 @@ export class TypeScriptSourceAnalyzer {
     this.options = options; this.rootNames = roots;
     if (!this.service || key !== this.configKey) {
       this.releaseService();
+      const installedDirs = new Set<string>();
+      for (const filePath of this.installed.keys()) {
+        let dir = posix.dirname(filePath);
+        while (dir && !installedDirs.has(dir)) {
+          installedDirs.add(dir);
+          const parent = posix.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
       // One service serves successive frozen captures: every host read resolves against the
       // currently installed map, while project/script versions push incremental re-analysis.
       const host: ResolutionInvalidatingHost = {
@@ -310,7 +320,7 @@ export class TypeScriptSourceAnalyzer {
         getProjectVersion: () => String(this.projectVersion), useCaseSensitiveFileNames: () => true,
         hasInvalidatedResolutions: () => this.resolutionsInvalidated,
         fileExists: name => this.installed.has(posix.normalize(name)), readFile,
-        directoryExists: name => [...this.installed.keys()].some(candidate => candidate.startsWith(name.replace(/\/$/, '') + '/')),
+        directoryExists: name => installedDirs.has(posix.normalize(name).replace(/\/+$/, '') || '/'),
       };
       this.service = ts.createLanguageService(host);
       this.configKey = key;

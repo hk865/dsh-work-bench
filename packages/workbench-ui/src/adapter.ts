@@ -65,6 +65,7 @@ export interface WorkbenchHostAdapterOptions {
 
 export class WorkbenchHostAdapter {
   private static readonly READ_CACHE_TTL_MS = 5_000;
+  private static readonly MAX_UI_FILE_GRAPH_ENTRIES = 8;
 
   private readonly workspaces: WorkspaceRegistration[] = [];
   private readonly workspaceByKey = new Map<string, WorkspaceRegistration>();
@@ -176,6 +177,7 @@ export class WorkbenchHostAdapter {
     if (kinds.includes('architecture') || kinds.includes('other')) {
       for (const ws of this.workspaces) {
         if (ws.projectId === projectId) {
+          this.fileGraphCache.delete(ws.root);
           this.catalogCache.delete(ws.root);
           this.lintCache.delete(ws.root);
         }
@@ -244,12 +246,20 @@ export class WorkbenchHostAdapter {
   /** 惰性捕获并缓存工作区文件依赖图（自动解包 FileGraphResult）。 */
   private async getOrCaptureFileGraph(ws: WorkspaceRegistration): Promise<CachedFileGraph | null> {
     const cached = this.fileGraphCache.get(ws.root);
-    if (cached) return cached;
+    if (cached) {
+      this.fileGraphCache.delete(ws.root);
+      this.fileGraphCache.set(ws.root, cached);
+      return cached;
+    }
     if (!this.codeAnalysis) return null;
     try {
       const res = await this.codeAnalysis.captureFileGraph(ws.root);
       if (res.status !== 'ready') return null;
       const entry: CachedFileGraph = { graph: res.value, capturedAt: new Date().toISOString() };
+      if (this.fileGraphCache.size >= WorkbenchHostAdapter.MAX_UI_FILE_GRAPH_ENTRIES) {
+        const oldest = this.fileGraphCache.keys().next().value;
+        if (typeof oldest === 'string') this.fileGraphCache.delete(oldest);
+      }
       this.fileGraphCache.set(ws.root, entry);
       return entry;
     } catch {

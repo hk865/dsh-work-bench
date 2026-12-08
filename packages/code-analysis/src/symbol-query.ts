@@ -313,6 +313,60 @@ export async function executeSymbolQuery(
       return queryPythonSymbolsFallback(host, entry, ctx, opts, limit, offset, freshnessMode);
     }
 
+    // 多文件 TypeScript 符号查询走持久化内容寻址符号索引（亚毫秒级 100% 召回，避免每次冷建 ts.LanguageService 超容拒答）。
+    if (operation === 'symbols' && !opts.path && language === 'typescript' && host.getPersistentSymbolIndex) {
+      const symIndex = host.getPersistentSymbolIndex(entry.root, {
+        excludeKnowledgeDir: Boolean(opts.excludeKnowledgeDir),
+      });
+      if (symIndex && symIndex.isOpen()) {
+        const listed = await entry.boundary.listFiles(50_000, { signal: ctx.signal });
+        const normPrefix = opts.prefix ? normalizeQueryPathArg(opts.prefix) : undefined;
+        const candidatePaths = listed.paths.filter(p => {
+          const ext = posix.extname(p).toLowerCase();
+          if (!TS_EXTS.has(ext)) return false;
+          if (p.includes('/node_modules/') || p.startsWith('node_modules/') || p.includes('/dist/') || p.startsWith('dist/') || p.includes('/build/') || p.startsWith('build/')) {
+            return false;
+          }
+          if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(p)) return false;
+          if (normPrefix && p !== normPrefix && !p.startsWith(`${normPrefix}/`)) return false;
+          return true;
+        });
+        const scopeKey = `${entry.root}\0${opts.excludeKnowledgeDir ? 'blind' : 'full'}`;
+        const indexed = await symIndex.syncAndQuery({
+          workspaceRoot: entry.root,
+          scopeKey,
+          language: 'typescript',
+          candidatePaths,
+          fullInventory: !listed.truncated,
+          readFileSafe: async (relPath, maxBytes) => {
+            try {
+              const f = await entry.boundary.read(relPath, maxBytes);
+              return { content: f.content, revision: f.revision, byteLength: f.byteLength };
+            } catch {
+              return null;
+            }
+          },
+          ...(normPrefix ? { prefix: normPrefix } : {}),
+          ...(opts.query ? { query: opts.query } : {}),
+          limit,
+          offset,
+          signal: ctx.signal,
+        });
+        return {
+          status: 'ready',
+          language: 'typescript',
+          operation: 'symbols',
+          engine: 'typescript-persistent-index',
+          complete: !listed.truncated,
+          hasMore: indexed.hasMore,
+          nextOffset: indexed.nextOffset,
+          ...(listed.truncated ? { coverageReason: 'workspace file inventory truncated at 50000 files' } : {}),
+          totalMatched: indexed.totalMatched,
+          items: indexed.items,
+        };
+      }
+    }
+
     // 单文件语法/常驻快路径：优先于项目级 capture 与 cppIndex 启动。
     if (operation === 'symbols' && opts.path) {
       if (language === 'typescript') {

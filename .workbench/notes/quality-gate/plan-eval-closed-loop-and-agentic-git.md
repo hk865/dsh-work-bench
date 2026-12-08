@@ -11,8 +11,8 @@
     "packages/workbench-graph/src/codec.ts"
   ],
   "basisHashes": {
-    "packages/quality-gate/src/index.ts": "3e38ac4606f41d8a91a08323408b4d14c4864383",
-    "packages/quality-gate/src/skill-candidates.ts": "575d3f35712365fc8e2aaf2771088be4861a834b",
+    "packages/quality-gate/src/index.ts": "ff3c799215d20975e36c6b8bfcbde22ffe5c623d",
+    "packages/quality-gate/src/skill-candidates.ts": "b5b3457dab2abf371a94940995f1a8e60bb8ebe5",
     "packages/quality-gate/src/trace-exporter.ts": "68d4cc5aa939bfbde429402043c91177b428b6f9",
     "packages/workbench-graph/src/codec.ts": "1ae17428c4c498fbc7ee6c3e81a38e892e769c11"
   },
@@ -59,7 +59,7 @@
   "kind": "decision",
   "topic": "在线 Eval 收归 quality-gate 与下一步 Agentic Git 演进方向",
   "trustState": "verified",
-  "updatedAt": "2026-12-08T08:50:43.709Z",
+  "updatedAt": "2026-12-08T16:26:36.210Z",
   "updatedBy": "human",
   "verifiedBy": "human"
 }

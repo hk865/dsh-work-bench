@@ -118,6 +118,45 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
   // M5-A: 订阅运行期 tools/result，实时记录执行步骤进 RunStepStore（优先读取 DSH callId，并用单调计数器兜底）。
   let fallbackCallSeq = 0;
   if (typeof ctxLike.on === 'function') {
+    const MAX_PENDING_CALL_STARTS = 1000;
+    const callStartedAtById = new Map<string, string>();
+    const extractCallKey = (exec: { id?: unknown; callId?: unknown; toolCallId?: unknown } | undefined): string | null => {
+      for (const candidate of [exec?.callId, exec?.toolCallId, exec?.id]) {
+        if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim();
+      }
+      return null;
+    };
+    const toBoundedTail = (raw: unknown, maxBytes: number): { text: string; truncated: boolean } | null => {
+      if (typeof raw !== 'string' || raw.length === 0) return null;
+      const buf = Buffer.from(raw, 'utf8');
+      if (buf.byteLength <= maxBytes) return { text: raw, truncated: false };
+      return { text: buf.subarray(buf.byteLength - maxBytes).toString('utf8'), truncated: true };
+    };
+    const toBoundedHead = (raw: unknown, maxBytes: number): { text: string; truncated: boolean } | null => {
+      if (typeof raw !== 'string' || raw.length === 0) return null;
+      const buf = Buffer.from(raw, 'utf8');
+      if (buf.byteLength <= maxBytes) return { text: raw, truncated: false };
+      return { text: buf.subarray(0, maxBytes).toString('utf8'), truncated: true };
+    };
+
+    const offPreExecute = ctxLike.on('tools/pre-execute', (rawExec, next) => {
+      try {
+        const exec = rawExec as { id?: unknown; callId?: unknown; toolCallId?: unknown } | undefined;
+        const key = extractCallKey(exec);
+        if (key) {
+          if (callStartedAtById.size >= MAX_PENDING_CALL_STARTS) {
+            const oldest = callStartedAtById.keys().next().value;
+            if (typeof oldest === 'string') callStartedAtById.delete(oldest);
+          }
+          callStartedAtById.set(key, new Date().toISOString());
+        }
+      } catch {
+        // 仅观测耗时，绝不阻断工具管道。
+      }
+      return typeof next === 'function' ? (next as () => unknown)() : undefined;
+    });
+    if (typeof offPreExecute === 'function') unsubs.push(offPreExecute);
+
     const offToolResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
       const exec = rawExec as {
         id?: unknown;
@@ -130,7 +169,14 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
         args?: unknown;
         agent?: { session?: { id?: string; header?: { cwd?: string } } };
       } | undefined;
-      const result = rawResult as { isError?: unknown; exitCode?: unknown } | undefined;
+      const result = rawResult as {
+        isError?: unknown;
+        exitCode?: unknown;
+        stdout?: unknown;
+        stderr?: unknown;
+        error?: unknown;
+        value?: { stdout?: unknown; stderr?: unknown; exitCode?: unknown; error?: unknown };
+      } | undefined;
       const toolName = typeof exec?.name === 'string' ? exec.name : '';
       if (!toolName) return;
 
@@ -154,13 +200,25 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
       const wsList = adapter.handleBootstrap(false).workspaces;
       const projectId = wsList.find((w) => w.root === wsRoot)?.scope.projectId ?? 'default';
       const nowIso = new Date().toISOString();
+      const explicitCallKey = extractCallKey(exec);
+      const startedAt = (explicitCallKey ? callStartedAtById.get(explicitCallKey) : undefined) ?? nowIso;
+      if (explicitCallKey) callStartedAtById.delete(explicitCallKey);
       const status = result?.isError === true ? 'failed' : 'done';
       fallbackCallSeq += 1;
-      const callId =
-        (typeof exec?.callId === 'string' && exec.callId)
-        || (typeof exec?.toolCallId === 'string' && exec.toolCallId)
-        || (typeof exec?.id === 'string' && exec.id)
-        || `call_${fallbackCallSeq}`;
+      const callId = explicitCallKey || `call_${fallbackCallSeq}`;
+      const rawErr = result?.error ?? result?.value?.error;
+      const errText =
+        typeof rawErr === 'string'
+          ? rawErr
+          : rawErr instanceof Error
+            ? rawErr.message
+            : rawErr && typeof rawErr === 'object' && typeof (rawErr as { message?: unknown }).message === 'string'
+              ? (rawErr as { message: string }).message
+              : null;
+      const stepError =
+        errText
+          ? { code: 'TOOL_ERROR', message: toBoundedHead(errText, 500) ?? { text: errText, truncated: false } }
+          : null;
 
       if (toolName === 'read' || toolName === 'read_file' || toolName === 'view_file') {
         adapter.recordRunStep({
@@ -173,9 +231,9 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
             callId,
             tool: toolName,
             status,
-            startedAt: nowIso,
+            startedAt,
             endedAt: nowIso,
-            error: null,
+            error: stepError,
             path: targetPath,
           },
         });
@@ -190,15 +248,23 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
             callId,
             tool: toolName,
             status,
-            startedAt: nowIso,
+            startedAt,
             endedAt: nowIso,
-            error: null,
+            error: stepError,
             path: targetPath,
             lines: null,
           },
         });
       } else if (toolName === 'bash' || toolName === 'pwsh') {
         const cmd = typeof args['command'] === 'string' ? args['command'] : '';
+        const exitCode =
+          typeof result?.exitCode === 'number'
+            ? result.exitCode
+            : typeof result?.value?.exitCode === 'number'
+              ? result.value.exitCode
+              : result?.isError
+                ? 1
+                : 0;
         adapter.recordRunStep({
           runId,
           sessionId,
@@ -209,13 +275,13 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
             callId,
             tool: toolName,
             status,
-            startedAt: nowIso,
+            startedAt,
             endedAt: nowIso,
-            error: null,
+            error: stepError,
             command: { text: cmd.slice(0, 500), truncated: cmd.length > 500 },
-            exitCode: typeof result?.exitCode === 'number' ? result.exitCode : result?.isError ? 1 : 0,
-            stdout: null,
-            stderr: null,
+            exitCode,
+            stdout: toBoundedTail(result?.stdout ?? result?.value?.stdout, 2000),
+            stderr: toBoundedTail(result?.stderr ?? result?.value?.stderr, 2000),
           },
         });
       } else {
@@ -229,9 +295,9 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
             callId,
             tool: toolName,
             status,
-            startedAt: nowIso,
+            startedAt,
             endedAt: nowIso,
-            error: null,
+            error: stepError,
             target: targetPath
               ? { text: targetPath.slice(0, 500), truncated: targetPath.length > 500 }
               : null,

@@ -2,7 +2,7 @@
  * `@dsh-workbench/quality-gate` Eval-to-Skill 候选派生与工作区 `.workbench/skills/<slug>.md` 安全落盘器。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, readdirSync } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
@@ -27,19 +27,43 @@ export function sanitizeSkillSlug(raw: string): string {
   return trimmed;
 }
 
+function skillKindPrefixOf(kind: EvalSkillCandidate['kind']): string {
+  return kind === 'rework_pattern'
+    ? 'rework'
+    : kind === 'unknown_side_effect'
+      ? 'unknown-side-effect'
+      : 'concurrency-overlap';
+}
+
+function listInstalledEvalSkillPrefixes(workspaceRoot: string): Set<string> {
+  const installed = new Set<string>();
+  try {
+    const skillsDir = path.join(path.resolve(workspaceRoot), '.workbench', 'skills');
+    for (const name of readdirSync(skillsDir)) {
+      if (!name.endsWith('.md')) continue;
+      for (const prefix of ['rework', 'unknown-side-effect', 'concurrency-overlap'] as const) {
+        if (name.startsWith(`eval-${prefix}-`)) {
+          installed.add(prefix);
+        }
+      }
+    }
+  } catch {
+    // `.workbench/skills/` 尚不存在时视为空集。
+  }
+  return installed;
+}
+
 /** 为服务端派生出的 `EvalSkillCandidate` 计算确定性 `.workbench/skills/<slug>.md` 文件名（按完整 epicId 的 64-bit SHA-256 摘要防碰撞）。 */
 export function candidateSlugOf(epicId: string, candidate: EvalSkillCandidate): string {
-  const kindPrefix =
-    candidate.kind === 'rework_pattern'
-      ? 'rework'
-      : candidate.kind === 'unknown_side_effect'
-        ? 'unknown-side-effect'
-        : 'concurrency-overlap';
+  const kindPrefix = skillKindPrefixOf(candidate.kind);
   const digest = createHash('sha256').update(epicId).digest('hex').slice(0, 16);
   return sanitizeSkillSlug(`eval-${kindPrefix}-${digest}`);
 }
 
-/** 从工作区 Epics、Gate 验证链、K3 未知副作用与重叠门禁实时派生结构化 Skill 候选（零重型 git 子进程）。 */
+/**
+ * 从工作区 Epics、Gate 验证链、K3 未知副作用与重叠门禁实时派生结构化 Skill 候选（零重型 git 子进程）。
+ * 按 `candidate.kind` 跨 Epic 去重聚合证据，并跳过已在 `.workbench/skills/` 落盘的同类候选，避免多 Epic 重复刷出相同模板污染 `rank: 180`。
+ */
 export function deriveWorkspaceSkillCandidates(params: {
   epics: readonly EpicRecord[];
   gateRunsByEpic: ReadonlyMap<string, readonly GateRunRecord[]>;
@@ -48,7 +72,8 @@ export function deriveWorkspaceSkillCandidates(params: {
   unknownReviews?: readonly UnknownCallReviewRecord[];
   workspaceRoot: string;
 }): EpicSkillCandidateEntry[] {
-  const out: EpicSkillCandidateEntry[] = [];
+  const installedPrefixes = listInstalledEvalSkillPrefixes(params.workspaceRoot);
+  const byKind = new Map<EvalSkillCandidate['kind'], EpicSkillCandidateEntry>();
   for (const epic of params.epics) {
     const gates = params.gateRunsByEpic.get(epic.id) ?? [];
     const multiAttemptNodes = new Set<string>();
@@ -84,10 +109,25 @@ export function deriveWorkspaceSkillCandidates(params: {
       redact: true,
     });
     for (const candidate of candidates) {
-      out.push({ epicId: epic.id, epicTitle: epic.title, candidate });
+      if (installedPrefixes.has(skillKindPrefixOf(candidate.kind))) {
+        continue;
+      }
+      const existing = byKind.get(candidate.kind);
+      if (!existing) {
+        byKind.set(candidate.kind, { epicId: epic.id, epicTitle: epic.title, candidate });
+      } else {
+        const mergedNodes = [...new Set([...existing.candidate.evidenceNodeIds, ...candidate.evidenceNodeIds])];
+        byKind.set(candidate.kind, {
+          ...existing,
+          candidate: {
+            ...existing.candidate,
+            evidenceNodeIds: mergedNodes,
+          },
+        });
+      }
     }
   }
-  return out;
+  return [...byKind.values()];
 }
 
 /** 生成符合 `loadWorkspaceSkillOverrides`（rank 180 渐进披露）的脱敏 Skill Markdown 正文。 */

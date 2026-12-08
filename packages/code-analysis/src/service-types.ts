@@ -22,6 +22,7 @@ import type {
 } from './workspace/ports.js';
 import { queryScriptPath } from './workspace/script-path.js';
 import type { WorkspaceToolsHandle } from './workspace/workspace-tools.js';
+import type { PersistentCodeSymbolIndex } from './symbol-index.js';
 
 export const TREE_CAPTURE_TIMEOUT_MS = 10_000;
 export const BASH_PROBE_MAX_INCREMENTAL_PATHS = 200;
@@ -258,6 +259,7 @@ export interface SymbolQueryHost {
   readonly defaultFreshnessMode: FreshnessMode;
   ensureWorkspace(workspaceRoot: string, opts?: { excludeKnowledgeDir?: boolean }): Promise<WorkspaceEntry>;
   callContext(entry: WorkspaceEntry, signal?: AbortSignal): CoreCallContext;
+  getPersistentSymbolIndex?(workspaceRoot: string, opts?: { excludeKnowledgeDir?: boolean }): PersistentCodeSymbolIndex | null;
   resolveCachedSingleFileSymbols(
     entry: WorkspaceEntry,
     ctx: CoreCallContext,

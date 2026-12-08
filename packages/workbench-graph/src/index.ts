@@ -244,9 +244,10 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
       agent.ctx.systemPrompt.context({
         name: 'dsh-workbench-stale-knowledge',
         order: 90,
-        text: async () => {
+        interpolate: false,
+        text: () => {
           const root = resolveAgentWorkspaceRoot(ctx, agent, config.defaultWorkspaceRoot);
-          return (await service.getStaleSummary(root, resolveAgentLineRef(ctx, agent))) ?? '';
+          return service.getStaleSummarySync(root, resolveAgentLineRef(ctx, agent)) ?? '';
         },
       });
     }
@@ -357,6 +358,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
 
 export * from './anchor.js';
 export * from './context-projection.js';
+export * from './derived-index.js';
 export * from './doc-linter.js';
 export * from './schema.js';
 export * from './code-index-store.js';

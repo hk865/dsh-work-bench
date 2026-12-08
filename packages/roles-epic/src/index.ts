@@ -174,8 +174,8 @@ interface AgentLikeForRoles {
     };
     skills?: DshSkillsRegistryLike;
     systemPrompt?: {
-      section?: (spec: { name: string; order: number; text: string }) => unknown;
-      context?: (spec: { name: string; order: number; text: string | (() => string | Promise<string>) }) => unknown;
+      section?: (spec: { name: string; order: number; interpolate?: boolean; text: string }) => unknown;
+      context?: (spec: { name: string; order: number; interpolate?: boolean; text: string | (() => string) }) => unknown;
     };
   };
 }
@@ -547,6 +547,7 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
       agent.ctx.systemPrompt?.section?.({
         name: 'dsh-workbench-role',
         order: preset.order,
+        interpolate: false,
         text: preset.systemPromptRole,
       });
 
@@ -574,17 +575,29 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
       }
 
       // 仅对非 Reviewer（`effectiveSlices.length > 0` 且 `!hideKnowledgeDir`）挂接尾部动态只读上下文投影（含 `shared_contracts`）。
+      // DSH `SystemPrompt.context()` 要求同步 `() => string` 回调且默认启用 `{{var}}` 插值，因此后台异步刷新缓存快照并显式设置 `interpolate: false`。
       const effectiveSlices = resolveRoleContextSlices(preset);
       if (!preset.hideKnowledgeDir && effectiveSlices.length > 0) {
-        const ctxHandle = agent.ctx.systemPrompt?.context?.({
-          name: 'dsh-workbench-role-context',
-          order: preset.order,
-          text: async () => {
-            const rawRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent);
-            if (!rawRoot) return '';
-            const graph = ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined;
-            if (!graph || typeof graph.createRoleContextProvider !== 'function') return '';
+        let cachedRoleContext = '';
+        let refreshInFlight = false;
+        let lastRefreshMs = 0;
+        const ROLE_CONTEXT_REFRESH_COOLDOWN_MS = 1000;
+
+        const refreshRoleContext = (): void => {
+          if (disposed || refreshInFlight) return;
+          refreshInFlight = true;
+          void (async () => {
             try {
+              const rawRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent);
+              if (!rawRoot) {
+                cachedRoleContext = '';
+                return;
+              }
+              const graph = ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined;
+              if (!graph || typeof graph.createRoleContextProvider !== 'function') {
+                cachedRoleContext = '';
+                return;
+              }
               const realRoot = await realpath(resolve(rawRoot));
               const provider = graph.createRoleContextProvider({
                 role: preset.roleKind,
@@ -593,10 +606,30 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
                 ...(agent.session?.id ? { sessionId: agent.session.id } : {}),
                 allowedSlices: effectiveSlices,
               });
-              return await buildRoleContextText(provider, preset);
+              const rendered = await buildRoleContextText(provider, preset);
+              if (!disposed) {
+                cachedRoleContext = rendered;
+                lastRefreshMs = Date.now();
+              }
             } catch {
-              return '';
+              // 保留最近一次有效快照，避免瞬时异常清空角色上下文。
+            } finally {
+              refreshInFlight = false;
             }
+          })();
+        };
+
+        refreshRoleContext();
+
+        const ctxHandle = agent.ctx.systemPrompt?.context?.({
+          name: 'dsh-workbench-role-context',
+          order: preset.order,
+          interpolate: false,
+          text: () => {
+            if (!refreshInFlight && Date.now() - lastRefreshMs >= ROLE_CONTEXT_REFRESH_COOLDOWN_MS) {
+              refreshRoleContext();
+            }
+            return cachedRoleContext;
           },
         });
         if (typeof ctxHandle === 'function') {
