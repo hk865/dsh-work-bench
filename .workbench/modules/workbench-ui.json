@@ -5,7 +5,7 @@
       "to": "code-analysis"
     },
     {
-      "reason": "投影验证链与 unknownCallReview 决策卡",
+      "reason": "投影验证链与 unknownCallReview 决策卡，并消费其在线 Eval 轨迹导出与 Skill 候选能力",
       "to": "quality-gate"
     },
     {
@@ -34,16 +34,16 @@
       ]
     },
     {
-      "description": "exportEpicEvalBundle 双轨轨迹脱敏导出",
-      "id": "trace-exporter",
+      "description": "RunStepStore 运行步骤内存与 JSONL 存储",
+      "id": "run-step-store",
       "paths": [
-        "packages/workbench-ui/src/trace-exporter.ts"
+        "packages/workbench-ui/src/adapter/run-step-store.ts"
       ]
     }
   ],
-  "name": "Workbench UI (投影、SSE 与评测导出)",
+  "name": "Workbench UI (投影、SSE 与前端控制面)",
   "paths": [
     "packages/workbench-ui"
   ],
-  "responsibility": "将后端四大领域状态投影为前端契约 DTO，经 Loopback/SameOrigin HTTP 与 SSE ChangeFeed 推流，并提供双轨 Eval 轨迹导出。"
+  "responsibility": "将后端四大领域状态投影为前端契约 DTO，经 Loopback/SameOrigin HTTP 与 SSE ChangeFeed 推流，并提供 Web 控制面路由与向后兼容重导出。"
 }

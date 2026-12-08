@@ -587,6 +587,7 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
         conclusion: '入口模块导出 run 函数。',
         basisPaths: ['src/index.ts'],
         trustState: 'verified',
+        actorRole: 'scribe',
         updatedBy: 'scribe',
         body: 'Track 3 E2E 验证写入宿主共享 orchestrator.sqlite。',
       });

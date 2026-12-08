@@ -511,3 +511,5 @@ export * from './k3-effects.js';
 export * from './status-reducer.js';
 export * from './unknown-call-review.js';
 export * from './gate-service.js';
+export * from './trace-exporter.js';
+export * from './skill-candidates.js';

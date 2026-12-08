@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import type { GateRunRecord } from '@dsh-workbench/quality-gate';
+import { exportEpicEvalBundle, formatEvalBundleJsonl, type GateRunRecord } from '@dsh-workbench/quality-gate';
 import type { EpicRecord } from '@dsh-workbench/roles-epic';
 import type { LoadedArchitectureCatalog } from '@dsh-workbench/workbench-graph';
 import type { NoticeCategoryV1, NoticePositionV1 } from '../contracts/goal-decisions.js';
@@ -13,7 +13,6 @@ import type { QueryJobRef } from '../contracts/query-job.js';
 import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
 import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
 import type { ArchivedLinePageV1 } from '../contracts/work-line.js';
-import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
 import { projectCatalogToAdopted, projectFileGraphToObserved, buildArchitectureFindResult, buildArchitectureWorkScope, projectSemanticLinkVerification, projectSemanticLinkToDto, projectSemanticFlowToDto } from './project-architecture.js';
 import { projectArchivedSessionToLineRow } from './archived-sessions.js';
 import { projectActivityForEpic } from './project-activity.js';

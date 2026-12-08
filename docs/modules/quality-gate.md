@@ -13,7 +13,7 @@
 1. **模型“口头汇报完成了”但没跑过真校验，或者带着隐蔽外部副作用推了 PR**：如果只等它把 PR 建出来或 `git push` 上去再人工看，坏代码已经流出去了；而测试全绿也不代表安全——万一 Worker 刚才跑过一段未知效果的 Shell 命令或外部调用（K3 未知副作用），依然得让人看一眼。
 2. **让看重旧架构文档的审阅者去审新代码，容易先入为主放过真 Bug**：Reviewer 必须保持“盲审独立性”，只能看源码、diff、测试结果和任务契约，绝不能偷看 `.workbench/` 里的既定架构假设。
 
-`@dsh-workbench/quality-gate` 专门在**Pre-PR 出口处拦住质量风险，并全程看紧 Reviewer 盲审边界**。由于 DSH 上游运行时本身没有内置面向“PR 提交前门禁”的 `before_pr` 拦截点，本包直接挂在 Cordis 运行时工具管道 `tools/pre-execute` 上（仅对 `worker-` 前缀会话拦截 `gh pr create`、`git ... push` 以及 `pr_number` 非空或 `state === 'ready'` 的 `orchestrator_report`），并用 `tools.guard` 对 Reviewer 做运行时阻断（Shell 全禁 + 图工具/禁区路径拦截）。
+`@dsh-workbench/quality-gate` 专门在**Pre-PR 出口处拦住质量风险、全程看紧 Reviewer 盲审边界，并统一承载项目内在线 Eval 基础设施**（双轨轨迹导出与 Eval-to-Skill 候选派生/落盘，原位于 `workbench-ui`，现已收口归位本包，离线 A/B 基准继续留在仓外 `../.eval-bench/`）。由于 DSH 上游运行时本身没有内置面向“PR 提交前门禁”的 `before_pr` 拦截点，本包直接挂在 Cordis 运行时工具管道 `tools/pre-execute` 上（仅对 `worker-` 前缀会话拦截 `gh pr create`、`git ... push` 以及 `pr_number` 非空或 `state === 'ready'` 的 `orchestrator_report`），并用 `tools.guard` 对 Reviewer 做运行时阻断（Shell 全禁 + 图工具/禁区路径拦截）。
 
 ---
 
@@ -28,40 +28,49 @@
    - **进程内 `AgentK3Tracker`**：按 `agentId` 维护生命周期观测窗口（无 TTL；表外工具类别回退 `process` 且 `containedByHostStop = false`；冷启动、未配对/孤儿/出错调用及表外调用均归为 `unknown`；已列入表的受控 Shell 配对干净时可计为 `counted`），门禁落库后立即 `rotateWindow(agentId)` 清零并重新回到冷启动；
    - **复核内存索引与 `.workbench/local/unknown-call-reviews/<runId>.json` 派生视图**：初始复核与门禁 run 在同一 SQLite 事务写入 `evidence_json.unknownCallReview`（`status: 'open' | 'held' | 'resolved'`），内存按 `(resolve(workspaceRoot), runId)` 隔离；本地 JSON 仅为尽力同步的派生视图（磁盘仅补充库中缺失项，旧 `k3_effects = 'unknown'` 行可恢复为 `'open'`）。
 3. **双轴纯函数归约模型**：[reduceVerification](../../packages/quality-gate/src/status-reducer.ts#L118) 把一轮验证严格拆成两个互不混淆的轴——**结论轴**（过没过、为什么阻塞）与**覆盖轴**（必需键缺失、disabled、`duplicates` 或策略不接受的 `not_applicable` 等），供 `canRelease` 与 `evaluateReleaseGate` 统一消费。
+4. **双轨 Eval 评测包与 Skill 候选模型**（[trace-exporter.ts](../../packages/quality-gate/src/trace-exporter.ts)、[skill-candidates.ts](../../packages/quality-gate/src/skill-candidates.ts)）：
+   - `EpicEvalBundle` / `EpicEvalMetrics` / `EvalTrajectoryEvent`：汇总控制面（Epic DAG / `attempts[]` / `startTreeOid..endTreeOid` diffstat / Overlap Gate）与运行时（执行步骤 / `code-analysis` 读写轨迹 / 验证链与未知副作用复核 / 架构差异）为统一脱敏时间线与指标（`firstPassRate`、`avgReworkRounds`、`readToWriteRatio` 等），支持 `formatEvalBundleJsonl`；
+   - `EvalSkillCandidate` / `EpicSkillCandidateEntry`：从多次返工、K3 未知副作用与同模块重叠阻塞中派生三类候选（`rework_pattern` / `unknown_side_effect` / `concurrency_overlap`），并提供 `O_DIRECTORY | O_NOFOLLOW` + `/proc/self/fd` 锚定原子写盘器 `writeWorkspaceSkillOverrideSafe` 落盘至 `.workbench/skills/<slug>.md`。
 
 ---
 
 ## 3. 对外暴露了什么，与其他模块怎么联动
 
-本包对宿主和其余模块暴露运行时拦截/守卫管道以及 [QualityGateService](../../packages/quality-gate/src/gate-service.ts#L300)（含 `evaluatePrePrGate`、`evaluateReleaseGate`、`getLatestCheckRunView`、`listVerificationChain`、`registerInvariant` 与独立导出的 `runWitnessCheck`）：
+本包对宿主和其余模块暴露运行时拦截/守卫管道、[QualityGateService](../../packages/quality-gate/src/gate-service.ts#L300)（含 `evaluatePrePrGate`、`evaluateReleaseGate`、`getLatestCheckRunView`、`listVerificationChain`、`registerInvariant` 与独立导出的 `runWitnessCheck`），以及统一收口后的**在线 Eval 工具集**（`exportEpicEvalBundle`、`formatEvalBundleJsonl`、`redactSecretText`、`extractSkillCandidatesFromEvidence`、`deriveWorkspaceSkillCandidates`、`candidateSlugOf`、`sanitizeSkillSlug`、`renderSkillOverrideMarkdown`、`writeWorkspaceSkillOverrideSafe`）：
 
 ```mermaid
 flowchart TB
   PRE["tools/pre-execute (worker-*)\n拦截 gh pr create / git push / ready 汇报\n非 PR 工具同步喂入 K3Tracker"]
   GUARD["tools.guard\nReviewer: Shell 全拒 + 5 图工具 + 禁区路径\nWorker: 非 pass 复核硬拒"]
   GS["QualityGateService.evaluatePrePrGate\n三层 Grader + 事务落库 + 调 requestPrePrScribeBatch"]
+  EVAL["trace-exporter.ts + skill-candidates.ts\n双轨 Eval 轨迹导出 + Eval-to-Skill 派生与安全落盘"]
   REL["evaluateReleaseGate / canRelease\n双轴归约 + 在途锁定 + 复核单 + 锚点/人工批准"]
   WG["@dsh-workbench/workbench-graph\n共享 SQLite + strict compareArchitecture"]
-  CA["@dsh-workbench/code-analysis\n重复代码检查 + 盲审路径/diff 净化"]
-  RE["@dsh-workbench/roles-epic\nPre-PR requestPrePrScribeBatch (<=16KiB)"]
-  UI["@dsh-workbench/workbench-ui\nDecide 复核单 + 门禁流水投影"]
+  CA["@dsh-workbench/code-analysis\n重复代码检查 + 盲审净化 + Tree Probe diffstat"]
+  RE["@dsh-workbench/roles-epic\nEpic DAG/OverlapGate + Pre-PR Scribe 批"]
+  UI["@dsh-workbench/workbench-ui\nDecide 复核/Skill 卡 + traces/export 路由"]
 
   PRE --> GS
   GS -->|"pass 且无 open/held 复核"| ALLOW["next() 放行工具调用"]
   GS -->|"请求 Pre-PR Scribe 批"| RE
   GUARD -->|"Reviewer/Worker 违规"| DENY["拒绝执行"]
-  WG <-->|"rebindSqlStore() + strict arch:formal_diff"| GS
+  WG <-->|"rebindSqlStore() + compareArchitecture"| GS
   CA <-->|"duplicateCheck + 剔除 .workbench/"| GS
+  CA --> EVAL
+  WG --> EVAL
+  RE --> EVAL
+  GS --> EVAL
   GS -->|"workbench_gate_runs + unknownReviews"| UI
+  EVAL -->|"EpicEvalBundle + SkillCandidate"| UI
   REL -.->|"独立发布决定端口"| UI
 ```
 
 | 联动模块 | 怎么联动（源码入口） | 支撑了什么业务闭环 |
 | :--- | :--- | :--- |
-| **`@dsh-workbench/workbench-graph`** | 1. 启用 `arch:formal_diff` 时调 `compareArchitecture(..., { freshnessMode: 'strict', persistSnapshot: false })`（[gate-service.ts](../../packages/quality-gate/src/gate-service.ts#L535)）<br>2. 启动后支持 `ctx.inject(['workbenchGraph'])` 调用 [rebindSqlStore](../../packages/quality-gate/src/gate-service.ts#L349) | 把正式架构中的 `proven` 越界导入、依赖环与三类严重目录冲突挡在 PR 前（仅无 `.workbench/` 且 HEAD 无架构文件时计为 `not_applicable`）；仅当自有兜底库尚无门禁行时切回共享 6 表库（已有记录返回 `false` 保留原库），同时共守 Reviewer 隔离。 |
-| **`@dsh-workbench/code-analysis`** | 开启 `duplicateCheck` 时调用 strict diff 重复代码分析（非 Git 返回 `not_applicable`）；递交裁判前剥除 `.workbench/` 路径 | 确保三层验证里的确定性重复检查可靠，并从输入清单源头消除盲审偏见（配置启用却缺对应服务时按失败处理）。 |
-| **`@dsh-workbench/roles-epic`** | `evaluatePrePrGate` 返回后经 `rolesEpic.requestPrePrScribeBatch` 请求至多 `16 KiB` Pre-PR Scribe 批整理（[index.ts](../../packages/quality-gate/src/index.ts#L326-L364)） | 以主仓 `repoRoot` 定位 Epic、优先扫描对应 Worker worktree（异常不阻断拦截结果）；**注意：当前生产代码仅自动接线到 Scribe 批整理，尚无 `quality-gate` 直接调用 `roles-epic.handleNodeOutcome` 或触发 Worktree 合入的链路**（调度结算由调用方显式传入 `outcome`）。 |
-| **`@dsh-workbench/workbench-ui`** | UI 读取 `workbench_gate_runs` 与 `unknownCallReview` 流水投影至 Decide / Tasks；另导出 `summarizeNodeStates` 纯函数（[status-reducer.ts](../../packages/quality-gate/src/status-reducer.ts#L390)） | UI 的 Decide 页面直接展现 `unknownCallReview`（支持 `approve`/`rework`/`hold`）；注：`summarizeNodeStates` 目前已在单测中验证，UI 生产路由暂未直接接入调用。 |
+| **`@dsh-workbench/workbench-graph`** | 1. 启用 `arch:formal_diff` 时调 `compareArchitecture(..., { freshnessMode: 'strict', persistSnapshot: false })`（[gate-service.ts](../../packages/quality-gate/src/gate-service.ts#L535)）；Eval 导出亦可选调用架构差异对比（[trace-exporter.ts](../../packages/quality-gate/src/trace-exporter.ts#L463)）<br>2. 启动后支持 `ctx.inject(['workbenchGraph'])` 调用 [rebindSqlStore](../../packages/quality-gate/src/gate-service.ts#L349) | 把正式架构中的 `proven` 越界导入、依赖环与三类严重目录冲突挡在 PR 前（仅无 `.workbench/` 且 HEAD 无架构文件时计为 `not_applicable`）；仅当自有兜底库尚无门禁行时切回共享 6 表库（已有记录返回 `false` 保留原库），同时共守 Reviewer 隔离。 |
+| **`@dsh-workbench/code-analysis`** | 开启 `duplicateCheck` 时调用 strict diff 重复代码分析（非 Git 返回 `not_applicable`）；递交裁判前剥除 `.workbench/` 路径；[trace-exporter.ts](../../packages/quality-gate/src/trace-exporter.ts#L219) 复用 `getWorkspaceProbeGitEnv` 与 `getAccessTrace` | 确保三层验证里的确定性重复检查可靠，从输入清单源头消除盲审偏见，并零污染提取任务节点 `startTreeOid..endTreeOid` diffstat 与读写访问轨迹。 |
+| **`@dsh-workbench/roles-epic`** | `evaluatePrePrGate` 返回后经 `rolesEpic.requestPrePrScribeBatch` 请求至多 `16 KiB` Pre-PR Scribe 批整理（[index.ts](../../packages/quality-gate/src/index.ts#L326-L364)）；`trace-exporter.ts` 与 `skill-candidates.ts` 读取 Epic DAG、节点尝试与重叠门禁（本包已在 `package.json` 显式依赖 `roles-epic`，维持严格 5 包无环 DAG） | 已打通 Pre-PR Scribe 批整理与双轨 Eval 数据汇聚；**注意：当前生产代码尚无 `quality-gate` 直接调用 `roles-epic.handleNodeOutcome` 驱动 Worktree 合入的链路**（调度结算由调用方显式传入 `outcome`）。 |
+| **`@dsh-workbench/workbench-ui`** | UI 读取 `workbench_gate_runs` 与 `unknownCallReview` 流水投影至 Decide / Tasks，经 `traces/export` 与 Decide 路由直接调用本包 `exportEpicEvalBundle` / `deriveWorkspaceSkillCandidates` / `writeWorkspaceSkillOverrideSafe`；另导出 `summarizeNodeStates` 纯函数（[status-reducer.ts](../../packages/quality-gate/src/status-reducer.ts#L390)） | UI 的 Decide 页面直接展现 `unknownCallReview` 与 `skill_candidate` 审批卡片并复用本包安全写盘器；注：`summarizeNodeStates` 目前已在单测中验证，UI 生产路由暂未直接接入调用。 |
 
 ---
 
@@ -107,15 +116,18 @@ flowchart TB
 | [status-reducer.ts](../../packages/quality-gate/src/status-reducer.ts) | 纯函数双轴归约 `reduceVerification`、发布判定 `canRelease` 与全量摘要 `summarizeNodeStates` |
 | [k3-effects.ts](../../packages/quality-gate/src/k3-effects.ts) | `UNKNOWN_CALL_KIND_TABLE`、`AgentK3Tracker` 生命周期窗口及独立导出的 `runWitnessCheck`（`PASS`/`FAIL`/`INCONCLUSIVE`） |
 | [unknown-call-review.ts](../../packages/quality-gate/src/unknown-call-review.ts) | 按 `(workspaceRoot, runId)` 隔离的本地 `UnknownCallReview` JSON 派生视图读写与恢复辅助 |
+| [trace-exporter.ts](../../packages/quality-gate/src/trace-exporter.ts) | `exportEpicEvalBundle`、`formatEvalBundleJsonl`、`redactSecretText`、`extractSkillCandidatesFromEvidence`（双轨 Eval 轨迹导出与指标聚合） |
+| [skill-candidates.ts](../../packages/quality-gate/src/skill-candidates.ts) | `deriveWorkspaceSkillCandidates`、`candidateSlugOf`、`sanitizeSkillSlug`、`renderSkillOverrideMarkdown`、`writeWorkspaceSkillOverrideSafe`（fd 锚定安全落盘 `.workbench/skills/`） |
 
 ### 当前真实边界与下一步演进
 
-- **已验证基线**：最新 Node 24 Vitest 全仓实测中本包 **12/12** 单测通过，全仓共享 **3/3** 真实 `dsh@0.2.3-alpha.4` Host CLI E2E（[dsh-host.e2e.test.ts](../../tests/e2e/dsh-host.e2e.test.ts) 分别验证：① `--dump-config` 发现 5 插件；② `dsh --profile web` `/workbench/`、跨站 403、SSE `ready`；③ Cordis 动态加载 5 产物配模拟宿主服务验证 `tools/pre-execute`、`QUALITY_GATE_RETRY`、Reviewer 工具/Skill/`tools.guard` 与严格 6 表 SQLite；总计全仓 **247 + 3 = 250** 通过）。
+- **已验证基线**：最新 Node 24 Vitest 全仓实测中本包 **15/15** 单测通过（含新增 [eval-infrastructure.test.ts](../../packages/quality-gate/tests/eval-infrastructure.test.ts) 3 项在线 Eval 导出/脱敏/Skill 安全落盘单测），全仓共享 **3/3** 真实 `dsh@0.2.3-alpha.4` Host CLI E2E（[dsh-host.e2e.test.ts](../../tests/e2e/dsh-host.e2e.test.ts) 分别验证：① `--dump-config` 发现 5 插件；② `dsh --profile web` `/workbench/`、跨站 403、SSE `ready`；③ Cordis 动态加载 5 产物配模拟宿主服务验证 `tools/pre-execute`、`QUALITY_GATE_RETRY`、Reviewer 工具/Skill/`tools.guard` 与严格 6 表 SQLite；总计全仓 **269 + 3 = 272** 通过）。
 - **当下真实边界**：
-  - 全部门禁重心落在 **Pre-PR 出口拦截与持久化复核**，尚无任务进行中的低延迟在线不变量监控、流式早停探针，或针对实验指标/文献证据的非代码领域判定器；
+  - 已完成现有在线 Eval 基础设施（轨迹导出 + Skill 候选派生/落盘）向本包的收口，但重心仍落在 **Pre-PR 出口拦截与事后轨迹导出**，尚无任务进行中的低延迟在线不变量监控、流式早停探针，或针对注记命中增益/误导率的在线归因；
   - `compareArchitecture` 仅核对静态正式架构图（`strict` 新鲜度），不监控运行时调用环；`quality-gate` 目前自动触发 Pre-PR Scribe 批整理，尚未直接驱动 `roles-epic.handleNodeOutcome` 结算/合并；`summarizeNodeStates` 已单测但 UI 暂未生产调用；
   - 默认 `apply` 未自动注入真实盲审 LLM 裁判（需由外部宿主/测试提供 `invokeReviewer`）。
-- **待补验证与工程债（见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 第一部分）**：
+- **待补验证与下一步记录**：
+  - 下一步完整演进规划已沉淀为结构化架构注记 [plan-eval-closed-loop-and-agentic-git.md](../../.workbench/notes/quality-gate/plan-eval-closed-loop-and-agentic-git.md)（围绕任务图作架构入口、可 Eval 注记格式与假设隔离、在线 Eval 归因闭环及离线 `.eval-bench` 实网验证）；
   - 当前环境尚无 `DEEPSEEK_API_KEY`，仓外 `../.eval-bench/`（11 单测）使用 `--runner dsh` 跑真人模型留出集 K3 / 返工 A/B 回归分数尚未取得；
   - Phase 5A P1 工程债均归属兄弟包（`code-analysis` 持久批读、`roles-epic` 调度索引、`workbench-ui` 投影复用）。
 - **思考中的演进草案（未冻结、未立项，见 [ROADMAP-NEXT-FEATURES.md](../ROADMAP-NEXT-FEATURES.md) 第二部分）**：

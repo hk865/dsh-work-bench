@@ -376,10 +376,10 @@ sequenceDiagram
 - **投影拆分（`packages/workbench-ui/src/adapter/`）**：
   - `project-architecture.ts`：投影 `AdoptedArchitecture`、M1 观测边/节点图、目录冲突、Doc Linter 报告、语义链接与业务调用流。
   - `project-tasks.ts`：投影 Epic 阶段（Phase）、节点状态、正交处置（含 `deferred`/`cancelled`/`superseded` 删除线）、Worktree 隔离态与工作线汇总。
-  - `project-decisions.ts`：聚合 `OverlapGateRecord`、`escalated` 节点、`unknownCallReview`、`skill_candidate`（Eval-to-Skill 候选）与待人工审批事项为结构化决策卡；审批通过经 `skill-candidates.ts` 安全写盘至 `.workbench/skills/<slug>.md`。
+  - `project-decisions.ts`：聚合 `OverlapGateRecord`、`escalated` 节点、`unknownCallReview`、`skill_candidate`（Eval-to-Skill 候选）与待人工审批事项为结构化决策卡；审批通过调用 `@dsh-workbench/quality-gate` 的 `skill-candidates.ts` 安全写盘至 `.workbench/skills/<slug>.md`。
   - `project-architecture.ts` & `archived-sessions.ts`：在架构与任务视图叠出跨 Worktree `1 Base + N Overlays` 叠加与碰撞雷达，并接入 DSH 历史会话归档源替换 `withoutArchivedAt`。
   - `project-activity.ts` & `run-step-store.ts`：按时间轴汇集运行步骤与工具轨迹。
-  - `trace-exporter.ts`：导出 `EpicEvalBundle`（双轨重组 Epic 尝试、`startTreeOid..endTreeOid` diffstat、门禁验证链与存取事件）并提取结构化 `EvalSkillCandidate`（`rework_pattern` / `unknown_side_effect` / `concurrency_overlap`）。
+  - `traces/export` 路由（消费 `@dsh-workbench/quality-gate` 的 `trace-exporter.ts`，本包保留兼容重导出）：导出 `EpicEvalBundle`（双轨重组 Epic 尝试、`startTreeOid..endTreeOid` diffstat、门禁验证链与存取事件）并提取结构化 `EvalSkillCandidate`（`rework_pattern` / `unknown_side_effect` / `concurrency_overlap`）。
 - **SSE 实时变更流（`sse.ts` `WorkbenchChangeFeed`）**：
   - 单调游标 `h0000000001` 配合最近 512 条环形缓冲区，支持客户端 `Last-Event-ID` 断点续传；若游标过期或非法，发送 `reset` 事件后紧接 `ready`。
   - 默认并发上限 4 条 SSE 流（超限返回 HTTP 429 `capacity`）、15s 发送 `: hb` 心跳、监控 64 KiB 背压上限。`EpicDispatcher.onEvent`、知识对账与门禁变更通过 `ChangeKind` 实时推送驱动界面局部刷新。
@@ -395,5 +395,5 @@ sequenceDiagram
 - **上下文投影与知识图谱工具**：[context-projection.ts](../packages/workbench-graph/src/context-projection.ts)、[tools.ts](../packages/workbench-graph/src/tools.ts)、[index.ts](../packages/workbench-graph/src/index.ts)
 - **静态分析与 Tree Probe**：[service-types.ts](../packages/code-analysis/src/service-types.ts)、[tree-probe.ts](../packages/code-analysis/src/tree-probe.ts)、[tools.ts](../packages/code-analysis/src/tools.ts)
 - **任务图、调度、Worktree 与角色预设**：[epic-service.ts](../packages/roles-epic/src/epic-service.ts)、[dispatcher.ts](../packages/roles-epic/src/dispatcher.ts)、[worktree-manager.ts](../packages/roles-epic/src/worktree-manager.ts)、[presets.ts](../packages/roles-epic/src/presets.ts)、[role-skills.ts](../packages/roles-epic/src/role-skills.ts)、[interaction.ts](../packages/roles-epic/src/interaction.ts)、[tools.ts](../packages/roles-epic/src/tools.ts)、[index.ts](../packages/roles-epic/src/index.ts)
-- **质量门禁、双轴归约与 Reviewer 守卫**：[gate-service.ts](../packages/quality-gate/src/gate-service.ts)、[status-reducer.ts](../packages/quality-gate/src/status-reducer.ts)、[index.ts](../packages/quality-gate/src/index.ts)
-- **UI 投影与 SSE 实时推送**：[project-architecture.ts](../packages/workbench-ui/src/adapter/project-architecture.ts)、[project-tasks.ts](../packages/workbench-ui/src/adapter/project-tasks.ts)、[trace-exporter.ts](../packages/workbench-ui/src/trace-exporter.ts)、[sse.ts](../packages/workbench-ui/src/sse.ts)
+- **质量门禁、双轴归约、Reviewer 守卫与在线 Eval 基础设施**：[gate-service.ts](../packages/quality-gate/src/gate-service.ts)、[status-reducer.ts](../packages/quality-gate/src/status-reducer.ts)、[trace-exporter.ts](../packages/quality-gate/src/trace-exporter.ts)、[skill-candidates.ts](../packages/quality-gate/src/skill-candidates.ts)、[index.ts](../packages/quality-gate/src/index.ts)
+- **UI 投影与 SSE 实时推送**：[project-architecture.ts](../packages/workbench-ui/src/adapter/project-architecture.ts)、[project-tasks.ts](../packages/workbench-ui/src/adapter/project-tasks.ts)、[run-step-store.ts](../packages/workbench-ui/src/adapter/run-step-store.ts)、[sse.ts](../packages/workbench-ui/src/sse.ts)

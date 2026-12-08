@@ -12,7 +12,6 @@ import type { CoreScope } from '../contracts/host-http.js';
 import type { QueryJobRef } from '../contracts/query-job.js';
 import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
 import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
-import { exportEpicEvalBundle, formatEvalBundleJsonl } from '../trace-exporter.js';
 import {
   projectCatalogToAdopted,
   projectFileGraphToObserved,

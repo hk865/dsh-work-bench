@@ -48,6 +48,9 @@ importers:
       '@dsh-workbench/code-analysis':
         specifier: workspace:*
         version: link:../code-analysis
+      '@dsh-workbench/roles-epic':
+        specifier: workspace:*
+        version: link:../roles-epic
       '@dsh-workbench/workbench-graph':
         specifier: workspace:*
         version: link:../workbench-graph

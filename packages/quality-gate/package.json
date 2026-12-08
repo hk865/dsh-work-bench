@@ -2,7 +2,7 @@
   "name": "@dsh-workbench/quality-gate",
   "version": "0.1.0",
   "private": true,
-  "description": "DSH Workbench plugin 4: pre-PR deterministic quality gate (tools/pre-execute + tools.guard), raw stderr retry/escalation, independent Reviewer, and K3 crash side-effect check.",
+  "description": "DSH Workbench plugin 4: pre-PR deterministic quality gate (tools/pre-execute + tools.guard), blind Reviewer isolation, K3 side-effect review, and unified online Eval trace/skill-candidate infrastructure.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@dsh-workbench/code-analysis": "workspace:*",
+    "@dsh-workbench/roles-epic": "workspace:*",
     "@dsh-workbench/workbench-graph": "workspace:*"
   },
   "peerDependencies": {

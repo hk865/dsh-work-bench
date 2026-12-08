@@ -1,11 +1,15 @@
 {
   "dependsOn": [
     {
-      "reason": "调用工作区 diff 与重复检测作为确定性门禁 Grader",
+      "reason": "调用工作区 diff 与重复检测作为确定性门禁 Grader，并复用隔离探针计算 Eval 轨迹 diffstat",
       "to": "code-analysis"
     },
     {
-      "reason": "共享 workbench_gate_runs 表并调用 compareArchitecture 做正式-观测检查",
+      "reason": "读取 Epic DAG、节点尝试与重叠门禁，并在 Pre-PR 请求 Scribe 批整理及组装双轨 Eval 评测包",
+      "to": "roles-epic"
+    },
+    {
+      "reason": "共享 workbench_gate_runs 表并调用 compareArchitecture 做正式-观测检查与 Eval 架构差异对比",
       "to": "workbench-graph"
     }
   ],
@@ -31,11 +35,25 @@
       "paths": [
         "packages/quality-gate/src/status-reducer.ts"
       ]
+    },
+    {
+      "description": "exportEpicEvalBundle 双轨轨迹脱敏导出与指标聚合",
+      "id": "trace-exporter",
+      "paths": [
+        "packages/quality-gate/src/trace-exporter.ts"
+      ]
+    },
+    {
+      "description": "Eval-to-Skill 候选派生与工作区 .workbench/skills/ 安全落盘",
+      "id": "skill-candidates",
+      "paths": [
+        "packages/quality-gate/src/skill-candidates.ts"
+      ]
     }
   ],
-  "name": "Quality Gate (Pre-PR 门禁与盲审隔离)",
+  "name": "Quality Gate (Pre-PR 门禁、盲审隔离与在线 Eval 基础设施)",
   "paths": [
     "packages/quality-gate"
   ],
-  "responsibility": "拦截 gh pr create / git push、编排三层验证与返工上限升级、管理 K3 未知副作用复核，并在四层防线上隔离 Reviewer 访问 .workbench/。"
+  "responsibility": "拦截 gh pr create / git push、编排三层验证与返工上限升级、管理 K3 未知副作用复核、在四层防线上隔离 Reviewer 访问 .workbench/，并统一承载双轨 Eval 轨迹导出与 Eval-to-Skill 候选派生基础设施。"
 }

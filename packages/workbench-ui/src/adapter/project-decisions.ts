@@ -52,7 +52,7 @@ import type {
 } from '../contracts/goal-decisions.js';
 import type { CoreScope } from '../contracts/host-http.js';
 import type { KnowledgeCommitStatus } from '../contracts/knowledge.js';
-import { candidateSlugOf, type EpicSkillCandidateEntry } from './skill-candidates.js';
+import { candidateSlugOf, type EpicSkillCandidateEntry } from '@dsh-workbench/quality-gate';
 import {
   isSemanticRelation,
   type LinkEndRequestV1,
