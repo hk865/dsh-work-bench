@@ -188,13 +188,31 @@ export function findRoleSkillByPreset(presetId: string | undefined): WorkbenchRo
   return WORKBENCH_ROLE_SKILLS.find(skill => skill.presetId === presetId);
 }
 
-/** 按 Scope（优先 agent.ctx.skills，其次宿主 ctx.skills）安全注册角色 SKILL.md；缺失服务时平滑跳过。 */
+function readScopedSkillsRegistry(agentCtx: unknown): DshSkillsRegistryLike | undefined {
+  if (!agentCtx || typeof agentCtx !== 'object') return undefined;
+  const ctxObj = agentCtx as { get?: (key: string) => unknown; skills?: DshSkillsRegistryLike };
+  if (typeof ctxObj.get === 'function') {
+    try {
+      const viaGet = ctxObj.get('skills') as DshSkillsRegistryLike | undefined;
+      if (viaGet) return viaGet;
+    } catch {
+      // ignore strict proxy errors
+    }
+  }
+  try {
+    return ctxObj.skills;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 按 Scope（优先 agent.ctx.get('skills')，其次宿主 ctx.get('skills')）安全注册角色 SKILL.md；缺失服务时平滑跳过。 */
 export async function registerScopedRoleSkill(
   ctxLike: { get?: (key: string) => unknown },
-  agent: { readonly ctx?: { readonly skills?: DshSkillsRegistryLike } & object },
+  agent: { readonly ctx?: { readonly skills?: DshSkillsRegistryLike; get?: (key: string) => unknown } & object },
   skill: WorkbenchRoleSkillSpec,
 ): Promise<() => Promise<void>> {
-  const agentSkills = agent.ctx?.skills;
+  const agentSkills = readScopedSkillsRegistry(agent.ctx);
   const hostSkills = ctxLike.get?.('skills') as DshSkillsRegistryLike | undefined;
   const registry = agentSkills && typeof agentSkills.register === 'function' ? agentSkills : hostSkills;
   if (!registry || typeof registry.register !== 'function') {

@@ -520,6 +520,24 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     },
   );
 
+  const readAgentCtxService = <T>(agentCtx: unknown, key: string): T | undefined => {
+    if (!agentCtx || typeof agentCtx !== 'object') return undefined;
+    const obj = agentCtx as Record<string, unknown> & { get?: (k: string) => unknown };
+    if (typeof obj.get === 'function') {
+      try {
+        const v = obj.get(key) as T | undefined;
+        if (v !== undefined) return v;
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      return obj[key] as T | undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   const attachRoleToAgent = (agent: AgentLikeForRoles | undefined): void => {
     if (disposed || !agent || !agent.ctx || attachedAgents.has(agent)) return;
 
@@ -560,11 +578,12 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
           asyncDisposers.push(disposeSkill);
         });
       }
-      // 仅对非 Reviewer 的作用域 SkillRegistry 挂载工作区 `.workbench/skills/` 覆盖。
-      if (!preset.hideKnowledgeDir && typeof agent.ctx.skills?.registerProvider === 'function') {
+      // 仅对非 Reviewer 的作用域 SkillRegistry 挂载工作区 `.workbench/skills/` 覆盖（必须经 ctx.get 避开 Cordis 严格代理抛错）。
+      const presetAgentSkills = readAgentCtxService<DshSkillsRegistryLike>(agent.ctx, 'skills');
+      if (!preset.hideKnowledgeDir && typeof presetAgentSkills?.registerProvider === 'function') {
         const resolvedAgentRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
         const disposeAgentProvider = registerWorkbenchSkillProvider(
-          { get: (k: string) => (k === 'skills' ? agent.ctx?.skills : undefined) },
+          { get: (k: string) => (k === 'skills' ? presetAgentSkills : undefined) },
           {
             includeWorkspaceOverrides: true,
             roleKind: preset.roleKind,
@@ -687,10 +706,11 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
             asyncDisposers.push(disposeSkill);
           });
         }
-        if (idRole !== 'reviewer' && typeof agent.ctx.skills?.registerProvider === 'function') {
+        const roleAgentSkills = readAgentCtxService<DshSkillsRegistryLike>(agent.ctx, 'skills');
+        if (idRole !== 'reviewer' && typeof roleAgentSkills?.registerProvider === 'function') {
           const resolvedRoleRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
           const disposeRoleProvider = registerWorkbenchSkillProvider(
-            { get: (k: string) => (k === 'skills' ? agent.ctx?.skills : undefined) },
+            { get: (k: string) => (k === 'skills' ? roleAgentSkills : undefined) },
             {
               includeWorkspaceOverrides: true,
               roleKind: idRole,
