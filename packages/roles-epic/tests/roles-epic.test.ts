@@ -2413,6 +2413,32 @@ describe('@dsh-workbench/roles-epic', () => {
       expect(defaultSections[0]?.interpolate).toBe(false);
       expect(defaultSections[0]?.text).toContain('code_symbols');
       expect(defaultSections[0]?.text).toContain('workspace_diff');
+      // Plain workspace without .workbench/ receives code-only guide (no spurious .workbench/ probing)
+      expect(defaultSections[0]?.text).toContain('no `.workbench/` knowledge base');
+
+      // Workspace with .workbench/architecture.json receives full workbench guide
+      const wbDir = await mkdtemp(join(tmpdir(), 'dsh-roles-wb-guide-'));
+      try {
+        await mkdir(join(wbDir, '.workbench'), { recursive: true });
+        await writeFile(join(wbDir, '.workbench/architecture.json'), '{}', 'utf8');
+        const wbSections: Array<{ name: string; interpolate?: boolean; text: string }> = [];
+        emitCreated('agent/created', {
+          agent: {
+            id: 'session-wb-1',
+            session: { header: { cwd: wbDir } },
+            ctx: {
+              systemPrompt: {
+                section: (s: { name: string; interpolate?: boolean; text: string }) => wbSections.push(s),
+              },
+            },
+          },
+        });
+        expect(wbSections).toHaveLength(1);
+        expect(wbSections[0]?.text).toContain('graph_look');
+        expect(wbSections[0]?.text).toContain('note_record');
+      } finally {
+        await rm(wbDir, { recursive: true, force: true });
+      }
 
       expect(workerSections.some(s => s.name === 'dsh-workbench-tool-guide' && s.interpolate === false)).toBe(true);
       expect(reviewerSections.some(s => s.name === 'dsh-workbench-tool-guide')).toBe(false);

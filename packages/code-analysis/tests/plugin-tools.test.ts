@@ -167,4 +167,56 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     expect(workerDiffRes['status']).toBe('ready');
     expect((workerDiffRes['changes'] as Array<{ path: string }>).some(c => c.path === '.workbench/notes/sentinel/secret.md')).toBe(true);
   }, 20_000);
+
+  it('workspace_diff gracefully handles committed symlinks and untracked __pycache__/*.pyc binaries while keeping blind Reviewer isolated', async () => {
+    const { symlink } = await import('node:fs/promises');
+    const sentinelPath = '.workbench/notes/sentinel/secret.md';
+    const sentinelMarker = 'BLIND_REVIEW_FALLBACK_SENTINEL';
+    await mkdir(join(repo, '.workbench/notes/sentinel'), { recursive: true });
+    await writeFile(join(repo, sentinelPath), 'Initial note\n', 'utf8');
+    await symlink('src/index.ts', join(repo, 'link-to-index.ts'));
+    await execFileAsync('git', ['add', '-f', '--', 'link-to-index.ts', sentinelPath], { cwd: repo });
+    await execFileAsync('git', ['commit', '-m', 'add symlink and reviewer isolation fixture'], { cwd: repo });
+
+    await writeFile(join(repo, sentinelPath), `${sentinelMarker}\n`, 'utf8');
+    await mkdir(join(repo, 'src/__pycache__'), { recursive: true });
+    await writeFile(join(repo, 'src/__pycache__/mod.cpython-312.pyc'), Buffer.from([0x00, 0xff, 0xfe, 0x01, 0x02]));
+    await writeFile(join(repo, 'src/index.ts'), 'export function greet(name: string): string { return `yo ${name}`; }\n', 'utf8');
+
+    const workerTools: DshToolDefinition[] = [];
+    const reviewerTools: DshToolDefinition[] = [];
+    const emitCreated = (ctx as unknown as { emit(event: string, payload: unknown): void }).emit.bind(ctx);
+    emitCreated('agent/created', {
+      agent: {
+        id: 'session-plain',
+        session: { header: { cwd: repo } },
+        ctx: { tools: { register: (t: DshToolDefinition) => { workerTools.push(t); return () => undefined; } } },
+      },
+    });
+    emitCreated('agent/created', {
+      agent: {
+        id: 'reviewer-1',
+        preset: 'dsh-workbench-reviewer',
+        session: { header: { cwd: repo } },
+        ctx: { tools: { register: (t: DshToolDefinition) => { reviewerTools.push(t); return () => undefined; } } },
+      },
+    });
+
+    const ac = new AbortController();
+    const wDiff = workerTools.find(t => t.name === 'workspace_diff')!;
+    const resAll = await wDiff.execute({}, { signal: ac.signal });
+    expect(resAll['status']).toBe('ready');
+    const workerPaths = (resAll['changes'] as Array<{ path: string }>).map(c => c.path);
+    expect(workerPaths).toContain('src/index.ts');
+    expect(workerPaths).toContain(sentinelPath);
+    expect(JSON.stringify(resAll)).not.toContain('.pyc');
+
+    const rDiff = reviewerTools.find(t => t.name === 'workspace_diff')!;
+    const resRev = await rDiff.execute({}, { signal: ac.signal });
+    expect(resRev['status']).toBe('ready');
+    expect((resRev['changes'] as Array<{ path: string }>).some(c => c.path === 'src/index.ts')).toBe(true);
+    const reviewerOutput = JSON.stringify(resRev);
+    expect(reviewerOutput).not.toContain('.workbench');
+    expect(reviewerOutput).not.toContain(sentinelMarker);
+  }, 20_000);
 });

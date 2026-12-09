@@ -259,7 +259,7 @@ export function createWorkbenchGraphTools(
         trust_state: {
           type: 'string',
           enum: ['observed', 'verified'],
-          description: 'Optional lightweight trust label ("observed" for frontline notes, "verified" after check).',
+          description: 'Optional trust label: defaults to "observed". Omit or pass "observed" in normal/worker sessions (only Scribe or Human roles may set "verified").',
         },
         updated_by: {
           type: 'string',

@@ -2,9 +2,13 @@
  * `@dsh-workbench/code-analysis` 核心门面服务：管理工作区句柄、工作集缓存、工具驱动观测，
  * 并委托专用子模块执行符号查询、外部引用聚合、文件图与工作区 diff 分析。
  */
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { extname, posix, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import * as ts from 'typescript';
+
+const execFileAsync = promisify(execFile);
 import type { ArchitectureSourceSnapshotV1 } from './contracts/architecture-source.js';
 import type { CoreCallContext } from './contracts/core/call-context.js';
 import { messageOf } from './contracts/error-message.js';
@@ -925,6 +929,13 @@ export class CodeAnalysisService {
     });
 
     if (compareRes.status !== 'ready') {
+      const reason = compareRes.reason ?? '';
+      const canFallbackGitSummary =
+        /non-regular file|not readable UTF-8|exceeds|capacity|binary/i.test(reason);
+      if (canFallbackGitSummary) {
+        const fallback = await this.fallbackGitDiffSummary(entry, baseCommit, opts, maxBytes, signal);
+        if (fallback) return fallback;
+      }
       return {
         status: 'rejected',
         baseCommit,
@@ -982,6 +993,140 @@ export class CodeAnalysisService {
       summary,
       summaryTruncated: truncated,
     };
+  }
+
+  /**
+   * 当仓库包含符号链接、二进制测试产物（如 `__pycache__/*.pyc`）或超大目录树导致严格全文 `compareWorkspace` 拒答时，
+   * 回退到有界只读 `git diff --numstat -z` + `git status --porcelain=v1 -z`，严格遵守 `PathBoundary`、`prefix` 与盲审 `.workbench/` 隔离。
+   */
+  private async fallbackGitDiffSummary(
+    entry: WorkspaceEntry,
+    baseCommit: string,
+    opts: WorkspaceDiffOptions,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceDiffResult | null> {
+    const normPrefix = opts.prefix ? normalizeQueryPathArg(opts.prefix) : undefined;
+    const isTransientNoise = (p: string): boolean => {
+      const lower = p.toLowerCase();
+      return (
+        lower.includes('/__pycache__/')
+        || lower.startsWith('__pycache__/')
+        || lower.startsWith('.workbench/local/')
+        || lower.endsWith('.pyc')
+        || lower.endsWith('.pyo')
+      );
+    };
+    const keepPath = (p: string): boolean => {
+      if (!p || isTransientNoise(p)) return false;
+      if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(p)) return false;
+      if (normPrefix && p !== normPrefix && !p.startsWith(`${normPrefix}/`)) return false;
+      return entry.boundary.isAllowedPath(p);
+    };
+
+    try {
+      const gitArgs = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotePath=false', '-c', 'diff.external='];
+      const paths = normPrefix ? [normPrefix] : [];
+      const gitOptions = {
+        cwd: entry.root,
+        env: {
+          ...process.env,
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        },
+        timeout: 10_000,
+        maxBuffer: 8 * 1024 * 1024,
+        signal,
+      };
+      const [numstatRes, statusRes] = await Promise.all([
+        execFileAsync('git', [...gitArgs, 'diff', '--numstat', '-z', baseCommit, '--', ...paths], gitOptions),
+        execFileAsync('git', [...gitArgs, 'status', '--porcelain=v1', '-z', '-uall', '--', ...paths], gitOptions),
+      ]);
+
+      const lineStats = new Map<string, { added: number; deleted: number } | null>();
+      const numParts = numstatRes.stdout.split('\0');
+      for (let i = 0; i < numParts.length; i += 1) {
+        const rec = numParts[i];
+        if (!rec) continue;
+        const tab1 = rec.indexOf('\t');
+        const tab2 = tab1 >= 0 ? rec.indexOf('\t', tab1 + 1) : -1;
+        if (tab1 < 0 || tab2 < 0) continue;
+        const addStr = rec.slice(0, tab1);
+        const delStr = rec.slice(tab1 + 1, tab2);
+        let relPath = rec.slice(tab2 + 1);
+        if (!relPath) {
+          // rename format: `\0old\0new`
+          relPath = numParts[i + 2] ?? '';
+          i += 2;
+        }
+        if (!keepPath(relPath)) continue;
+        const added = Number.parseInt(addStr, 10);
+        const deleted = Number.parseInt(delStr, 10);
+        lineStats.set(
+          relPath,
+          Number.isFinite(added) && Number.isFinite(deleted) ? { added, deleted } : null,
+        );
+      }
+
+      const kindByPath = new Map<string, 'added' | 'modified' | 'deleted'>();
+      for (const p of lineStats.keys()) {
+        kindByPath.set(p, 'modified');
+      }
+      const statusParts = statusRes.stdout.split('\0');
+      for (let i = 0; i < statusParts.length; i += 1) {
+        const entryStr = statusParts[i];
+        if (!entryStr || entryStr.length < 4) continue;
+        const xy = entryStr.slice(0, 2);
+        const relPath = entryStr.slice(3);
+        if (xy.includes('R') || xy.includes('C')) {
+          i += 1;
+        }
+        if (!keepPath(relPath)) continue;
+        if (xy === '??' || xy.includes('A')) {
+          kindByPath.set(relPath, 'added');
+        } else if (xy.includes('D')) {
+          kindByPath.set(relPath, 'deleted');
+        } else {
+          kindByPath.set(relPath, 'modified');
+        }
+      }
+
+      const placeholderIdentity = {
+        digest: '',
+        digestBasis: 'raw_bytes' as const,
+        sizeBytes: 0,
+        mode: '100644' as const,
+      };
+      const changes: WorkspaceDiffChange[] = [...kindByPath.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .slice(0, UNCOMMITTED_FILES_MAX_PATHS)
+        .map(([path, kind]): WorkspaceDiffChange => {
+          const linesProp = lineStats.has(path) ? { lines: lineStats.get(path) ?? null } : {};
+          if (kind === 'added') {
+            return { kind: 'added', path, after: placeholderIdentity, ...linesProp };
+          }
+          if (kind === 'deleted') {
+            return { kind: 'deleted', path, before: placeholderIdentity, ...linesProp };
+          }
+          return { kind: 'modified', path, before: placeholderIdentity, after: placeholderIdentity, ...linesProp };
+        });
+
+      const { summary, truncated } = formatDiffSummary(baseCommit, changes, null, maxBytes);
+      return {
+        status: 'ready',
+        baseCommit,
+        changes,
+        duplicates: null,
+        summary,
+        summaryTruncated: truncated,
+      };
+    } catch (err) {
+      if (signal?.aborted || (typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError')) {
+        throw err;
+      }
+      return null;
+    }
   }
 
   /**

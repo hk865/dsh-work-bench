@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import s from '@deepseek-ai/schemastery';
 import {
@@ -538,18 +539,40 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     }
   };
 
-/**
- * 面向默认（非 Preset / 非 Reviewer）会话的静态工具阶段导航指引（`interpolate: false`，不破坏 Prefix Cache，不禁用 `bash`）。
- * 目标：让模型在合适阶段主动选用结构化 Workbench 工具，减少重复 `bash` 盲扫与冗长思考。
- */
-const DEFAULT_WORKBENCH_TOOL_GUIDE = [
+/** 判定工作区是否已存在正式 `.workbench/` 架构或知识笔记（忽略纯运行态 `.workbench/local/`）。 */
+function hasWorkbenchKnowledgeBase(workspaceRoot: string | null | undefined): boolean {
+  if (!workspaceRoot) return false;
+  return (
+    existsSync(join(workspaceRoot, '.workbench', 'architecture.json'))
+    || existsSync(join(workspaceRoot, '.workbench', 'architecture.md'))
+    || existsSync(join(workspaceRoot, '.workbench', 'notes'))
+  );
+}
+
+/** 面向已启用 `.workbench/` 知识库工作区的默认阶段工具指引（静态、`interpolate: false`，不禁用 `bash`）。 */
+const WORKBENCH_FULL_TOOL_GUIDE = [
   '# Workbench Precision Workflow',
-  'Use the right tool for each stage to stay fast, accurate, and concise (keep `bash` for builds, tests, and targeted scripts):',
-  '1. **Locate / Explore**: Call `code_symbols` FIRST (with `query` or `prefix`) to locate TypeScript, Python, or C/C++ functions, classes, structs, and exports in one shot instead of multi-step `bash` `grep`/`find`/`sed` loops. If `.workbench/` exists, call `graph_find` or `graph_look` once before editing to check active decisions (`supersedes`) and module boundaries.',
-  '2. **Edit & Verify**: Read only the relevant lines around matched symbols, make targeted edits directly, and run focused build/test commands via `bash`.',
-  '3. **Review & Close**: Call `workspace_diff` once before finishing to verify exact changed files and line counts instead of verbose `bash` `git status`/`git diff` loops. If `.workbench/` exists and you changed a contract or uncovered a non-obvious constraint, record one brief `note_record` (with `basis_paths`, and `supersedes` when replacing an older rule).',
-  '4. **Be Direct**: Keep reasoning short and action-oriented; stop exploring as soon as the target symbols and verification criteria are confirmed.',
+  'Stay fast, direct, and minimal (keep `bash` for builds, tests, and targeted scripts):',
+  '1. **Locate**: Start with `graph_look("architecture")` or `graph_find` (instead of `cat .workbench/*.json` via `bash`) and `code_symbols` (`query`/`prefix`/`path`) to locate TS, Python, or C/C++ declarations in one shot instead of repeated `bash` `grep`/`find`/`sed` scans.',
+  '2. **Edit & Test**: Read only targeted lines, batch independent reads, apply edits directly, and run focused build/test commands via `bash`.',
+  '3. **Review & Close**: After tests pass, call `workspace_diff` once to confirm exact changes (instead of `bash` `git status`/`git diff`). Record one brief `note_record` only if a contract changed or a non-obvious pitfall was verified (omit `trust_state` so it defaults to `"observed"`, and pass `supersedes` when replacing an older rule).',
+  '4. **Precision**: Do not load extra role skills unless needed; keep reasoning brief and stop as soon as verification passes.',
 ].join('\n');
+
+/** 面向无 `.workbench/` 知识库的普通代码仓阶段工具指引（静态、`interpolate: false`，不禁用 `bash`，不诱导空探 `.workbench/`）。 */
+const CODE_ONLY_TOOL_GUIDE = [
+  '# Code Precision Workflow',
+  'Stay fast, direct, and minimal (keep `bash` for builds, tests, and targeted scripts):',
+  '1. **Locate**: Call `code_symbols` (`query`/`prefix`/`path`) to locate TypeScript, Python, or C/C++ declarations directly instead of repeated `bash` `grep`/`find`/`sed` scans. This repository has no `.workbench/` knowledge base—do not probe `.workbench/`, call `graph_find`/`graph_look`/`note_record`, or load Workbench role skills.',
+  '2. **Edit & Test**: Read only targeted lines around matched symbols, batch independent reads, apply edits directly, and run focused build/test commands via `bash`.',
+  '3. **Review**: After tests pass, call `workspace_diff` once to verify exact changed files and line counts (instead of verbose `bash` `git status`/`git diff`).',
+  '4. **Precision**: Keep reasoning short and concrete; stop exploring once the target code and tests pass.',
+].join('\n');
+
+const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, preferFull = false): string =>
+  preferFull || hasWorkbenchKnowledgeBase(workspaceRoot)
+    ? WORKBENCH_FULL_TOOL_GUIDE
+    : CODE_ONLY_TOOL_GUIDE;
 
   const attachRoleToAgent = (agent: AgentLikeForRoles | undefined): void => {
     if (disposed || !agent || !agent.ctx || attachedAgents.has(agent)) return;
@@ -710,11 +733,12 @@ const DEFAULT_WORKBENCH_TOOL_GUIDE = [
             text: rolePreset.systemPromptRole,
           });
         } else if (idRole === 'worker') {
+          const workerRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
           agent.ctx.systemPrompt?.section?.({
             name: 'dsh-workbench-tool-guide',
             order: 65,
             interpolate: false,
-            text: DEFAULT_WORKBENCH_TOOL_GUIDE,
+            text: selectDefaultToolGuide(workerRoot, true),
           });
         }
         const roleSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === idRole);
@@ -743,13 +767,14 @@ const DEFAULT_WORKBENCH_TOOL_GUIDE = [
       }
     }
 
-    // 默认非 Preset / 非角色前缀会话（如普通单 Agent `dsh`）：注入静态工具阶段导航指引（不禁用 bash、不触碰 Reviewer）。
+    // 默认非 Preset / 非角色前缀会话（如普通单 Agent `dsh`）：按工作区是否存在 `.workbench/` 知识库注入对应静态阶段指引（不禁用 bash、不触碰 Reviewer）。
     attachedAgents.add(agent);
+    const plainRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
     agent.ctx.systemPrompt?.section?.({
       name: 'dsh-workbench-tool-guide',
       order: 65,
       interpolate: false,
-      text: DEFAULT_WORKBENCH_TOOL_GUIDE,
+      text: selectDefaultToolGuide(plainRoot, false),
     });
   };
 

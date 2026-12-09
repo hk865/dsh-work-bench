@@ -729,6 +729,22 @@ export async function compareGitWorkingTree(
   const tree = await git.readTree({ commit, prefix, maxEntries: limits.maxInventoryFiles, maxBytes: GIT_TREE_OUTPUT_LIMIT_BYTES });
   if (tree.status !== 'ready') return tree;
 
+  const isTransientBinaryOrCachePath = (rel: string): boolean => {
+    const lower = rel.toLowerCase();
+    return (
+      lower.includes('/__pycache__/')
+      || lower.startsWith('__pycache__/')
+      || lower.startsWith('.workbench/local/')
+      || lower.endsWith('.pyc')
+      || lower.endsWith('.pyo')
+      || lower.endsWith('.node')
+      || lower.endsWith('.o')
+      || lower.endsWith('.obj')
+      || lower.endsWith('.so')
+      || lower.endsWith('.dylib')
+    );
+  };
+
   const modes = new Map<string, number | undefined>();
   const observingAccess: WorkspaceReadAccess = {
     ...access,
@@ -736,13 +752,15 @@ export async function compareGitWorkingTree(
       if (access.listObservationFiles) {
         const obs = await access.listObservationFiles(signal);
         if (obs.source === 'git') {
-          if (obs.paths.length > limit) {
-            return { paths: obs.paths.slice(0, limit), truncated: true };
+          const filtered = obs.paths.filter(p => !isTransientBinaryOrCachePath(p));
+          if (filtered.length > limit) {
+            return { paths: filtered.slice(0, limit), truncated: true };
           }
-          return { paths: obs.paths, truncated: false };
+          return { paths: filtered, truncated: false };
         }
       }
-      return access.listFiles(limit);
+      const listed = await access.listFiles(limit);
+      return { paths: listed.paths.filter(p => !isTransientBinaryOrCachePath(p)), truncated: listed.truncated };
     },
     read: async (path, maxBytes) => {
       const file = await access.read(path, maxBytes);
