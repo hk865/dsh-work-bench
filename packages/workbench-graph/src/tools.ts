@@ -85,7 +85,7 @@ export function createWorkbenchGraphTools(
   const graphLook: DshToolDefinition = {
     name: 'graph_look',
     description:
-      'Inspect formal .workbench/ architecture, module docs/topology tree (module:<id>), flow trace (trace:<flowId>), note (<id>), or file owner/notes/symbols.',
+      'Inspect formal .workbench/ architecture, module docs/topology tree (module:<id>), flow trace (trace:<flowId>), note (<id>), or file owner/notes/symbols. Use at task start when .workbench/ exists to check module boundaries and contracts before editing.',
     parameters: {
       type: 'object',
       properties: {
@@ -155,7 +155,7 @@ export function createWorkbenchGraphTools(
   const graphFind: DshToolDefinition = {
     name: 'graph_find',
     description:
-      'Search tracked .workbench/ knowledge notes (FTS5 trigram with CJK support), modules, and knowledge files.',
+      'Fast indexed search over .workbench/ knowledge notes (CJK + English), modules, and decisions (respects supersedes). Use at task start when .workbench/ exists to check active contracts and past pitfalls before editing.',
     parameters: {
       type: 'object',
       properties: {
@@ -217,7 +217,7 @@ export function createWorkbenchGraphTools(
   const noteRecord: DshToolDefinition = {
     name: 'note_record',
     description:
-      'Record or update a structured note under .workbench/notes/ (supports in-place note_id edits, multi-hop extra_anchors, and basis_paths pointers).',
+      'Record or update a concise structured note under .workbench/notes/ (supports in-place note_id edits, supersedes chains, extra_anchors, and basis_paths). Use at task closure when .workbench/ exists and a contract changed or a non-obvious pitfall was verified.',
     parameters: {
       type: 'object',
       properties: {

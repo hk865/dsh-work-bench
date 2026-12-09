@@ -74,7 +74,12 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     const symResult = await symTool.execute({ path: 'src/index.ts' }, { signal: ac.signal, agent: mockAgent });
     expect(symResult['status']).toBe('ready');
     expect((symResult['items'] as Array<{ name?: string }>).some(i => i.name === 'greet')).toBe(true);
-    expect(symTool.output.render({}, symResult)[0]?.type).toBe('text');
+    const renderedSym = symTool.output.render({}, symResult)[0];
+    expect(renderedSym?.type).toBe('text');
+    expect(renderedSym?.text).toContain('code_symbols: status=ready');
+    expect(renderedSym?.text).toContain('src/index.ts:L1');
+    expect(renderedSym?.text).toContain('greet');
+    expect(renderedSym!.text.length).toBeLessThan(JSON.stringify(symResult).length);
 
     await writeFile(join(repo, 'src/index.ts'), 'export function greet(name: string): string { return `hello ${name}`; }\n', 'utf8');
     const diffTool = registered.find(t => t.name === 'workspace_diff')!;

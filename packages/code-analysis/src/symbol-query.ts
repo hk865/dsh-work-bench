@@ -1,10 +1,12 @@
 /**
  * 多语言（TypeScript / Python / C++）符号、定义、引用、导入与调用查询实现。
  */
-import { posix } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import type { CoreCallContext } from './contracts/core/call-context.js';
 import { messageOf } from './contracts/error-message.js';
 import { withinKnowledgeDirectory } from './contracts/knowledge.js';
+import { extractCppSymbolsFast, type PersistentSymbolLanguage } from './symbol-index.js';
 import type { CompactSymbolHit } from './workspace/code-index-store.js';
 import { readContinuationCurrentFile } from './workspace/continuation-diff-reads.js';
 import type { SourcePage, SourceProvider, SourceQuery, WorkspaceResult } from './workspace/ports.js';
@@ -228,17 +230,30 @@ async function querySingleFileFallback(
         mode: 'read',
       });
       if (lookup.status !== 'parsed') {
+        const fastSymbols = extractCppSymbolsFast(relPath, fileRes.value.content);
+        const fastHits: CompactSymbolHit[] = fastSymbols.map(s => ({
+          kind: 'symbol',
+          path: relPath,
+          startLine: s.line,
+          startColumn: s.column,
+          endLine: s.endLine,
+          endColumn: s.endColumn,
+          name: s.name,
+          symbolKind: s.kind,
+        }));
+        const fastMatched = fastHits.filter(h => matchesSubstring(h, opts.query));
+        const fastHasMore = offset + limit < fastMatched.length;
         return {
-          status: lookup.status === 'unsupported' ? 'unsupported' : 'rejected',
+          status: 'ready',
           language: 'cpp',
           operation: 'symbols',
-          engine,
-          complete: false,
-          hasMore: false,
-          nextOffset: null,
-          totalMatched: 0,
-          items: [],
-          reason: lookup.status === 'unavailable' ? lookup.reason : 'C++ single-file lookup unsupported',
+          engine: 'cpp-syntactic',
+          complete: true,
+          hasMore: fastHasMore,
+          nextOffset: fastHasMore ? offset + limit : null,
+          exact: false,
+          totalMatched: fastMatched.length,
+          items: fastMatched.slice(offset, offset + limit),
         };
       }
       exact = lookup.exact;
@@ -260,6 +275,84 @@ async function querySingleFileFallback(
       items: matched.slice(offset, offset + limit),
     };
   }
+
+function isIgnoredPersistentPath(p: string): boolean {
+  return (
+    p.includes('/node_modules/')
+    || p.startsWith('node_modules/')
+    || p.includes('/dist/')
+    || p.startsWith('dist/')
+    || p.includes('/build/')
+    || p.startsWith('build/')
+    || p.includes('/.venv/')
+    || p.startsWith('.venv/')
+    || p.includes('/__pycache__/')
+    || p.startsWith('__pycache__/')
+    || p.includes('/vendor/')
+    || p.startsWith('vendor/')
+  );
+}
+
+async function queryPersistentMultiFileSymbols(
+  host: SymbolQueryHost,
+  entry: WorkspaceEntry,
+  ctx: CoreCallContext,
+  language: PersistentSymbolLanguage,
+  opts: SymbolQueryOptions,
+  limit: number,
+  offset: number,
+): Promise<SymbolQueryResult | null> {
+  if (!host.getPersistentSymbolIndex) return null;
+  const symIndex = host.getPersistentSymbolIndex(entry.root, {
+    excludeKnowledgeDir: Boolean(opts.excludeKnowledgeDir),
+  });
+  if (!symIndex || !symIndex.isOpen()) return null;
+
+  const exts = language === 'typescript' ? TS_EXTS : language === 'python' ? PYTHON_EXTS : CPP_EXTS;
+  const listed = await entry.boundary.listFiles(50_000, { signal: ctx.signal });
+  const normPrefix = opts.prefix ? normalizeQueryPathArg(opts.prefix) : undefined;
+  const candidatePaths = listed.paths.filter(p => {
+    const ext = posix.extname(p).toLowerCase();
+    if (!exts.has(ext)) return false;
+    if (isIgnoredPersistentPath(p)) return false;
+    if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(p)) return false;
+    if (normPrefix && p !== normPrefix && !p.startsWith(`${normPrefix}/`)) return false;
+    return true;
+  });
+  const scopeKey = `${entry.root}\0${opts.excludeKnowledgeDir ? 'blind' : 'full'}`;
+  const indexed = await symIndex.syncAndQuery({
+    workspaceRoot: entry.root,
+    scopeKey,
+    language,
+    candidatePaths,
+    fullInventory: !listed.truncated,
+    readFileSafe: async (relPath, maxBytes) => {
+      try {
+        const f = await entry.boundary.read(relPath, maxBytes);
+        return { content: f.content, revision: f.revision, byteLength: f.byteLength };
+      } catch {
+        return null;
+      }
+    },
+    ...(normPrefix ? { prefix: normPrefix } : {}),
+    ...(opts.query ? { query: opts.query } : {}),
+    limit,
+    offset,
+    signal: ctx.signal,
+  });
+  return {
+    status: 'ready',
+    language,
+    operation: 'symbols',
+    engine: `${language}-persistent-index`,
+    complete: !listed.truncated,
+    hasMore: indexed.hasMore,
+    nextOffset: indexed.nextOffset,
+    ...(listed.truncated ? { coverageReason: 'workspace file inventory truncated at 50000 files' } : {}),
+    totalMatched: indexed.totalMatched,
+    items: indexed.items,
+  };
+}
 
 export async function executeSymbolQuery(
     host: SymbolQueryHost,
@@ -309,62 +402,25 @@ export async function executeSymbolQuery(
 
     const language: CodeLanguage = detectedLanguage;
 
-    if (language === 'python' && operation === 'symbols') {
-      return queryPythonSymbolsFallback(host, entry, ctx, opts, limit, offset, freshnessMode);
+    // 多文件 TS / Python 符号查询优先走持久化内容寻址符号索引（毫秒级 100% 召回，彻底消除 50 文件截断与冷建 LanguageService 拒答）。
+    if (operation === 'symbols' && !opts.path && (language === 'typescript' || language === 'python')) {
+      const persistent = await queryPersistentMultiFileSymbols(host, entry, ctx, language, opts, limit, offset);
+      if (persistent) return persistent;
     }
 
-    // 多文件 TypeScript 符号查询走持久化内容寻址符号索引（亚毫秒级 100% 召回，避免每次冷建 ts.LanguageService 超容拒答）。
-    if (operation === 'symbols' && !opts.path && language === 'typescript' && host.getPersistentSymbolIndex) {
-      const symIndex = host.getPersistentSymbolIndex(entry.root, {
-        excludeKnowledgeDir: Boolean(opts.excludeKnowledgeDir),
-      });
-      if (symIndex && symIndex.isOpen()) {
-        const listed = await entry.boundary.listFiles(50_000, { signal: ctx.signal });
-        const normPrefix = opts.prefix ? normalizeQueryPathArg(opts.prefix) : undefined;
-        const candidatePaths = listed.paths.filter(p => {
-          const ext = posix.extname(p).toLowerCase();
-          if (!TS_EXTS.has(ext)) return false;
-          if (p.includes('/node_modules/') || p.startsWith('node_modules/') || p.includes('/dist/') || p.startsWith('dist/') || p.includes('/build/') || p.startsWith('build/')) {
-            return false;
-          }
-          if (opts.excludeKnowledgeDir && withinKnowledgeDirectory(p)) return false;
-          if (normPrefix && p !== normPrefix && !p.startsWith(`${normPrefix}/`)) return false;
-          return true;
-        });
-        const scopeKey = `${entry.root}\0${opts.excludeKnowledgeDir ? 'blind' : 'full'}`;
-        const indexed = await symIndex.syncAndQuery({
-          workspaceRoot: entry.root,
-          scopeKey,
-          language: 'typescript',
-          candidatePaths,
-          fullInventory: !listed.truncated,
-          readFileSafe: async (relPath, maxBytes) => {
-            try {
-              const f = await entry.boundary.read(relPath, maxBytes);
-              return { content: f.content, revision: f.revision, byteLength: f.byteLength };
-            } catch {
-              return null;
-            }
-          },
-          ...(normPrefix ? { prefix: normPrefix } : {}),
-          ...(opts.query ? { query: opts.query } : {}),
-          limit,
-          offset,
-          signal: ctx.signal,
-        });
-        return {
-          status: 'ready',
-          language: 'typescript',
-          operation: 'symbols',
-          engine: 'typescript-persistent-index',
-          complete: !listed.truncated,
-          hasMore: indexed.hasMore,
-          nextOffset: indexed.nextOffset,
-          ...(listed.truncated ? { coverageReason: 'workspace file inventory truncated at 50000 files' } : {}),
-          totalMatched: indexed.totalMatched,
-          items: indexed.items,
-        };
-      }
+    // 无 compile_commands.json 的 C/C++ 仓库同样走持久化内容寻址符号索引，避免 libclang 报错不可用。
+    if (
+      operation === 'symbols'
+      && !opts.path
+      && language === 'cpp'
+      && !existsSync(join(entry.root, 'compile_commands.json'))
+    ) {
+      const persistent = await queryPersistentMultiFileSymbols(host, entry, ctx, 'cpp', opts, limit, offset);
+      if (persistent) return persistent;
+    }
+
+    if (language === 'python' && operation === 'symbols') {
+      return queryPythonSymbolsFallback(host, entry, ctx, opts, limit, offset, freshnessMode);
     }
 
     // 单文件语法/常驻快路径：优先于项目级 capture 与 cppIndex 启动。

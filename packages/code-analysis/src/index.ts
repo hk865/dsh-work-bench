@@ -20,7 +20,13 @@ import type { CodeIndexStore } from './workspace/code-index-store.js';
 import { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 
 export { buildMinimalPythonEnv, resolveLibclangPath, resolvePythonExecutable, resolvePythonPath } from './workspace/runtime-paths.js';
-export { PersistentCodeSymbolIndex, extractPythonSymbolsFast, extractTypeScriptSymbolsFast } from './symbol-index.js';
+export {
+  PersistentCodeSymbolIndex,
+  extractCppSymbolsFast,
+  extractPythonSymbolsFast,
+  extractTypeScriptSymbolsFast,
+  type PersistentSymbolLanguage,
+} from './symbol-index.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

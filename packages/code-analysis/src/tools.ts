@@ -51,6 +51,48 @@ function isReviewerAgent(agent?: DshAgentLike): boolean {
   return typeof agent?.id === 'string' && agent.id.startsWith('reviewer-');
 }
 
+/** 将 `code_symbols` 结构化结果渲染为高信噪比紧凑文本表（比原始 JSON 省 ~4–6× token，零破损截断）。 */
+export function renderCodeSymbolsCompact(value: unknown): string {
+  if (!value || typeof value !== 'object') return String(value ?? '');
+  const rec = value as Record<string, unknown>;
+  const status = String(rec['status'] ?? 'unknown');
+  const lang = String(rec['language'] ?? 'unknown');
+  const op = String(rec['operation'] ?? 'symbols');
+  const engine = typeof rec['engine'] === 'string' ? ` engine=${rec['engine']}` : '';
+  if (status !== 'ready') {
+    const reason = typeof rec['reason'] === 'string' ? ` reason=${rec['reason']}` : '';
+    return `code_symbols: status=${status} lang=${lang} op=${op}${engine}${reason}`;
+  }
+  const items = Array.isArray(rec['items']) ? (rec['items'] as Array<Record<string, unknown>>) : [];
+  const total = typeof rec['totalMatched'] === 'number' ? rec['totalMatched'] : items.length;
+  const hasMore = rec['hasMore'] === true;
+  const nextOffset = typeof rec['nextOffset'] === 'number' ? rec['nextOffset'] : null;
+  const header = [
+    `code_symbols: status=ready lang=${lang} op=${op}${engine} total=${total} shown=${items.length}`,
+    rec['complete'] === false && typeof rec['coverageReason'] === 'string' ? `coverage="${rec['coverageReason']}"` : '',
+    hasMore && nextOffset !== null ? `hasMore=true nextOffset=${nextOffset}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (items.length === 0) {
+    return `${header}\n(no matches)`;
+  }
+  const lines = [header];
+  for (const item of items) {
+    const path = String(item['path'] ?? '');
+    const startLine = Number(item['startLine'] ?? 0);
+    const endLine = Number(item['endLine'] ?? startLine);
+    const lineRange = endLine > startLine ? `L${startLine}-${endLine}` : `L${startLine}`;
+    const symKind = String(item['symbolKind'] ?? item['kind'] ?? 'symbol');
+    const name = String(item['name'] ?? item['target'] ?? '');
+    lines.push(`${path}:${lineRange} ${symKind} ${name}`.trimEnd());
+  }
+  if (hasMore && nextOffset !== null) {
+    lines.push(`(+${Math.max(0, total - items.length)} more; narrow with query/prefix or pass offset=${nextOffset})`);
+  }
+  return lines.join('\n');
+}
+
 /**
  * 为指定 Agent 作用域创建 2 个扁平 DSH 工具（`code_symbols` 与 `workspace_diff`）。
  * `workspaceRoot`、审阅者强制 `strict` 策略与 `.workbench/` 隔离均通过可信闭包注入，绝不暴露给模型参数。
@@ -67,7 +109,7 @@ export function createCodeAnalysisTools(
   const codeSymbols: DshToolDefinition = {
     name: 'code_symbols',
     description:
-      'Fast indexed AST/symbol lookup across TypeScript, Python, and C++ (symbols, definitions, references, imports, calls). Prefer this over repeated bash grep/sed scans when locating functions, classes, exports, or call sites.',
+      'Fast persistent symbol index for TypeScript, Python, and C/C++ (symbols, definitions, references, imports, calls). Use this FIRST during exploration to locate functions, classes, structs, exports, or call sites in 1 call instead of multi-step bash grep/find/sed scans.',
     parameters: {
       type: 'object',
       properties: {
@@ -109,12 +151,17 @@ export function createCodeAnalysisTools(
           maximum: 200,
           description: 'Maximum matched items to return (default 50, max 200).',
         },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional pagination offset (defaults to 0).',
+        },
       },
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      render: (_args, value) => [{ type: 'text', text: renderCodeSymbolsCompact(value) }],
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
@@ -141,6 +188,7 @@ export function createCodeAnalysisTools(
           ...(operation ? { operation } : {}),
           ...(typeof args['line'] === 'number' ? { line: args['line'] } : {}),
           ...(typeof args['column'] === 'number' ? { column: args['column'] } : {}),
+          ...(typeof args['offset'] === 'number' ? { offset: Math.max(0, args['offset']) } : {}),
           ...(freshnessMode ? { freshnessMode } : {}),
           ...(excludeKnowledgeDir ? { excludeKnowledgeDir: true } : {}),
           limit: typeof args['limit'] === 'number' ? Math.min(Math.max(1, args['limit']), 200) : 50,
@@ -154,7 +202,7 @@ export function createCodeAnalysisTools(
   const workspaceDiff: DshToolDefinition = {
     name: 'workspace_diff',
     description:
-      'Compact working-tree diff summary against HEAD (or base_commit) with changed files, line counts, and duplicate declaration/literal candidates. Prefer this over verbose bash git-diff/status loops for quick change and reuse review.',
+      'Compact git diff summary against HEAD (or base_commit) with changed files and line counts. Use this before finishing edits or during review instead of verbose bash git status/diff loops.',
     parameters: {
       type: 'object',
       properties: {
@@ -168,7 +216,7 @@ export function createCodeAnalysisTools(
         },
         include_duplicates: {
           type: 'boolean',
-          description: 'Whether to run duplicate declaration & literal candidate detection (defaults to true).',
+          description: 'Whether to run duplicate declaration & literal candidate detection (defaults to false for speed; set true during reuse audit).',
         },
       },
       additionalProperties: false,
@@ -194,7 +242,7 @@ export function createCodeAnalysisTools(
           ...(prefix ? { prefix } : {}),
           ...(freshnessMode ? { freshnessMode } : {}),
           ...(excludeKnowledgeDir ? { excludeKnowledgeDir: true } : {}),
-          includeDuplicates: args['include_duplicates'] !== false,
+          includeDuplicates: args['include_duplicates'] === true,
         },
         exec.signal,
       );

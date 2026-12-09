@@ -1704,6 +1704,7 @@ export class EpicDispatcher {
         const dispatchRoot = binding?.repoRoot ?? input.workspaceRoot;
         dispatchedNext = await this.dispatchRunnable(epicId, {
           ...(dispatchRoot ? { workspaceRoot: dispatchRoot } : {}),
+          ...(binding ? { isolationMode: 'worktree' as const } : {}),
           ...(input.signal ? { signal: input.signal } : {}),
         });
       }

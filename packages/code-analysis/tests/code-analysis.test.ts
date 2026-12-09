@@ -364,15 +364,16 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     expect(tsPage1.nextOffset).toBe(1);
     expect(tsCaptureCalls).toBe(0);
 
-    // 2) Python >50 files must report complete=false and coverageReason
+    // 2) Python >50 files now uses PersistentCodeSymbolIndex with full 100% coverage (no 50-file truncation)
     await mkdir(join(repo, 'py_many'), { recursive: true });
     for (let i = 0; i < 51; i += 1) {
       await writeFile(join(repo, `py_many/mod_${String(i).padStart(2, '0')}.py`), `def fn_${i}():\n    return ${i}\n`, 'utf8');
     }
     const pyOverLimit = await service.querySymbols(repo, { language: 'python', prefix: 'py_many', limit: 200 });
     expect(pyOverLimit.status).toBe('ready');
-    expect(pyOverLimit.complete).toBe(false);
-    expect(pyOverLimit.coverageReason).toContain('50 of 51');
+    expect(pyOverLimit.engine).toBe('python-persistent-index');
+    expect(pyOverLimit.complete).toBe(true);
+    expect(pyOverLimit.totalMatched).toBe(51);
   }, 30_000);
 
   it.skipIf(LIBCLANG_PATH === undefined)(
@@ -538,7 +539,7 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
         await freshStoreSvc.close();
       }
 
-      // Python 4-way equivalence + 0-IPC verification via spy on native.lookup
+      // Python multi-file persistent index equivalence (0 subprocess IPC) + single-file 4-way LRU/edit equivalence
       const pyOff = await offSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
       await cachedSvc.querySymbols(repo, { path: 'py/helper.py' }); // ensure workspace entry initialized
       const cachedEntries = (
@@ -554,21 +555,29 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
         return origPyLookup(...a);
       }) as typeof pyEntry.native.lookup;
 
+      // Multi-file Python query uses PersistentCodeSymbolIndex with 0 Python subprocess IPC calls
       const pyCold = await cachedSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
       expect(pyCold).toEqual(pyOff);
-      expect(pyLookupCalls).toBe(3); // __init__.py (0), helper.py (already cached above), main.py, unicode_mod.py -> 3 remaining misses
+      expect(pyCold.engine).toBe('python-persistent-index');
+      expect(pyLookupCalls).toBe(0);
 
-      const pyLru = await cachedSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
-      expect(pyLru).toEqual(pyOff);
-      expect(pyLookupCalls).toBe(3); // 0 additional Python AST IPC calls!
+      // Single-file Python query uses cached native.lookup (1 cold IPC, 0 warm LRU IPC, 1 IPC after edit)
+      const pySingleOff = await offSvc.querySymbols(repo, { path: 'py/main.py' });
+      const pySingleCold = await cachedSvc.querySymbols(repo, { path: 'py/main.py' });
+      expect(pySingleCold).toEqual(pySingleOff);
+      expect(pyLookupCalls).toBe(1);
 
-      // Edit only py/helper.py -> exactly 1 Python AST IPC call on re-query
+      const pySingleLru = await cachedSvc.querySymbols(repo, { path: 'py/main.py' });
+      expect(pySingleLru).toEqual(pySingleOff);
+      expect(pyLookupCalls).toBe(1);
+
+      // Edit only py/helper.py -> exactly 1 Python AST IPC call on single-file re-query
       await writeFile(join(repo, 'py/helper.py'), 'def multiply(a: int, b: int) -> int:\n    return a * b * 1\n', 'utf8');
-      const pyAfterEdit = await cachedSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
-      expect(pyAfterEdit.items.length).toBe(2);
-      expect(pyLookupCalls).toBe(4);
+      const pyAfterEdit = await cachedSvc.querySymbols(repo, { path: 'py/helper.py' });
+      expect(pyAfterEdit.items.some(i => i.name === 'multiply')).toBe(true);
+      expect(pyLookupCalls).toBe(2);
 
-      const pyEvict = await smallLruSvc.querySymbols(repo, { language: 'python', prefix: 'py', limit: 2, offset: 0 });
+      const pyEvict = await smallLruSvc.querySymbols(repo, { path: 'py/main.py' });
       expect(pyEvict.status).toBe('ready');
       expect(smallLruSvc.getWorkingSetStats().evictions).toBeGreaterThanOrEqual(0);
     } finally {
@@ -2579,4 +2588,98 @@ describe('运行时路径解析与最小环境变量裁剪', () => {
       await rm(tmpWs, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('extracts Python (docstring/scope aware) & C++ symbols via PersistentCodeSymbolIndex and supports orphan blob GC', async () => {
+    const { extractPythonSymbolsFast, extractCppSymbolsFast, PersistentCodeSymbolIndex } = await import('../src/index.js');
+
+    const pyCode = [
+      '"""',
+      'def fake_inside_docstring():',
+      '    pass',
+      '"""',
+      'def f():',
+      '    def nested_helper():',
+      '        return 1',
+      '    return nested_helper()',
+      'class Engine:',
+      '    async def run(self):',
+      '        return 42',
+    ].join('\n');
+    const pySyms = extractPythonSymbolsFast(pyCode);
+    expect(pySyms.map(s => [s.name, s.kind, s.column])).toEqual([
+      ['f', 'function', 5],
+      ['nested_helper', 'function', 9],
+      ['Engine', 'class', 7],
+      ['run', 'method', 15],
+    ]);
+
+    const cppCode = [
+      '/* class IgnoredInComment {}; */',
+      '// void ignored_line_comment() {}',
+      '#define MAX_NODES 128',
+      'namespace slam {',
+      'class FactorGraph {',
+      'public:',
+      '  double evaluateError(int x) const {',
+      '    if (x > 0) { return 1.0; }',
+      '    return 0.0;',
+      '  }',
+      '};',
+      '}',
+      'int solve_sparse(int n) { return n; }',
+    ].join('\n');
+    const cppSyms = extractCppSymbolsFast('src/graph.hpp', cppCode);
+    const cppNames = cppSyms.map(s => `${s.kind}:${s.name}`);
+    expect(cppNames).toContain('macro:MAX_NODES');
+    expect(cppNames).toContain('namespace:slam');
+    expect(cppNames).toContain('class:FactorGraph');
+    expect(cppNames).toContain('method:evaluateError');
+    expect(cppNames).toContain('function:solve_sparse');
+    expect(cppNames.some(s => s.includes('IgnoredInComment') || s.includes('ignored_line_comment') || s.includes(':if'))).toBe(false);
+
+    // 无 compile_commands.json 的 C++ 仓库自动走 cpp-persistent-index（零 libclang 进程）
+    const cppTmp = await mkdtemp(join(tmpdir(), 'dsh-wb-cpp-pidx-'));
+    const svc = new CodeAnalysisService({ disableCache: false });
+    try {
+      await mkdir(join(cppTmp, 'include'), { recursive: true });
+      await writeFile(join(cppTmp, 'include/graph.hpp'), cppCode, 'utf8');
+      const res = await svc.querySymbols(cppTmp, { language: 'cpp', query: 'FactorGraph' });
+      expect(res.status).toBe('ready');
+      expect(res.engine).toBe('cpp-persistent-index');
+      expect(res.complete).toBe(true);
+      expect(res.items.some(i => i.name === 'FactorGraph')).toBe(true);
+
+      // 验证孤儿 blob GC
+      const idx = new PersistentCodeSymbolIndex(cppTmp, { disableDisk: true });
+      try {
+        await idx.syncAndQuery({
+          workspaceRoot: cppTmp,
+          scopeKey: 's1',
+          language: 'cpp',
+          candidatePaths: ['include/graph.hpp'],
+          fullInventory: true,
+          readFileSafe: async () => ({ content: cppCode, revision: 'rev-1', byteLength: cppCode.length }),
+          limit: 50,
+          offset: 0,
+        });
+        await idx.syncAndQuery({
+          workspaceRoot: cppTmp,
+          scopeKey: 's1',
+          language: 'cpp',
+          candidatePaths: [],
+          fullInventory: true,
+          readFileSafe: async () => null,
+          limit: 50,
+          offset: 0,
+        });
+        expect(idx.gcOrphanBlobs()).toBe(1);
+        expect(idx.gcOrphanBlobs()).toBe(0);
+      } finally {
+        idx.close();
+      }
+    } finally {
+      await svc.close();
+      await rm(cppTmp, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

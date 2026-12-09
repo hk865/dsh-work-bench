@@ -538,6 +538,19 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     }
   };
 
+/**
+ * 面向默认（非 Preset / 非 Reviewer）会话的静态工具阶段导航指引（`interpolate: false`，不破坏 Prefix Cache，不禁用 `bash`）。
+ * 目标：让模型在合适阶段主动选用结构化 Workbench 工具，减少重复 `bash` 盲扫与冗长思考。
+ */
+const DEFAULT_WORKBENCH_TOOL_GUIDE = [
+  '# Workbench Precision Workflow',
+  'Use the right tool for each stage to stay fast, accurate, and concise (keep `bash` for builds, tests, and targeted scripts):',
+  '1. **Locate / Explore**: Call `code_symbols` FIRST (with `query` or `prefix`) to locate TypeScript, Python, or C/C++ functions, classes, structs, and exports in one shot instead of multi-step `bash` `grep`/`find`/`sed` loops. If `.workbench/` exists, call `graph_find` or `graph_look` once before editing to check active decisions (`supersedes`) and module boundaries.',
+  '2. **Edit & Verify**: Read only the relevant lines around matched symbols, make targeted edits directly, and run focused build/test commands via `bash`.',
+  '3. **Review & Close**: Call `workspace_diff` once before finishing to verify exact changed files and line counts instead of verbose `bash` `git status`/`git diff` loops. If `.workbench/` exists and you changed a contract or uncovered a non-obvious constraint, record one brief `note_record` (with `basis_paths`, and `supersedes` when replacing an older rule).',
+  '4. **Be Direct**: Keep reasoning short and action-oriented; stop exploring as soon as the target symbols and verification criteria are confirmed.',
+].join('\n');
+
   const attachRoleToAgent = (agent: AgentLikeForRoles | undefined): void => {
     if (disposed || !agent || !agent.ctx || attachedAgents.has(agent)) return;
 
@@ -696,6 +709,13 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
             interpolate: false,
             text: rolePreset.systemPromptRole,
           });
+        } else if (idRole === 'worker') {
+          agent.ctx.systemPrompt?.section?.({
+            name: 'dsh-workbench-tool-guide',
+            order: 65,
+            interpolate: false,
+            text: DEFAULT_WORKBENCH_TOOL_GUIDE,
+          });
         }
         const roleSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === idRole);
         if (roleSkill) {
@@ -719,8 +739,18 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
           );
           syncDisposers.push(disposeRoleProvider);
         }
+        return;
       }
     }
+
+    // 默认非 Preset / 非角色前缀会话（如普通单 Agent `dsh`）：注入静态工具阶段导航指引（不禁用 bash、不触碰 Reviewer）。
+    attachedAgents.add(agent);
+    agent.ctx.systemPrompt?.section?.({
+      name: 'dsh-workbench-tool-guide',
+      order: 65,
+      interpolate: false,
+      text: DEFAULT_WORKBENCH_TOOL_GUIDE,
+    });
   };
 
   const existingAgents = ctxLike.get?.('agents') as { list?: () => AgentLikeForRoles[] } | undefined;

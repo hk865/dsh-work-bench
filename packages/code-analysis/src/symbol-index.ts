@@ -13,9 +13,13 @@ import * as ts from 'typescript';
 import type { CompactSymbolHit } from './workspace/code-index-store.js';
 
 const SYMBOL_INDEX_REL_PATH = '.workbench/local/index.sqlite';
+const CODE_SYM_SCHEMA_VERSION = 2;
 const TS_PARSER_VER = 'ts-sf-v1';
-const PY_PARSER_VER = 'py-scan-v1';
+const PY_PARSER_VER = 'py-scan-v2';
+const CPP_PARSER_VER = 'cpp-scan-v1';
 export const MAX_SYMBOL_FILE_BYTES = 2 * 1024 * 1024;
+
+export type PersistentSymbolLanguage = 'typescript' | 'python' | 'cpp';
 
 interface ExtractedSymbol {
   name: string;
@@ -28,6 +32,10 @@ interface ExtractedSymbol {
 }
 
 const DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS code_sym_kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+  ) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS code_sym_blobs (
     blob_sha TEXT NOT NULL,
     parser_ver TEXT NOT NULL,
@@ -77,8 +85,13 @@ function scriptKindForPath(relPath: string): ts.ScriptKind {
   return ts.ScriptKind.TS;
 }
 
-function parserVerForPath(language: 'typescript' | 'python', relPath: string): string {
+function parserVerForPath(language: PersistentSymbolLanguage, relPath: string): string {
   if (language === 'python') return PY_PARSER_VER;
+  if (language === 'cpp') {
+    const lower = relPath.toLowerCase();
+    const isHeader = lower.endsWith('.h') || lower.endsWith('.hh') || lower.endsWith('.hpp') || lower.endsWith('.hxx') || lower.endsWith('.inl');
+    return `${CPP_PARSER_VER}:${isHeader ? 'hdr' : 'src'}`;
+  }
   const kind = scriptKindForPath(relPath);
   const tag =
     kind === ts.ScriptKind.TSX
@@ -175,27 +188,264 @@ export function extractTypeScriptSymbolsFast(relPath: string, text: string): Ext
 
 const PY_DEF_RE = /^([ \t]*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
 
-/** 零子进程轻量扫描 Python `class` / `def` / `async def` 声明。 */
+function measurePythonIndent(indent: string): number {
+  let width = 0;
+  for (let i = 0; i < indent.length; i += 1) {
+    width += indent[i] === '\t' ? 4 : 1;
+  }
+  return width;
+}
+
+/**
+ * 零子进程轻量扫描 Python `class` / `def` / `async def` 声明：
+ * - 正确跳过三引号多行字符串与 `#` 注释，避免把 docstring 里的示例代码误报为符号；
+ * - 维护缩进作用域栈以区分 `class` 方法与函数内嵌套函数；
+ * - 使用关键字后的精确字符偏移作为列号（修复 `def f():` 定位偏差）。
+ */
 export function extractPythonSymbolsFast(text: string): ExtractedSymbol[] {
   const lines = text.split('\n');
   const out: ExtractedSymbol[] = [];
+  const scopeStack: Array<{ indent: number; kind: 'class' | 'function' }> = [];
+  let inTriple: '"""' | "'''" | null = null;
+
   for (let i = 0; i < lines.length; i += 1) {
     const lineText = lines[i]!;
-    const m = PY_DEF_RE.exec(lineText);
-    if (!m) continue;
-    const indent = m[1] ?? '';
-    const kw = m[2]!;
-    const name = m[3]!;
-    const col = m[0].length - name.length + 1;
+    const trimmed = lineText.trim();
+
+    if (!inTriple && trimmed.length > 0 && !trimmed.startsWith('#')) {
+      const m = PY_DEF_RE.exec(lineText);
+      if (m) {
+        const indentStr = m[1] ?? '';
+        const indentWidth = measurePythonIndent(indentStr);
+        const kw = m[2]!;
+        const name = m[3]!;
+        const col = m[0].length - name.length + 1;
+
+        while (scopeStack.length > 0 && scopeStack[scopeStack.length - 1]!.indent >= indentWidth) {
+          scopeStack.pop();
+        }
+        const parentKind = scopeStack.length > 0 ? scopeStack[scopeStack.length - 1]!.kind : null;
+        const kind = kw === 'class' ? 'class' : parentKind === 'class' ? 'method' : 'function';
+        out.push({
+          name,
+          kind,
+          line: i + 1,
+          column: col,
+          endLine: i + 1,
+          endColumn: col + name.length,
+          exported: indentWidth === 0 && !name.startsWith('_'),
+        });
+        scopeStack.push({ indent: indentWidth, kind: kw === 'class' ? 'class' : 'function' });
+      }
+    }
+
+    // 跟踪本行字符串/三引号状态变化（忽略注释中的引号）。
+    let j = 0;
+    let inSingle: "'" | '"' | null = null;
+    while (j < lineText.length) {
+      const ch = lineText[j]!;
+      if (inTriple) {
+        if (ch === '\\') {
+          j += 2;
+          continue;
+        }
+        if (lineText.startsWith(inTriple, j)) {
+          inTriple = null;
+          j += 3;
+          continue;
+        }
+        j += 1;
+        continue;
+      }
+      if (inSingle) {
+        if (ch === '\\') {
+          j += 2;
+          continue;
+        }
+        if (ch === inSingle) {
+          inSingle = null;
+        }
+        j += 1;
+        continue;
+      }
+      if (ch === '#') break;
+      if (lineText.startsWith('"""', j)) {
+        inTriple = '"""';
+        j += 3;
+        continue;
+      }
+      if (lineText.startsWith("'''", j)) {
+        inTriple = "'''";
+        j += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inSingle = ch;
+      }
+      j += 1;
+    }
+  }
+  return out;
+}
+
+const CPP_CONTROL_KEYWORDS = new Set([
+  'if', 'else', 'for', 'while', 'switch', 'catch', 'return', 'sizeof', 'alignof',
+  'decltype', 'typeof', 'static_assert', 'do', 'delete', 'new', 'throw', 'case',
+  'default', 'goto', 'try', 'co_await', 'co_return', 'co_yield', 'noexcept', 'requires',
+]);
+
+const CPP_TYPE_DECL_RE = /\b(namespace|class|struct|enum(?:\s+class)?)\s+(?:alignas\([^)]*\)\s+|__attribute__\s*\(\([^)]*\)\)\s+|[A-Z0-9_]+_EXPORT\s+)?([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*(?::|final\b|\{))/;
+const CPP_DEFINE_RE = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/;
+const CPP_FUNC_RE = /^[ \t]*(?:(?:inline|static|extern|virtual|explicit|constexpr|consteval|constinit|friend|template\s*<[^>]*>|__device__|__host__|__global__|PORT_FORCE_INLINE)\s+)*(?:(?:const|volatile|unsigned|signed|long|short|struct|enum|typename|class)\s+)*[A-Za-z_~][A-Za-z0-9_:<>~*&,\s]*?\b((?:[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*(?:const\b|noexcept(?:\([^)]*\))?|override\b|final\b|->\s*[^;{]+|\s)*(?:\{|;)/;
+
+/** 将 C/C++ 注释与字符串字面量替换为空格，同时严格保留换行与列偏移。 */
+function stripCppCommentsAndStringsPreserveLayout(text: string): string {
+  const chars = new Array<string>(text.length);
+  let i = 0;
+  let state: 'code' | 'line_comment' | 'block_comment' | 'string' | 'char' = 'code';
+  while (i < text.length) {
+    const ch = text[i]!;
+    const next = i + 1 < text.length ? text[i + 1]! : '';
+    if (state === 'code') {
+      if (ch === '/' && next === '/') {
+        chars[i] = ' ';
+        chars[i + 1] = ' ';
+        i += 2;
+        state = 'line_comment';
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        chars[i] = ' ';
+        chars[i + 1] = ' ';
+        i += 2;
+        state = 'block_comment';
+        continue;
+      }
+      if (ch === '"') {
+        chars[i] = ' ';
+        i += 1;
+        state = 'string';
+        continue;
+      }
+      if (ch === "'") {
+        chars[i] = ' ';
+        i += 1;
+        state = 'char';
+        continue;
+      }
+      chars[i] = ch;
+      i += 1;
+    } else if (state === 'line_comment') {
+      if (ch === '\n') {
+        chars[i] = '\n';
+        state = 'code';
+      } else {
+        chars[i] = ' ';
+      }
+      i += 1;
+    } else if (state === 'block_comment') {
+      if (ch === '*' && next === '/') {
+        chars[i] = ' ';
+        chars[i + 1] = ' ';
+        i += 2;
+        state = 'code';
+        continue;
+      }
+      chars[i] = ch === '\n' ? '\n' : ' ';
+      i += 1;
+    } else {
+      const quote = state === 'string' ? '"' : "'";
+      if (ch === '\\' && i + 1 < text.length) {
+        chars[i] = ' ';
+        chars[i + 1] = next === '\n' ? '\n' : ' ';
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        chars[i] = ' ';
+        state = 'code';
+      } else {
+        chars[i] = ch === '\n' ? '\n' : ' ';
+      }
+      i += 1;
+    }
+  }
+  return chars.join('');
+}
+
+/**
+ * 零子进程轻量扫描 C/C++ 声明（`namespace` / `class` / `struct` / `enum` / `#define` / 函数与方法）。
+ * 适用于无 `compile_commands.json` 或需跨全仓快速定位符号的 C/C++ 仓库（毫秒级、零 libclang 进程）。
+ */
+export function extractCppSymbolsFast(relPath: string, text: string): ExtractedSymbol[] {
+  const cleaned = stripCppCommentsAndStringsPreserveLayout(text);
+  const lines = cleaned.split('\n');
+  const lower = relPath.toLowerCase();
+  const isHeader = lower.endsWith('.h') || lower.endsWith('.hh') || lower.endsWith('.hpp') || lower.endsWith('.hxx') || lower.endsWith('.inl');
+  const out: ExtractedSymbol[] = [];
+  const seen = new Set<string>();
+  let braceDepth = 0;
+
+  const pushUnique = (name: string, kind: string, line: number, column: number, exported: boolean) => {
+    if (!name || name.length > 256) return;
+    const baseName = name.includes('::') ? (name.split('::').pop() ?? name) : name;
+    if (CPP_CONTROL_KEYWORDS.has(baseName)) return;
+    const key = `${line}:${column}:${name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     out.push({
       name,
-      kind: kw === 'class' ? 'class' : indent.length > 0 ? 'method' : 'function',
-      line: i + 1,
-      column: col,
-      endLine: i + 1,
-      endColumn: col + name.length,
-      exported: indent.length === 0 && !name.startsWith('_'),
+      kind,
+      line,
+      column,
+      endLine: line,
+      endColumn: column + name.length,
+      exported,
     });
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineText = lines[i]!;
+    const trimmed = lineText.trim();
+    const depthAtStart = braceDepth;
+
+    if (trimmed.length > 0) {
+      const defMatch = CPP_DEFINE_RE.exec(lineText);
+      if (defMatch) {
+        const name = defMatch[1]!;
+        const col = defMatch[0].length - name.length + 1;
+        pushUnique(name, 'macro', i + 1, col, isHeader);
+      } else {
+        const typeMatch = CPP_TYPE_DECL_RE.exec(lineText);
+        if (typeMatch) {
+          const rawKind = typeMatch[1]!.startsWith('enum') ? 'enum' : typeMatch[1]!;
+          const name = typeMatch[2]!;
+          const idx = lineText.indexOf(name, typeMatch.index + typeMatch[1]!.length);
+          pushUnique(name, rawKind, i + 1, Math.max(1, idx + 1), isHeader || depthAtStart <= 1);
+        } else if (depthAtStart <= 2 && !trimmed.startsWith('#') && !trimmed.startsWith('using ') && !trimmed.startsWith('typedef ')) {
+          // 支持跨 2 行的函数签名（如返回类型或参数换行）
+          const joined = i + 1 < lines.length && !trimmed.includes('{') && !trimmed.includes(';')
+            ? `${lineText} ${lines[i + 1]!.trim()}`
+            : lineText;
+          const fnMatch = CPP_FUNC_RE.exec(joined);
+          if (fnMatch) {
+            const name = fnMatch[1]!;
+            const nameOffset = lineText.indexOf(name);
+            if (nameOffset >= 0) {
+              const kind = name.includes('::') || depthAtStart > 0 ? 'method' : 'function';
+              const isStatic = /^\s*static\b/.test(lineText);
+              pushUnique(name, kind, i + 1, nameOffset + 1, !isStatic && (isHeader || depthAtStart === 0));
+            }
+          }
+        }
+      }
+    }
+
+    for (let j = 0; j < lineText.length; j += 1) {
+      const ch = lineText[j];
+      if (ch === '{') braceDepth += 1;
+      else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
+    }
   }
   return out;
 }
@@ -203,7 +453,7 @@ export function extractPythonSymbolsFast(text: string): ExtractedSymbol[] {
 export interface PersistentSymbolQueryInput {
   workspaceRoot: string;
   scopeKey: string;
-  language: 'typescript' | 'python';
+  language: PersistentSymbolLanguage;
   candidatePaths: readonly string[];
   /** 仅当为完整清单（无截断且无 prefix 过滤，或仅清理 prefix 范围内缺席项）时才允许驱逐历史 ref。 */
   fullInventory: boolean;
@@ -231,6 +481,7 @@ export class PersistentCodeSymbolIndex {
   readonly dbPath: string;
   readonly fileBacked: boolean;
   private closed = false;
+  private writesSinceGc = 0;
 
   constructor(workspaceRoot?: string, opts: { disableDisk?: boolean } = {}) {
     const canDisk =
@@ -252,10 +503,68 @@ export class PersistentCodeSymbolIndex {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      let currentVer: string | null = null;
+      const kvExists = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'code_sym_kv'")
+        .get() as { name?: string } | undefined;
+      if (kvExists?.name === 'code_sym_kv') {
+        const row = this.db
+          .prepare("SELECT v FROM code_sym_kv WHERE k = 'schema_version'")
+          .get() as { v?: string } | undefined;
+        currentVer = row?.v ?? null;
+      }
+      if (currentVer !== null && currentVer !== String(CODE_SYM_SCHEMA_VERSION)) {
+        for (const tbl of ['code_sym_entries', 'code_sym_refs', 'code_sym_blobs']) {
+          this.db.exec(`DROP TABLE IF EXISTS ${tbl}`);
+        }
+      }
       for (const ddl of DDL) {
         this.db.exec(ddl);
       }
+      this.db
+        .prepare('INSERT INTO code_sym_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')
+        .run('schema_version', String(CODE_SYM_SCHEMA_VERSION));
       this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  /** 清理所有已失去 ref 引用的孤儿符号 blob 与条目，防止多轮修改后索引无限膨胀。 */
+  gcOrphanBlobs(): number {
+    if (this.closed) return 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(
+        `DELETE FROM code_sym_entries
+         WHERE NOT EXISTS (
+           SELECT 1 FROM code_sym_refs r
+           WHERE r.blob_sha = code_sym_entries.blob_sha AND r.parser_ver = code_sym_entries.parser_ver
+         )`,
+      );
+      const removed = this.db
+        .prepare(
+          `DELETE FROM code_sym_blobs
+           WHERE NOT EXISTS (
+             SELECT 1 FROM code_sym_refs r
+             WHERE r.blob_sha = code_sym_blobs.blob_sha AND r.parser_ver = code_sym_blobs.parser_ver
+           )`,
+        )
+        .run();
+      this.db.exec('COMMIT');
+      if (this.fileBacked && Number(removed.changes ?? 0) > 0) {
+        try {
+          this.db.exec('PRAGMA incremental_vacuum(32);');
+        } catch {
+          // ignore
+        }
+      }
+      return Number(removed.changes ?? 0);
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');
@@ -381,7 +690,9 @@ export class PersistentCodeSymbolIndex {
         symbols =
           input.language === 'typescript'
             ? extractTypeScriptSymbolsFast(relPath, safeFile.content)
-            : extractPythonSymbolsFast(safeFile.content);
+            : input.language === 'python'
+              ? extractPythonSymbolsFast(safeFile.content)
+              : extractCppSymbolsFast(relPath, safeFile.content);
       }
       updates.push({ path: relPath, mtimeMs, byteSize: safeFile.byteLength, blobSha, parserVer, symbols });
     }
@@ -440,6 +751,15 @@ export class PersistentCodeSymbolIndex {
           upsertRef.run(input.scopeKey, u.path, input.language, u.mtimeMs, u.byteSize, u.blobSha, u.parserVer);
         }
         this.db.exec('COMMIT');
+        this.writesSinceGc += toDelete.length + updates.length;
+        if (this.writesSinceGc >= 64) {
+          this.writesSinceGc = 0;
+          try {
+            this.gcOrphanBlobs();
+          } catch {
+            // ignore background gc errors
+          }
+        }
       } catch (err) {
         try {
           this.db.exec('ROLLBACK');

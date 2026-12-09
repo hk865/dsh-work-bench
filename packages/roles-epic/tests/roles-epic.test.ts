@@ -2367,4 +2367,58 @@ describe('@dsh-workbench/roles-epic', () => {
       db.close();
     }
   });
+
+  it('attaches static dsh-workbench-tool-guide to default & worker-* sessions without disabling bash or leaking to reviewer', async () => {
+    const tmpCtx = new Context();
+    const fork = await tmpCtx.plugin(rolesEpicPlugin, { dbPath: ':memory:' });
+    try {
+      const defaultSections: Array<{ name: string; interpolate?: boolean; text: string }> = [];
+      const workerSections: Array<{ name: string; interpolate?: boolean; text: string }> = [];
+      const reviewerSections: Array<{ name: string; interpolate?: boolean; text: string }> = [];
+
+      const emitCreated = (tmpCtx as unknown as { emit(e: string, p: unknown): void }).emit.bind(tmpCtx);
+      emitCreated('agent/created', {
+        agent: {
+          id: 'session-plain-1',
+          ctx: {
+            systemPrompt: {
+              section: (s: { name: string; interpolate?: boolean; text: string }) => defaultSections.push(s),
+            },
+          },
+        },
+      });
+      emitCreated('agent/created', {
+        agent: {
+          id: 'worker-node-1',
+          ctx: {
+            systemPrompt: {
+              section: (s: { name: string; interpolate?: boolean; text: string }) => workerSections.push(s),
+            },
+          },
+        },
+      });
+      emitCreated('agent/created', {
+        agent: {
+          id: 'reviewer-blind-1',
+          ctx: {
+            systemPrompt: {
+              section: (s: { name: string; interpolate?: boolean; text: string }) => reviewerSections.push(s),
+            },
+          },
+        },
+      });
+
+      expect(defaultSections).toHaveLength(1);
+      expect(defaultSections[0]?.name).toBe('dsh-workbench-tool-guide');
+      expect(defaultSections[0]?.interpolate).toBe(false);
+      expect(defaultSections[0]?.text).toContain('code_symbols');
+      expect(defaultSections[0]?.text).toContain('workspace_diff');
+
+      expect(workerSections.some(s => s.name === 'dsh-workbench-tool-guide' && s.interpolate === false)).toBe(true);
+      expect(reviewerSections.some(s => s.name === 'dsh-workbench-tool-guide')).toBe(false);
+      expect(reviewerSections.some(s => s.name === 'dsh-workbench-role')).toBe(true);
+    } finally {
+      await fork.dispose();
+    }
+  });
 });
