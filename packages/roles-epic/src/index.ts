@@ -639,29 +639,66 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
       return;
     }
 
-    // Worker 会话：不改变工具限制或 section，仅挂载 Worker 中文行为规程 SKILL.md 与工作区覆盖。
-    if (typeof agent.id === 'string' && agent.id.startsWith('worker-')) {
-      attachedAgents.add(agent);
-      const workerSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker');
-      if (workerSkill) {
-        void registerScopedRoleSkill(ctxLike, agent, workerSkill).then(disposeSkill => {
-          if (disposed) {
-            return disposeSkill();
+    // 非 Preset 按角色 sessionId 前缀挂载（保留完整工具包括 bash，仅补充角色专属工具、提示词与 SKILL.md，不限制工具白名单）。
+    if (typeof agent.id === 'string') {
+      const idRole: 'worker' | 'advisor' | 'scribe' | 'reviewer' | null =
+        agent.id.startsWith('worker-')
+          ? 'worker'
+          : agent.id.startsWith('advisor-')
+            ? 'advisor'
+            : agent.id.startsWith('scribe-')
+              ? 'scribe'
+              : agent.id.startsWith('reviewer-')
+                ? 'reviewer'
+                : null;
+      if (idRole) {
+        attachedAgents.add(agent);
+        if (idRole === 'advisor' && typeof agent.ctx.tools?.register === 'function') {
+          const advisorTools = createAdvisorEpicTools(
+            epicService,
+            (exec: AdvisorToolRunContext) =>
+              resolveStrictAgentWorkspaceRoot(ctxLike, (exec.agent ?? agent) as AgentLikeForRoles)
+              ?? config.defaultWorkspaceRoot
+              ?? process.cwd(),
+            { ctx: ctxLike },
+          );
+          for (const tool of advisorTools) {
+            const disposeTool = agent.ctx.tools.register(tool);
+            if (typeof disposeTool === 'function') {
+              syncDisposers.push(disposeTool);
+            }
           }
-          asyncDisposers.push(disposeSkill);
-        });
-      }
-      if (typeof agent.ctx.skills?.registerProvider === 'function') {
-        const resolvedWorkerRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
-        const disposeWorkerProvider = registerWorkbenchSkillProvider(
-          { get: (k: string) => (k === 'skills' ? agent.ctx?.skills : undefined) },
-          {
-            includeWorkspaceOverrides: true,
-            roleKind: 'worker',
-            ...(resolvedWorkerRoot ? { defaultWorkspaceRoot: resolvedWorkerRoot } : {}),
-          },
-        );
-        syncDisposers.push(disposeWorkerProvider);
+        }
+        const rolePreset = WORKBENCH_ROLE_PRESETS.find(p => p.roleKind === idRole);
+        if (rolePreset) {
+          agent.ctx.systemPrompt?.section?.({
+            name: 'dsh-workbench-role',
+            order: rolePreset.order,
+            interpolate: false,
+            text: rolePreset.systemPromptRole,
+          });
+        }
+        const roleSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === idRole);
+        if (roleSkill) {
+          void registerScopedRoleSkill(ctxLike, agent, roleSkill).then(disposeSkill => {
+            if (disposed) {
+              return disposeSkill();
+            }
+            asyncDisposers.push(disposeSkill);
+          });
+        }
+        if (idRole !== 'reviewer' && typeof agent.ctx.skills?.registerProvider === 'function') {
+          const resolvedRoleRoot = resolveStrictAgentWorkspaceRoot(ctxLike, agent) ?? config.defaultWorkspaceRoot;
+          const disposeRoleProvider = registerWorkbenchSkillProvider(
+            { get: (k: string) => (k === 'skills' ? agent.ctx?.skills : undefined) },
+            {
+              includeWorkspaceOverrides: true,
+              roleKind: idRole,
+              ...(resolvedRoleRoot ? { defaultWorkspaceRoot: resolvedRoleRoot } : {}),
+            },
+          );
+          syncDisposers.push(disposeRoleProvider);
+        }
       }
     }
   };

@@ -67,7 +67,7 @@ export function createCodeAnalysisTools(
   const codeSymbols: DshToolDefinition = {
     name: 'code_symbols',
     description:
-      'Inspect symbols, definitions, references, imports, or calls in the workspace across TypeScript, Python, and C++ (read-only static analysis).',
+      'Fast indexed AST/symbol lookup across TypeScript, Python, and C++ (symbols, definitions, references, imports, calls). Prefer this over repeated bash grep/sed scans when locating functions, classes, exports, or call sites.',
     parameters: {
       type: 'object',
       properties: {
@@ -154,7 +154,7 @@ export function createCodeAnalysisTools(
   const workspaceDiff: DshToolDefinition = {
     name: 'workspace_diff',
     description:
-      'Inspect changed files against HEAD (or a base commit/ref) along with line counts and duplicate declaration/literal candidates.',
+      'Compact working-tree diff summary against HEAD (or base_commit) with changed files, line counts, and duplicate declaration/literal candidates. Prefer this over verbose bash git-diff/status loops for quick change and reuse review.',
     parameters: {
       type: 'object',
       properties: {
