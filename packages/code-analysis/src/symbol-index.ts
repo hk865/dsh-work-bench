@@ -13,10 +13,13 @@ import * as ts from 'typescript';
 import type { CompactSymbolHit } from './workspace/code-index-store.js';
 
 const SYMBOL_INDEX_REL_PATH = '.workbench/local/index.sqlite';
-const CODE_SYM_SCHEMA_VERSION = 2;
+const CODE_SYM_SCHEMA_VERSION = 3;
 const TS_PARSER_VER = 'ts-sf-v1';
 const PY_PARSER_VER = 'py-scan-v2';
-const CPP_PARSER_VER = 'cpp-scan-v1';
+const CPP_PARSER_VER = 'cpp-scan-v3';
+const MAX_CPP_DECLARATION_LINES = 64;
+const MAX_CPP_DECLARATION_CHARS = 16_384;
+const MAX_SIGNATURE_BYTES = 512;
 export const MAX_SYMBOL_FILE_BYTES = 2 * 1024 * 1024;
 
 export type PersistentSymbolLanguage = 'typescript' | 'python' | 'cpp';
@@ -24,6 +27,7 @@ export type PersistentSymbolLanguage = 'typescript' | 'python' | 'cpp';
 interface ExtractedSymbol {
   name: string;
   kind: string;
+  signature?: string;
   line: number;
   column: number;
   endLine: number;
@@ -65,6 +69,7 @@ const DDL: readonly string[] = [
     end_line INTEGER NOT NULL,
     end_column INTEGER NOT NULL,
     exported INTEGER NOT NULL DEFAULT 0,
+    signature TEXT,
     PRIMARY KEY (blob_sha, parser_ver, ordinal)
   ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS code_sym_entries_name
@@ -85,12 +90,26 @@ function scriptKindForPath(relPath: string): ts.ScriptKind {
   return ts.ScriptKind.TS;
 }
 
+function compactSignature(raw: string): string {
+  const signature = raw.trim();
+  let bytes = 0;
+  let end = 0;
+  for (const ch of signature) {
+    bytes += Buffer.byteLength(ch, 'utf8');
+    if (bytes > MAX_SIGNATURE_BYTES) break;
+    end += ch.length;
+  }
+  return signature.slice(0, end).trimEnd();
+}
+
+function isCppHeader(relPath: string): boolean {
+  return /\.(?:h|hh|hpp|hxx|inl|cuh)$/i.test(relPath);
+}
+
 function parserVerForPath(language: PersistentSymbolLanguage, relPath: string): string {
   if (language === 'python') return PY_PARSER_VER;
   if (language === 'cpp') {
-    const lower = relPath.toLowerCase();
-    const isHeader = lower.endsWith('.h') || lower.endsWith('.hh') || lower.endsWith('.hpp') || lower.endsWith('.hxx') || lower.endsWith('.inl');
-    return `${CPP_PARSER_VER}:${isHeader ? 'hdr' : 'src'}`;
+    return `${CPP_PARSER_VER}:${isCppHeader(relPath) ? 'hdr' : 'src'}`;
   }
   const kind = scriptKindForPath(relPath);
   const tag =
@@ -296,7 +315,36 @@ const CPP_CONTROL_KEYWORDS = new Set([
 
 const CPP_TYPE_DECL_RE = /\b(namespace|class|struct|enum(?:\s+class)?)\s+(?:alignas\([^)]*\)\s+|__attribute__\s*\(\([^)]*\)\)\s+|[A-Z0-9_]+_EXPORT\s+)?([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*(?::|final\b|\{))/;
 const CPP_DEFINE_RE = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/;
-const CPP_FUNC_RE = /^[ \t]*(?:(?:inline|static|extern|virtual|explicit|constexpr|consteval|constinit|friend|template\s*<[^>]*>|__device__|__host__|__global__|PORT_FORCE_INLINE)\s+)*(?:(?:const|volatile|unsigned|signed|long|short|struct|enum|typename|class)\s+)*[A-Za-z_~][A-Za-z0-9_:<>~*&,\s]*?\b((?:[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*(?:const\b|noexcept(?:\([^)]*\))?|override\b|final\b|->\s*[^;{]+|\s)*(?:\{|;)/;
+const CUDA_FUNCTION_QUALIFIER = /\b__(?:global|device|host|forceinline|noinline|launch_bounds)__\b/;
+
+// Input has already had comments and literals masked. Preserve offsets into the original signature.
+function maskCudaFunctionQualifiers(declaration: string): string {
+  const qualifiers = new RegExp(CUDA_FUNCTION_QUALIFIER.source, `${CUDA_FUNCTION_QUALIFIER.flags}g`);
+  let masked = '';
+  let previousEnd = 0;
+  let match: RegExpExecArray | null;
+  while ((match = qualifiers.exec(declaration)) !== null) {
+    let end = qualifiers.lastIndex;
+    if (match[0] === '__launch_bounds__') {
+      while (end < declaration.length && /\s/.test(declaration[end]!)) end += 1;
+      if (declaration[end] === '(') {
+        let depth = 1;
+        end += 1;
+        while (end < declaration.length && depth > 0) {
+          const ch = declaration[end++]!;
+          if (ch === '(') depth += 1;
+          else if (ch === ')') depth -= 1;
+        }
+      }
+    }
+    masked += declaration.slice(previousEnd, match.index) + declaration.slice(match.index, end).replace(/[^\n]/g, ' ');
+    previousEnd = end;
+    qualifiers.lastIndex = end;
+  }
+  return masked + declaration.slice(previousEnd);
+}
+
+const CPP_FUNC_RE = /^\s*(?:(?:inline|static|extern|virtual|explicit|constexpr|consteval|constinit|friend|template\s*<[^>]*>|PORT_FORCE_INLINE)\s+)*(?:(?:const|volatile|unsigned|signed|long|short|struct|enum|typename|class)\s+)*[A-Za-z_~][A-Za-z0-9_:<>~*&,\s]*?\b((?:[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*(?:const\b|noexcept(?:\([^)]*\))?|override\b|final\b|->\s*[^;{]+|\s)*(?:\{|;)/d;
 
 /** 将 C/C++ 注释与字符串字面量替换为空格，同时严格保留换行与列偏移。 */
 function stripCppCommentsAndStringsPreserveLayout(text: string): string {
@@ -380,13 +428,14 @@ function stripCppCommentsAndStringsPreserveLayout(text: string): string {
 export function extractCppSymbolsFast(relPath: string, text: string): ExtractedSymbol[] {
   const cleaned = stripCppCommentsAndStringsPreserveLayout(text);
   const lines = cleaned.split('\n');
-  const lower = relPath.toLowerCase();
-  const isHeader = lower.endsWith('.h') || lower.endsWith('.hh') || lower.endsWith('.hpp') || lower.endsWith('.hxx') || lower.endsWith('.inl');
+  let nextLineOffset = 0;
+  const isHeader = isCppHeader(relPath);
+  let functionEndLine = -1;
   const out: ExtractedSymbol[] = [];
   const seen = new Set<string>();
   let braceDepth = 0;
 
-  const pushUnique = (name: string, kind: string, line: number, column: number, exported: boolean) => {
+  const pushUnique = (name: string, kind: string, line: number, column: number, exported: boolean, signature?: string) => {
     if (!name || name.length > 256) return;
     const baseName = name.includes('::') ? (name.split('::').pop() ?? name) : name;
     if (CPP_CONTROL_KEYWORDS.has(baseName)) return;
@@ -401,11 +450,14 @@ export function extractCppSymbolsFast(relPath: string, text: string): ExtractedS
       endLine: line,
       endColumn: column + name.length,
       exported,
+      ...(signature !== undefined ? { signature } : {}),
     });
   };
 
   for (let i = 0; i < lines.length; i += 1) {
     const lineText = lines[i]!;
+    const lineOffset = nextLineOffset;
+    nextLineOffset += lineText.length + 1;
     const trimmed = lineText.trim();
     const depthAtStart = braceDepth;
 
@@ -422,20 +474,37 @@ export function extractCppSymbolsFast(relPath: string, text: string): ExtractedS
           const name = typeMatch[2]!;
           const idx = lineText.indexOf(name, typeMatch.index + typeMatch[1]!.length);
           pushUnique(name, rawKind, i + 1, Math.max(1, idx + 1), isHeader || depthAtStart <= 1);
-        } else if (depthAtStart <= 2 && !trimmed.startsWith('#') && !trimmed.startsWith('using ') && !trimmed.startsWith('typedef ')) {
-          // 支持跨 2 行的函数签名（如返回类型或参数换行）
-          const joined = i + 1 < lines.length && !trimmed.includes('{') && !trimmed.includes(';')
-            ? `${lineText} ${lines[i + 1]!.trim()}`
-            : lineText;
-          const fnMatch = CPP_FUNC_RE.exec(joined);
+        } else if (i > functionEndLine && depthAtStart <= 2 && !trimmed.startsWith('#') && !trimmed.startsWith('using ') && !trimmed.startsWith('typedef ')) {
+          const continuationBudget = MAX_CPP_DECLARATION_CHARS - lineText.length - 1;
+          const isCuda = CUDA_FUNCTION_QUALIFIER.test(lineText)
+            || (trimmed.startsWith('template') && continuationBudget > 0
+              && CUDA_FUNCTION_QUALIFIER.test((lines[i + 1] ?? '').slice(0, continuationBudget)));
+          const lineLimit = Math.min(lines.length, i + (isCuda ? MAX_CPP_DECLARATION_LINES : 2));
+          let lastPart = lineText;
+          let length = lineText.length;
+          for (let j = i + 1; j < lineLimit; j += 1) {
+            const remaining = MAX_CPP_DECLARATION_CHARS - length - 1;
+            if (remaining <= 0 || /[;{}]/.test(lastPart)) break;
+            const nextPart = lines[j]!.slice(0, remaining);
+            if (nextPart.trimStart().startsWith('#')) break;
+            lastPart = nextPart;
+            length += 1 + nextPart.length;
+          }
+          const joined = cleaned.slice(lineOffset, lineOffset + length);
+          const declaration = isCuda ? maskCudaFunctionQualifiers(joined) : joined;
+          const fnMatch = /[;{]/.test(lastPart) ? CPP_FUNC_RE.exec(declaration) : null;
           if (fnMatch) {
             const name = fnMatch[1]!;
-            const nameOffset = lineText.indexOf(name);
-            if (nameOffset >= 0) {
-              const kind = name.includes('::') || depthAtStart > 0 ? 'method' : 'function';
-              const isStatic = /^\s*static\b/.test(lineText);
-              pushUnique(name, kind, i + 1, nameOffset + 1, !isStatic && (isHeader || depthAtStart === 0));
-            }
+            const nameOffset = fnMatch.indices![1]![0];
+            const prefix = joined.slice(0, nameOffset);
+            const nameLine = i + prefix.split('\n').length;
+            const column = nameOffset - prefix.lastIndexOf('\n');
+            const isKernel = /\b__global__\b/.test(prefix);
+            const kind = name.includes('::') || (depthAtStart > 0 && !isKernel) ? 'method' : 'function';
+            const isStatic = /^\s*static\b/.test(declaration) || (isCuda && /\bstatic\b/.test(prefix));
+            const signature = compactSignature(text.slice(lineOffset, lineOffset + fnMatch[0].length - 1));
+            pushUnique(name, kind, nameLine, column, !isStatic && (isHeader || depthAtStart === 0), signature);
+            functionEndLine = i + fnMatch[0].split('\n').length - 1;
           }
         }
       }
@@ -513,7 +582,9 @@ export class PersistentCodeSymbolIndex {
           .get() as { v?: string } | undefined;
         currentVer = row?.v ?? null;
       }
-      if (currentVer !== null && currentVer !== String(CODE_SYM_SCHEMA_VERSION)) {
+      if (currentVer === '2') {
+        this.db.exec('ALTER TABLE code_sym_entries ADD COLUMN signature TEXT');
+      } else if (currentVer !== null && currentVer !== String(CODE_SYM_SCHEMA_VERSION)) {
         for (const tbl of ['code_sym_entries', 'code_sym_refs', 'code_sym_blobs']) {
           this.db.exec(`DROP TABLE IF EXISTS ${tbl}`);
         }
@@ -714,8 +785,8 @@ export class PersistentCodeSymbolIndex {
         );
         const insEntry = this.db.prepare(
           `INSERT OR IGNORE INTO code_sym_entries
-            (blob_sha, parser_ver, ordinal, name, name_lower, kind, line, column, end_line, end_column, exported)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            (blob_sha, parser_ver, ordinal, name, name_lower, kind, line, column, end_line, end_column, exported, signature)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const upsertRef = this.db.prepare(
           `INSERT INTO code_sym_refs (scope_key, path, language, mtime_ms, byte_size, blob_sha, parser_ver)
@@ -745,6 +816,7 @@ export class PersistentCodeSymbolIndex {
                 s.endLine,
                 s.endColumn,
                 s.exported ? 1 : 0,
+                s.signature ?? null,
               );
             }
           }
@@ -799,7 +871,7 @@ export class PersistentCodeSymbolIndex {
 
     const rows = this.db
       .prepare(
-        `SELECT r.path, e.name, e.kind, e.line, e.column, e.end_line, e.end_column
+        `SELECT r.path, e.name, e.kind, e.line, e.column, e.end_line, e.end_column, e.signature
          FROM code_sym_refs r
          JOIN code_sym_entries e ON e.blob_sha = r.blob_sha AND e.parser_ver = r.parser_ver
          WHERE ${whereSql}
@@ -814,9 +886,10 @@ export class PersistentCodeSymbolIndex {
         column: number;
         end_line: number;
         end_column: number;
+        signature: string | null;
       }>;
 
-    const items: CompactSymbolHit[] = rows.map(row => ({
+    const items: PersistentSymbolQueryOutput['items'] = rows.map(row => ({
       kind: 'symbol',
       path: row.path,
       startLine: row.line,
@@ -825,6 +898,7 @@ export class PersistentCodeSymbolIndex {
       endColumn: row.end_column,
       name: row.name,
       symbolKind: row.kind,
+      ...(row.signature !== null ? { signature: compactSignature(row.signature) } : {}),
     }));
 
     const hasMore = input.offset + items.length < totalMatched;

@@ -1044,7 +1044,7 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
     const tmpRepo = await mkdtemp(join(tmpdir(), 'dsh-wb-fixes-'));
     const svc = new CodeAnalysisService();
     try {
-      // 1) 初始化仓库并构造：ESM 无根 tsconfig 子包、未知 .cu 后缀文件、与 compile_commands.json 并存的未入库 C++ 文件。
+      // 1) 初始化仓库并构造：ESM 无根 tsconfig 子包、CUDA 源码与头文件、未知 .rs 后缀文件、与 compile_commands.json 并存的未入库 C++ 文件。
       await runGit(tmpRepo, ['init']);
       await runGit(tmpRepo, ['config', 'user.name', 'Test User']);
       await runGit(tmpRepo, ['config', 'user.email', 'test@example.com']);
@@ -1061,7 +1061,10 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
         "import { val } from './helper';\nexport const out = val;\n",
         'utf8',
       );
-      await writeFile(join(tmpRepo, 'kernel.cu'), '__global__ void k() {}\n', 'utf8');
+      const gemmSignature = 'template<int BLOCK> __global__ void __launch_bounds__((BLOCK), 2) gemm_q4(int *out)';
+      await writeFile(join(tmpRepo, 'kernel.cu'), `__global__ void k() {}\n${gemmSignature} {}\n`, 'utf8');
+      await writeFile(join(tmpRepo, 'kernel.cuh'), '__host__ __device__ __forceinline__ int helper(int x);\n__device__ __noinline__ int slow(int x);\n', 'utf8');
+      await writeFile(join(tmpRepo, 'lib.rs'), 'pub fn example() {}\n', 'utf8');
       await writeFile(join(tmpRepo, 'configured.cpp'), 'int helperFn() { return 1; }\nint mainFn() { return helperFn(); }\n', 'utf8');
       await writeFile(join(tmpRepo, 'unconfigured.cpp'), 'int strayFn() { return 2; }\n', 'utf8');
       await writeFile(
@@ -1088,10 +1091,27 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       const sparseGraph = await svc.captureFileGraph(tmpRepo);
       expect(sparseGraph.status).toBe('ready');
 
-      // 4) 未知后缀（如 .cu）未显式指定 language 时，诚实返回 unsupported + unknown。
+      // 4) 自动识别 CUDA 源码与头文件，未知后缀仍返回 unsupported + unknown。
+      const rustRes = await svc.querySymbols(tmpRepo, { path: 'lib.rs', operation: 'symbols' });
+      expect(rustRes).toMatchObject({ status: 'unsupported', language: 'unknown' });
+
       const cuRes = await svc.querySymbols(tmpRepo, { path: 'kernel.cu', operation: 'symbols' });
-      expect(cuRes.status).toBe('unsupported');
-      expect(cuRes.language).toBe('unknown');
+      expect(cuRes).toMatchObject({ status: 'ready', language: 'cpp' });
+      expect(cuRes.items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'k', symbolKind: 'function', startLine: 1, startColumn: 17 }),
+        expect.objectContaining({ name: 'gemm_q4', symbolKind: 'function', startLine: 2 }),
+      ]));
+      const headerRes = await svc.querySymbols(tmpRepo, { path: 'kernel.cuh', operation: 'symbols' });
+      expect(headerRes).toMatchObject({ status: 'ready', language: 'cpp' });
+      expect(headerRes.items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'helper', symbolKind: 'function', startLine: 1 }),
+        expect.objectContaining({ name: 'slow', symbolKind: 'function', startLine: 2 }),
+      ]));
+
+      const { extractCppSymbolsFast } = await import('../src/symbol-index.js');
+      expect(extractCppSymbolsFast('kernel.cu', `${gemmSignature} {}`)).toMatchObject([
+        { name: 'gemm_q4', kind: 'function', column: gemmSignature.indexOf('gemm_q4') + 1, signature: gemmSignature },
+      ]);
 
       // 5) 删除 compile_commands.json 后，C++ calls 应在预检阶段直接返回 unsupported（不预读源码）。
       await rm(join(tmpRepo, 'compile_commands.json'));
@@ -1103,6 +1123,29 @@ describe('monorepo 工作区包解析与仅类型引用分类', () => {
       await rm(tmpRepo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('bounds CUDA continuation scans on unfinished declarations', async () => {
+    const { extractCppSymbolsFast } = await import('../src/symbol-index.js');
+    const unfinished = '__global__ void open(\n'.repeat(2_000);
+    const started = performance.now();
+    const symbols = extractCppSymbolsFast('unfinished.cu', unfinished);
+    const elapsed = performance.now() - started;
+    expect(symbols).toEqual([]);
+    expect(elapsed).toBeLessThan(2_000);
+
+    const scan = (gap: string) => extractCppSymbolsFast('bounds.cu', `__global__ void\n${gap}kernel();`);
+    expect(scan('\n'.repeat(62))).toMatchObject([{ name: 'kernel', line: 64 }]);
+    expect(scan('\n'.repeat(63))).toEqual([]);
+    expect(scan(' '.repeat(16_384))).toEqual([]);
+  });
+
+  it('keeps compact signatures within 512 UTF-8 bytes', async () => {
+    const { extractCppSymbolsFast } = await import('../src/symbol-index.js');
+    const prefix = '__global__ void kernel(/*';
+    const comment = 'é'.repeat(512);
+    const [symbol] = extractCppSymbolsFast('signature.cu', `  ${prefix}${comment}*/int x);`);
+    expect(symbol?.signature).toBe(prefix + 'é'.repeat(Math.floor((512 - prefix.length) / 2)));
+  });
 
   it.skipIf(LIBCLANG_PATH === undefined)(
     'C++ 未列入 compile_commands.json 的文件语义查询诚实标记 complete=false',

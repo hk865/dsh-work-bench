@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isValidWorktreeBaseRef } from './worktree-manager.js';
 import {
   createStandaloneSqlStore,
   ensureWorkbenchSchema,
@@ -8,6 +9,7 @@ import {
 
 export type EpicStatus = 'draft' | 'awaiting_confirm' | 'active' | 'done' | 'cancelled';
 export type EpicMode = 'plan_only' | 'execute';
+export type EpicNodeMergePolicy = 'auto_merge' | 'keep_branch' | 'discard';
 export type EpicNodeStatus =
   | 'pending'
   | 'ready'
@@ -33,6 +35,11 @@ export interface EpicPhase {
 /** 单次任务节点执行尝试记录：绑定会话、工作线、架构快照、门禁流水与真实起止时间戳。 */
 export interface EpicNodeRun {
   runId: string;
+  parentCommitOid?: string | null;
+  metrics?: Record<string, number>;
+  worktreeMerged?: boolean;
+  /** Effective settlement policy, including a per-run override. */
+  mergePolicy?: EpicNodeMergePolicy;
   attempt: number;
   sessionId: string | null;
   lineRef?: string;
@@ -66,6 +73,8 @@ export interface EpicRevisionRecord {
 }
 
 export interface EpicNodeInput {
+  baseRef?: string;
+  mergePolicy?: EpicNodeMergePolicy;
   id: string;
   title: string;
   description?: string;
@@ -90,6 +99,8 @@ export interface EpicNodeInput {
 }
 
 export interface EpicDagNode {
+  baseRef?: string;
+  mergePolicy?: EpicNodeMergePolicy;
   id: string;
   title: string;
   description?: string;
@@ -152,6 +163,7 @@ export interface ReviseEpicInput {
 }
 
 export interface StartNodeAttemptInput {
+  parentCommitOid?: string | null;
   runId?: string;
   sessionId: string | null;
   ticketId?: string | null;
@@ -169,13 +181,13 @@ export interface StartNodeAttemptInput {
   assigneeRole?: RoleKind;
 }
 
-export interface FinishNodeAttemptInput {
+type AttemptSettlementPatch = Pick<EpicNodeRun, 'commitOid' | 'worktreeMerged' | 'mergePolicy' | 'metrics' | 'summary'>;
+
+export interface FinishNodeAttemptInput extends AttemptSettlementPatch {
   outcome: EpicNodeRunOutcome;
   gateRunId?: string | null;
-  commitOid?: string | null;
   endTreeOid?: string | null;
   archSnapshotId?: string | null;
-  summary?: string;
 }
 
 export interface ClaimOverlapWarning {
@@ -295,6 +307,77 @@ function validatePhases(rawPhases: readonly EpicPhase[] | undefined): EpicPhase[
   return out;
 }
 
+function isMergePolicy(value: unknown): value is EpicNodeMergePolicy {
+  return value === 'auto_merge' || value === 'keep_branch' || value === 'discard';
+}
+
+export function normalizeNodeBranchOptions(baseRef: unknown, mergePolicy: unknown): Pick<EpicNodeInput, 'baseRef' | 'mergePolicy'> {
+  const options: Pick<EpicNodeInput, 'baseRef' | 'mergePolicy'> = {};
+  if (baseRef !== undefined) {
+    if (!isValidWorktreeBaseRef(baseRef)) {
+      throw new Error('baseRef must contain 1–256 characters, with no leading dash, whitespace or control characters');
+    }
+    options.baseRef = baseRef;
+  }
+  if (mergePolicy !== undefined) {
+    if (!isMergePolicy(mergePolicy)) {
+      throw new Error(`Invalid mergePolicy: ${String(mergePolicy)}`);
+    }
+    options.mergePolicy = mergePolicy;
+  }
+  return options;
+}
+
+export function normalizeAttemptMetrics(metrics: unknown, legacy = false): Record<string, number> | undefined {
+  if (metrics === undefined) return undefined;
+  if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics)) {
+    if (legacy) return undefined;
+    throw new Error('metrics must be an object');
+  }
+  const entries = Object.entries(metrics);
+  if (!legacy && entries.length > 64) throw new Error('metrics supports at most 64 entries');
+  const valid: Array<[string, number]> = [];
+  for (const [key, value] of entries) {
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(key)) {
+      if (legacy) continue;
+      throw new Error(`Invalid metrics key: ${JSON.stringify(key)}`);
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) valid.push([key, value]);
+    if (legacy && valid.length === 64) break;
+  }
+  return valid.length ? Object.fromEntries(valid) : undefined;
+}
+
+function normalizeRun(run: EpicNodeRun): EpicNodeRun {
+  const { metrics, ...rest } = run;
+  const normalized = normalizeAttemptMetrics(metrics);
+  return normalized ? { ...rest, metrics: normalized } : rest;
+}
+
+function applySettlementPatch(run: EpicNodeRun, patch: AttemptSettlementPatch): EpicNodeRun {
+  return normalizeRun({
+    ...run,
+    ...(patch.commitOid !== undefined ? { commitOid: patch.commitOid } : {}),
+    ...(patch.worktreeMerged !== undefined ? { worktreeMerged: patch.worktreeMerged } : {}),
+    ...(patch.mergePolicy !== undefined ? normalizeNodeBranchOptions(undefined, patch.mergePolicy) : {}),
+    ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+    ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}),
+  });
+}
+
+function hydrateNode(node: EpicDagNode): EpicDagNode {
+  const { baseRef, mergePolicy, attempts, ...rest } = node;
+  return {
+    ...rest,
+    ...(isValidWorktreeBaseRef(baseRef) ? { baseRef } : {}),
+    ...(isMergePolicy(mergePolicy) ? { mergePolicy } : {}),
+    ...(Array.isArray(attempts) ? { attempts: attempts.map(({ metrics, mergePolicy: policy, ...run }) => {
+      const normalized = normalizeAttemptMetrics(metrics, true);
+      return { ...run, ...(isMergePolicy(policy) ? { mergePolicy: policy } : {}), ...(normalized ? { metrics: normalized } : {}) };
+    }) } : {}),
+  };
+}
+
 function validateDag(
   rawNodes: readonly EpicNodeInput[],
   phases?: readonly EpicPhase[],
@@ -338,6 +421,7 @@ function validateDag(
     normalized.push({
       id,
       title,
+      ...normalizeNodeBranchOptions(raw.baseRef, raw.mergePolicy),
       ...(raw.description !== undefined ? { description: raw.description } : {}),
       ...(raw.moduleId !== undefined ? { moduleId: raw.moduleId } : {}),
       ...(phaseId !== undefined ? { phaseId } : {}),
@@ -356,7 +440,7 @@ function validateDag(
       ...(raw.workspaceRoot?.trim() ? { workspaceRoot: raw.workspaceRoot.trim() } : {}),
       ...(raw.archSnapshotId !== undefined ? { archSnapshotId: raw.archSnapshotId } : {}),
       ...(acceptanceCriteria && acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
-      ...(raw.attempts && raw.attempts.length > 0 ? { attempts: [...raw.attempts] } : {}),
+      ...(raw.attempts && raw.attempts.length > 0 ? { attempts: raw.attempts.map(normalizeRun) } : {}),
     });
   }
 
@@ -526,7 +610,7 @@ function hydrateRow(row: RawEpicRow): EpicRecord {
       title: row.title,
       status: row.status,
       mode: row.mode,
-      nodes: parsed,
+      nodes: parsed.map(hydrateNode),
       contracts: JSON.parse(row.contracts_json) as EpicContract[],
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -545,7 +629,7 @@ function hydrateRow(row: RawEpicRow): EpicRecord {
     status: row.status,
     mode: row.mode,
     ...(parsed.phases !== undefined ? { phases: parsed.phases } : {}),
-    nodes: parsed.nodes,
+    nodes: parsed.nodes.map(hydrateNode),
     contracts: JSON.parse(row.contracts_json) as EpicContract[],
     ...(parsed.revision !== undefined ? { revision: parsed.revision } : {}),
     ...(parsed.revisions !== undefined ? { revisions: parsed.revisions } : {}),
@@ -681,6 +765,8 @@ export class EpicDagService {
             ticketId: candidate.ticketId !== undefined ? candidate.ticketId : prev.ticketId,
             sessionId: candidate.sessionId !== undefined ? candidate.sessionId : prev.sessionId,
             attempts: candidate.attempts ?? prev.attempts,
+            baseRef: candidate.baseRef !== undefined ? candidate.baseRef : prev.baseRef,
+            mergePolicy: candidate.mergePolicy !== undefined ? candidate.mergePolicy : prev.mergePolicy,
             lineRef: candidate.lineRef ?? prev.lineRef,
             workspaceRoot: candidate.workspaceRoot ?? prev.workspaceRoot,
             archSnapshotId: candidate.archSnapshotId !== undefined ? candidate.archSnapshotId : prev.archSnapshotId,
@@ -1039,6 +1125,7 @@ export class EpicDagService {
           ...(worktreeId !== undefined ? { worktreeId } : {}),
           ...(worktreePath !== undefined ? { worktreePath } : {}),
           ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
+          ...(input.parentCommitOid !== undefined ? { parentCommitOid: input.parentCommitOid } : {}),
           ...(input.startTreeOid !== undefined ? { startTreeOid: input.startTreeOid } : {}),
           ...(archSnapshotId !== undefined ? { archSnapshotId } : {}),
           gateRunId: null,
@@ -1165,14 +1252,12 @@ export class EpicDagService {
           if (run.runId !== runId) return run;
           matchedRun = true;
           return {
-            ...run,
+            ...applySettlementPatch(run, input),
             finishedAt: now,
             status: input.outcome,
             ...(input.gateRunId !== undefined ? { gateRunId: input.gateRunId } : {}),
-            ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
             ...(input.endTreeOid !== undefined ? { endTreeOid: input.endTreeOid } : {}),
             ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
-            ...(input.summary !== undefined ? { summary: input.summary } : {}),
           };
         });
         // 仅按显式标记排除启动失败审计；真实执行即使 sessionId 为 null 也必须参与收尾判定。
@@ -1227,6 +1312,20 @@ export class EpicDagService {
         .run(updated.status, serializeDagPayload(updated), now, epicId);
 
       return updated;
+    });
+  }
+
+  updateNodeAttemptSettlement(epicId: string, nodeId: string, runId: string, patch: AttemptSettlementPatch): EpicRecord {
+    return this.store.atomic(() => {
+      const epic = this.getEpic(epicId);
+      const attempts = epic?.nodes.find(node => node.id === nodeId)?.attempts;
+      const index = attempts?.findIndex(run => run.runId === runId) ?? -1;
+      if (!epic || !attempts || index < 0) throw new Error(`Run ${runId} not found on ${epicId}/${nodeId}`);
+      attempts[index] = applySettlementPatch(attempts[index]!, patch);
+      epic.updatedAt = new Date().toISOString();
+      this.store.db.prepare('UPDATE workbench_epics SET dag_json = ?, updated_at = ? WHERE id = ?')
+        .run(serializeDagPayload(epic), epic.updatedAt, epicId);
+      return epic;
     });
   }
 

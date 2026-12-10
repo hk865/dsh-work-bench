@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   detectClaimOverlaps,
+  normalizeNodeBranchOptions,
   type EpicContract,
   type EpicDagNode,
   type EpicDagService,
@@ -118,6 +119,10 @@ function parseNodesArg(raw: unknown): EpicNodeInput[] {
       id,
       title,
       ...(typeof rec['description'] === 'string' ? { description: rec['description'] } : {}),
+      ...normalizeNodeBranchOptions(
+        rec['base_ref'] !== undefined ? rec['base_ref'] : rec['baseRef'],
+        rec['merge_policy'] !== undefined ? rec['merge_policy'] : rec['mergePolicy'],
+      ),
       ...(typeof rec['module_id'] === 'string'
         ? { moduleId: rec['module_id'] }
         : typeof rec['moduleId'] === 'string'
@@ -208,7 +213,15 @@ function summarizeEpicMarkdown(epic: EpicRecord, overlaps: ReturnType<typeof det
     const deps = node.dependsOn.length > 0 ? ` <- [${node.dependsOn.join(', ')}]` : '';
     const agent = node.sessionId ? ` @session:${node.sessionId}` : '';
     const mod = node.moduleId ? ` [${node.moduleId}]` : '';
-    lines.push(`  - \`${node.id}\` (${node.status})${mod}: ${node.title}${deps}${agent}`);
+    const run = node.attempts?.at(-1);
+    const tags: string[] = [];
+    if (node.mergePolicy) tags.push(`[${node.mergePolicy}]`);
+    if (node.baseRef) tags.push(`base=${node.baseRef}`);
+    if (run?.commitOid) tags.push(`commit=${run.commitOid.slice(0, 8)}`);
+    if (run?.worktreeMerged === true) tags.push('merged');
+    if (run?.worktreeMerged === false) tags.push((run.mergePolicy ?? node.mergePolicy) === 'discard' ? 'discarded' : 'branch-kept');
+    if (run?.metrics) tags.push(`metrics={${Object.entries(run.metrics).map(([k, v]) => `${k}=${v}`).join(', ')}}`);
+    lines.push([`  - \`${node.id}\` (${node.status})${mod}: ${node.title}${deps}${agent}`, ...tags].join(' '));
   }
   if (overlaps.length > 0) {
     lines.push(`- 并发重叠预警 (${overlaps.length}):`);
@@ -358,7 +371,7 @@ export function createAdvisorEpicTools(
           type: 'array',
           items: { type: 'object', additionalProperties: true },
           description:
-            'DAG nodes [{ id, title, description?, module_id?, phase_id?, batch_id?, claim_paths?, depends_on?, acceptance_criteria?, disposition?, disposition_reason?, status_reason? }].',
+            'DAG nodes [{ id, title, description?, module_id?, phase_id?, batch_id?, claim_paths?, depends_on?, acceptance_criteria?, disposition?, disposition_reason?, status_reason?, base_ref?, merge_policy? }]. base_ref (baseRef) selects the starting Git ref. merge_policy (mergePolicy) accepts auto_merge, keep_branch or discard.',
         },
         contracts: {
           type: 'array',

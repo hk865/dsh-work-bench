@@ -33,12 +33,85 @@ function matchesWorkspaceRepo(epicRepoKey: string, canonicalRoot: string): boole
 import type {
   EpicDagNode,
   EpicDagService,
+  EpicNodeMergePolicy,
   EpicNodeRun,
   EpicNodeRunOutcome,
   EpicRecord,
 } from './epic-service.js';
+import { normalizeAttemptMetrics } from './epic-service.js';
 import type { StructuralContextLike } from './interaction.js';
-import { GitWorktreeManager } from './worktree-manager.js';
+import { GitWorktreeManager, sanitizeWorktreeId, type GitWorktreeRebaseResult } from './worktree-manager.js';
+
+interface WorktreeBinding {
+  repoRoot: string;
+  worktreeId: string;
+  worktreePath: string;
+}
+
+export interface PromoteNodeWorktreeResult {
+  status: 'promoted' | 'conflict' | 'error';
+  commitOid?: string;
+  conflictingPaths?: string[];
+  reason?: string;
+}
+
+export interface DiscardNodeWorktreeResult {
+  status: 'discarded' | 'error';
+  commitOid?: string;
+  reason?: string;
+}
+
+export interface SettleNodeAttemptInput {
+  outcome: EpicNodeRunOutcome;
+  mergePolicy?: EpicNodeMergePolicy;
+  metrics?: Record<string, number>;
+  gateRunId?: string | null;
+  commitOid?: string | null;
+  endTreeOid?: string | null;
+  archSnapshotId?: string | null;
+  summary?: string;
+  workspaceRoot?: string;
+  signal?: AbortSignal;
+}
+
+async function readRepoHead(root: string, signal?: AbortSignal): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', 'HEAD'], {
+    cwd: root, timeout: 3000, maxBuffer: 16 * 1024,
+    env: { ...process.env, LC_ALL: 'C' }, ...(signal ? { signal } : {}),
+  });
+  const oid = stdout.trim();
+  if (!oid) throw new Error('git rev-parse HEAD 返回空 OID');
+  return oid;
+}
+
+async function readWorktreeBranchTip(binding: WorktreeBinding, signal?: AbortSignal): Promise<string> {
+  const ref = `refs/heads/wb/${sanitizeWorktreeId(binding.worktreeId)}^{commit}`;
+  const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', ref], {
+    cwd: binding.repoRoot, timeout: 3000, ...(signal ? { signal } : {}),
+  });
+  return stdout.trim();
+}
+
+function upstreamBaseRef(node: EpicDagNode, epic: EpicRecord): string | undefined {
+  const tips = new Set<string>();
+  for (const depId of node.dependsOn) {
+    const dep = epic.nodes.find(candidate => candidate.id === depId);
+    const passed = dep?.attempts?.reduce<EpicNodeRun | undefined>((latest, run) =>
+      run.status === 'passed' && (!latest || run.attempt > latest.attempt) ? run : latest, undefined);
+    if (passed?.worktreeMerged === false && (passed.mergePolicy ?? dep?.mergePolicy) === 'keep_branch' && passed.commitOid?.trim()) {
+      tips.add(passed.commitOid.trim());
+    }
+  }
+  if (tips.size > 1) throw new Error(`Node ${node.id} has ambiguous unmerged upstream branches. Set base_ref to select a commit.`);
+  return tips.values().next().value;
+}
+
+function laterWorktreeAttempt(attempts: readonly EpicNodeRun[], current: EpicNodeRun, binding: WorktreeBinding): EpicNodeRun | undefined {
+  const path = resolveCanonicalWorkspaceRoot(binding.worktreePath);
+  return attempts.find(a => a.attempt > current.attempt && (
+    a.worktreeId === binding.worktreeId || (a.worktreePath && resolveCanonicalWorkspaceRoot(a.worktreePath) === path)
+  ));
+}
 
 export interface WorkerLaunchRequest {
   readonly epicId: string;
@@ -481,7 +554,7 @@ export class EpicDispatcher {
   // 进程内原子认领集合（key: `${epicId}\0${nodeId}`），在首个 await 前占位避免并发重复派发。
   private readonly claimedNodeKeys = new Set<string>();
   // 记录通过 worktree 模式派发的 runId 对应的主仓根、工作树路径与 ID，供结算期自动合并/清理。
-  private readonly worktreeBindingsByRun = new Map<string, { repoRoot: string; worktreeId: string; worktreePath: string }>();
+  private readonly worktreeBindingsByRun = new Map<string, WorktreeBinding>();
 
   constructor(
     private readonly epics: EpicDagService,
@@ -916,8 +989,11 @@ export class EpicDispatcher {
     }
     try {
       await this.worktreeManager.removeWorktree(input.repoRoot, input.worktreeId, { deleteBranch: true });
+      this.worktreeBindingsByRun.delete(input.runId);
+      this.clearOverlay(input);
       return undefined;
     } catch (error) {
+      if (isAbortError(error)) throw error;
       const diagnostic: WorktreeCleanupFailureDiagnostic = {
         type: 'worktree_cleanup_failed',
         epicId: input.epicId,
@@ -1098,7 +1174,11 @@ export class EpicDispatcher {
       if (reserved.length >= availableSlots) break;
       const claimKey = `${claimedPrefix}${node.id}`;
       if (this.claimedNodeKeys.has(claimKey)) continue;
-      const baseWorkspaceRoot = node.workspaceRoot ?? opts.workspaceRoot ?? process.cwd();
+      const previous = effectiveIsolation === 'worktree' && node.workspaceRoot
+        ? [...(node.attempts ?? [])].reverse().find(a => a.repoRoot && a.worktreePath
+          && resolveCanonicalWorkspaceRoot(a.worktreePath) === resolveCanonicalWorkspaceRoot(node.workspaceRoot!))
+        : undefined;
+      const baseWorkspaceRoot = previous?.repoRoot ?? node.workspaceRoot ?? opts.workspaceRoot ?? process.cwd();
       const conflicts = claimConflictNodeIds(node, runningGroup);
       if (effectiveIsolation !== 'worktree' && conflicts.length > 0) {
         const gates = this.listOverlapGates(epic.id, baseWorkspaceRoot);
@@ -1136,15 +1216,7 @@ export class EpicDispatcher {
         const baseRoot = resolveCanonicalWorkspaceRoot(reserved[0]!.baseWorkspaceRoot);
         let oid = '';
         try {
-          const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', 'HEAD'], {
-            cwd: baseRoot,
-            timeout: 3000,
-            maxBuffer: 16 * 1024,
-            env: { ...process.env, LC_ALL: 'C' },
-            ...(opts.signal ? { signal: opts.signal } : {}),
-          });
-          oid = stdout.trim();
-          if (!oid) throw new Error('git rev-parse HEAD 返回空 OID');
+          oid = await readRepoHead(baseRoot, opts.signal);
         } catch (error) {
           if (opts.signal?.aborted || isAbortError(error)) throw error;
           // 必须先分类：ENOENT/超时/权限等基础设施失败即使并发方已写入 DB OID，
@@ -1171,40 +1243,51 @@ export class EpicDispatcher {
     const checkedCollisionRoots = new Set<string>();
     let worktreeFailureReason: string | undefined;
 
-    for (const item of reserved) {
+    for (const [index, item] of reserved.entries()) {
       const { node, claimKey, baseWorkspaceRoot, ticketId } = item;
       let workspaceRoot = baseWorkspaceRoot;
       let lineRef = node.lineRef ?? epic.lineRef;
       let allocatedWorktreeId: string | undefined;
       let allocatedWorktreePath: string | undefined;
       let allocatedBranchName: string | undefined;
+      let parentCommitOid: string | undefined;
       let worktreePreexisted = false;
       let releaseWorktreeLock: (() => void) | undefined;
 
       try {
         if (effectiveIsolation === 'worktree') {
-          const wtId = `${epic.id.slice(0, 8)}-${node.id}`;
-          releaseWorktreeLock = await acquireWorktreeOperationLock(baseWorkspaceRoot, wtId);
-          // 等待锁期间另一调度器可能已落库权威 OID；加锁后必须重读，
-          // 确保 ensureWorktree 的 baseRef 与随后构建请求都不回退到陈旧内存快照/当前 HEAD。
-          epic = this.epics.getEpic(epic.id) ?? epic;
-          const worktreesRoot = resolve(baseWorkspaceRoot, '.workbench', 'local', 'worktrees');
-          const managedWorktreePath = resolve(worktreesRoot, wtId);
-          // 重启后租约 Map 虽为空，但已存在的受管工作树仍可能保有活跃成果，必须先按磁盘现场保护。
-          worktreePreexisted = this.worktreeManager.getLease(wtId, baseWorkspaceRoot) !== null
-            || (managedWorktreePath.startsWith(worktreesRoot + sep) && existsSync(managedWorktreePath));
           try {
+            const wtId = sanitizeWorktreeId(`${epic.id.slice(0, 8)}-${node.id}`);
+            releaseWorktreeLock = await acquireWorktreeOperationLock(baseWorkspaceRoot, wtId);
+            opts.signal?.throwIfAborted();
+            epic = this.epics.getEpic(epic.id) ?? epic;
+            const worktreesRoot = this.worktreeManager.getWorktreesDir(baseWorkspaceRoot);
+            worktreePreexisted = this.worktreeManager.getLease(wtId, baseWorkspaceRoot) !== null
+              || existsSync(resolve(worktreesRoot, wtId));
+            let effectiveBaseRef = node.baseRef?.trim();
+            if (!effectiveBaseRef && node.dependsOn.length) {
+              try {
+                effectiveBaseRef = upstreamBaseRef(node, epic) ?? await readRepoHead(baseWorkspaceRoot, opts.signal);
+              } catch (error) {
+                if (!isMissingGitHeadError(error)) throw error;
+              }
+            }
+            effectiveBaseRef ??= epic.baseCommitOid?.trim() || undefined;
             const lease = await this.worktreeManager.ensureWorktree(baseWorkspaceRoot, wtId, {
-              ...(epic.baseCommitOid?.trim() ? { baseRef: epic.baseCommitOid.trim() } : {}),
+              ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
             });
+            parentCommitOid = lease.baseCommit;
             allocatedWorktreeId = wtId;
             workspaceRoot = lease.worktreePath;
             lineRef = lease.branchName;
             allocatedWorktreePath = lease.worktreePath;
             allocatedBranchName = lease.branchName;
           } catch (error) {
-            // 显式 worktree 隔离模式下创建失败不得静默回退到共享工作区，跳过该节点并保留错误信息。
-            worktreeFailureReason = error instanceof Error ? error.message : String(error);
+            const failure = error as NodeJS.ErrnoException & { killed?: boolean } | null;
+            if (opts.signal?.aborted || isAbortError(error) || failure?.killed
+              || ['ENOENT', 'ETIMEDOUT', 'EACCES', 'EPERM'].includes(failure?.code ?? '')) throw error;
+            const detail = summarizeError(error);
+            worktreeFailureReason = worktreeFailureReason ? `${worktreeFailureReason}; ${detail}` : detail;
             overlapSkipped = true;
             continue;
           }
@@ -1217,7 +1300,8 @@ export class EpicDispatcher {
           ticketId,
           workspaceRoot,
           ...(lineRef ? { lineRef } : {}),
-          ...(epic.baseCommitOid !== undefined ? { baseCommitOid: epic.baseCommitOid } : {}),
+          ...(parentCommitOid !== undefined || epic.baseCommitOid !== undefined
+            ? { baseCommitOid: parentCommitOid ?? epic.baseCommitOid } : {}),
           ...(epic.baseArchSnapshotId !== undefined ? { baseArchSnapshotId: epic.baseArchSnapshotId } : {}),
         };
         const startTreeOid = await this.captureTreeOid(workspaceRoot).catch(() => null);
@@ -1276,9 +1360,6 @@ export class EpicDispatcher {
               diagnostic,
             });
           }
-          for (const reservedItem of reserved) {
-            this.claimedNodeKeys.delete(reservedItem.claimKey);
-          }
           throw launchError;
         }
 
@@ -1294,7 +1375,8 @@ export class EpicDispatcher {
                 worktreePath: allocatedWorktreePath,
               }
             : {}),
-          commitOid: receipt.commitOid ?? epic.baseCommitOid ?? null,
+          ...(parentCommitOid !== undefined ? { parentCommitOid } : {}),
+          commitOid: receipt.commitOid ?? parentCommitOid ?? epic.baseCommitOid ?? null,
           startTreeOid,
           archSnapshotId: receipt.archSnapshotId ?? node.archSnapshotId ?? epic.baseArchSnapshotId ?? null,
         });
@@ -1348,6 +1430,9 @@ export class EpicDispatcher {
             )
             .catch(() => undefined);
         }
+      } catch (error) {
+        for (const pending of reserved.slice(index + 1)) this.claimedNodeKeys.delete(pending.claimKey);
+        throw error;
       } finally {
         releaseWorktreeLock?.();
         this.claimedNodeKeys.delete(claimKey);
@@ -1362,7 +1447,7 @@ export class EpicDispatcher {
       status: launched.length > 0 ? 'dispatched' : overlapSkipped ? 'blocked_by_overlap' : 'idle',
       epicId,
       launched,
-      ...(launched.length === 0 && overlapSkipped
+      ...(worktreeFailureReason || (launched.length === 0 && overlapSkipped)
         ? { skippedReason: worktreeFailureReason ? `worktree isolation failed: ${worktreeFailureReason}` : 'candidate nodes overlap active modules/paths' }
         : {}),
     };
@@ -1380,36 +1465,25 @@ export class EpicDispatcher {
     runId: string,
     fallbackWorkspaceRoot?: string,
   ): { repoRoot: string; worktreeId: string; worktreePath: string } | null {
-    const cached = this.worktreeBindingsByRun.get(runId);
-    if (cached) return cached;
-
     const matchedNode = epic?.nodes.find(n => n.id === nodeId);
     const matchedRun = matchedNode?.attempts?.find(a => a.runId === runId);
-
-    if (matchedRun?.repoRoot && matchedRun.worktreeId && matchedRun.worktreePath) {
-      return {
-        repoRoot: matchedRun.repoRoot,
-        worktreeId: matchedRun.worktreeId,
-        worktreePath: matchedRun.worktreePath,
-      };
-    }
-
-    if (matchedRun?.repoRoot && matchedRun.worktreeId) {
-      return {
-        repoRoot: matchedRun.repoRoot,
-        worktreeId: matchedRun.worktreeId,
-        worktreePath: resolve(matchedRun.repoRoot, '.workbench', 'local', 'worktrees', matchedRun.worktreeId),
-      };
-    }
-
-    const lineRef = matchedRun?.lineRef ?? matchedNode?.lineRef;
-    if (!lineRef || !lineRef.startsWith('wb/')) {
-      return null;
-    }
-
-    const worktreeId = lineRef.slice(3).trim();
-    if (!worktreeId || worktreeId === '.' || worktreeId === '..' || worktreeId.includes('/') || worktreeId.includes('\\')) {
-      return null;
+    if (!matchedRun) return null;
+    const cached = this.worktreeBindingsByRun.get(runId);
+    const lineRef = matchedRun.lineRef ?? matchedNode?.lineRef;
+    const rawId = matchedRun.worktreeId ?? cached?.worktreeId ?? (lineRef?.startsWith('wb/') ? lineRef.slice(3) : undefined);
+    if (!rawId) return null;
+    const worktreeId = sanitizeWorktreeId(rawId);
+    const fromRoot = (repoRoot: string): WorktreeBinding => {
+      try {
+        return { repoRoot, worktreeId, worktreePath: this.worktreeManager.getWorktreePath(repoRoot, worktreeId) };
+      } catch (error) {
+        throw new Error(`Cannot resolve worktree storage for ${runId} at ${repoRoot}: ${summarizeError(error)}`, { cause: error });
+      }
+    };
+    const knownRoot = matchedRun.repoRoot ?? cached?.repoRoot;
+    if (knownRoot) {
+      const path = matchedRun.worktreePath ?? cached?.worktreePath;
+      return path ? { repoRoot: knownRoot, worktreeId, worktreePath: path } : fromRoot(knownRoot);
     }
 
     const marker = `${sep}.workbench${sep}local${sep}worktrees${sep}${worktreeId}`;
@@ -1422,6 +1496,7 @@ export class EpicDispatcher {
         return null;
       }
       const repoRoot = idx === 0 ? sep : resolvedCandidate.slice(0, idx);
+      if (!existsSync(join(repoRoot, '.git'))) throw new Error(`Missing persisted repoRoot for worktree ${worktreeId} at ${candidate}`);
       const worktreePath = resolvedCandidate.slice(0, afterIdx);
       return { repoRoot, worktreeId, worktreePath };
     };
@@ -1430,43 +1505,164 @@ export class EpicDispatcher {
     if (persistedPath) {
       const parsed = parseManagedPath(persistedPath);
       if (parsed) return parsed;
+      if (matchedRun.worktreePath) throw new Error(`Cannot infer repoRoot from persisted worktree path ${persistedPath}`);
     }
 
     if (fallbackWorkspaceRoot) {
       const parsedFallback = parseManagedPath(fallbackWorkspaceRoot);
       if (parsedFallback) return parsedFallback;
-      const resolvedFallback = resolve(fallbackWorkspaceRoot);
-      return {
-        repoRoot: resolvedFallback,
-        worktreeId,
-        worktreePath: resolve(resolvedFallback, '.workbench', 'local', 'worktrees', worktreeId),
-      };
+      return fromRoot(resolve(fallbackWorkspaceRoot));
     }
 
     return null;
   }
 
+  private worktreeBindingProblem(binding: WorktreeBinding): string | undefined {
+    try {
+      const expected = this.worktreeManager.getWorktreePath(binding.repoRoot, binding.worktreeId);
+      if (resolveCanonicalWorkspaceRoot(expected) !== resolveCanonicalWorkspaceRoot(binding.worktreePath)) {
+        return `Worktree storage no longer matches the binding: expected ${expected}, recorded ${binding.worktreePath}`;
+      }
+    } catch (error) {
+      return `Cannot resolve worktree storage at ${binding.repoRoot}: ${summarizeError(error)}`;
+    }
+    return undefined;
+  }
+
+  private clearOverlay(binding: WorktreeBinding): void {
+    try {
+      this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, `wb/${binding.worktreeId}`);
+    } catch {
+      // Overlay maintenance is best effort after Git settlement.
+    }
+  }
+
+  private async finishMergedWorktreeLocked(
+    epicId: string, nodeId: string, runId: string, binding: WorktreeBinding, signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const diagnostic = await this.removeWorktreeAfterSettlementLocked({ epicId, nodeId, runId, ...binding });
+    await this.overlayService?.reconcile?.(binding.repoRoot, { lineRef: `wb/${binding.worktreeId}`, trigger: 'line_merged' }, signal)
+      .catch(error => { if (isAbortError(error)) throw error; });
+    return diagnostic;
+  }
+
+  private async withNodeWorktree<T extends GitWorktreeRebaseResult | PromoteNodeWorktreeResult | DiscardNodeWorktreeResult>(
+    epicId: string, nodeId: string, opts: { runId?: string; workspaceRoot?: string; signal?: AbortSignal },
+    operation: (binding: WorktreeBinding, run: EpicNodeRun, node: EpicDagNode) => Promise<T>,
+  ): Promise<T | { status: 'error'; reason: string }> {
+    try {
+      opts.signal?.throwIfAborted();
+      const epic = this.epics.getEpic(epicId);
+      const attempts = epic?.nodes.find(n => n.id === nodeId)?.attempts ?? [];
+      const run = opts.runId !== undefined ? attempts.find(a => a.runId === opts.runId)
+        : [...attempts].reverse().find(a => !a.isLaunchFailureAudit);
+      if (!run || run.isLaunchFailureAudit) throw new Error(`No execution attempt for ${epicId}/${nodeId}`);
+      const binding = this.resolveWorktreeBindingForSettlement(epic, nodeId, run.runId, opts.workspaceRoot);
+      if (!binding) throw new Error(`No worktree binding for ${run.runId}`);
+      const id = sanitizeWorktreeId(binding.worktreeId);
+      const release = await acquireWorktreeOperationLock(binding.repoRoot, id);
+      try {
+        const latest = this.epics.getEpic(epicId);
+        opts.signal?.throwIfAborted();
+        const node = latest?.nodes.find(n => n.id === nodeId);
+        const history = node?.attempts ?? [];
+        const current = history.find(a => a.runId === run.runId);
+        if (!node || !current || latest?.status === 'cancelled') throw new Error(`Inactive worktree binding for ${run.runId}`);
+        if (current.status === 'running') throw new Error(`Attempt ${current.runId} is running in worktree ${id}`);
+        if (laterWorktreeAttempt(history, current, binding)) throw new Error(`A later attempt owns worktree ${id}`);
+        const problem = this.worktreeBindingProblem(binding);
+        if (problem) throw new Error(problem);
+        const protection = this.getActiveWorktreeAttemptProtectionReason(binding, current.runId);
+        if (protection) throw new Error(protection);
+        return await operation(binding, current, node);
+      } finally {
+        release();
+      }
+    } catch (error) {
+      if (opts.signal?.aborted || isAbortError(error)) throw error;
+      return { status: 'error', reason: summarizeError(error) };
+    }
+  }
+
+  async rebaseNodeWorktree(
+    epicId: string, nodeId: string, targetRef: string,
+    opts: { runId?: string; workspaceRoot?: string; abortOnConflict?: boolean; signal?: AbortSignal } = {},
+  ): Promise<GitWorktreeRebaseResult> {
+    return this.withNodeWorktree<GitWorktreeRebaseResult>(epicId, nodeId, opts, async (binding, run) => {
+      if (run.worktreeMerged || run.mergePolicy === 'discard') throw new Error(`Worktree already settled for ${run.runId}`);
+      const result = await this.worktreeManager.rebaseWorktree(binding.repoRoot, binding.worktreeId, targetRef, opts);
+      if (result.status === 'rebased' && result.commitOid) {
+        this.epics.updateNodeAttemptSettlement(epicId, nodeId, run.runId, { commitOid: result.commitOid });
+      }
+      return result;
+    });
+  }
+
+  async discardNodeWorktree(
+    epicId: string, nodeId: string,
+    opts: { runId?: string; workspaceRoot?: string; signal?: AbortSignal } = {},
+  ): Promise<DiscardNodeWorktreeResult> {
+    return this.withNodeWorktree<DiscardNodeWorktreeResult>(epicId, nodeId, opts, async (binding, run) => {
+      if (run.worktreeMerged) throw new Error(`Worktree already merged for ${run.runId}`);
+      if (run.mergePolicy === 'discard' && run.worktreeMerged === false) {
+        return { status: 'discarded', commitOid: run.commitOid ?? undefined };
+      }
+      const commitOid = existsSync(binding.worktreePath)
+        ? await readRepoHead(binding.worktreePath, opts.signal)
+        : await readWorktreeBranchTip(binding, opts.signal);
+      opts.signal?.throwIfAborted();
+      this.epics.updateNodeAttemptSettlement(epicId, nodeId, run.runId, { commitOid });
+      const reason = await this.removeWorktreeAfterSettlementLocked({ epicId, nodeId, runId: run.runId, ...binding });
+      if (reason) return { status: 'error', commitOid, reason };
+      this.epics.updateNodeAttemptSettlement(epicId, nodeId, run.runId, { commitOid, mergePolicy: 'discard', worktreeMerged: false });
+      return { status: 'discarded', commitOid };
+    });
+  }
+
+  async promoteNodeWorktree(
+    epicId: string, nodeId: string,
+    opts: { runId?: string; workspaceRoot?: string; commitMessage?: string; signal?: AbortSignal } = {},
+  ): Promise<PromoteNodeWorktreeResult> {
+    return this.withNodeWorktree<PromoteNodeWorktreeResult>(epicId, nodeId, opts, async (binding, run, node) => {
+      if (run.status !== 'passed' || (run.mergePolicy ?? node.mergePolicy) !== 'keep_branch') throw new Error(`No kept branch for ${run.runId}`);
+      if (run.worktreeMerged) {
+        const branch = await this.worktreeManager.isBranchMergedOrAbsent(binding.repoRoot, binding.worktreeId);
+        if (!branch.mergedOrAbsent) throw new Error(branch.reason ?? 'Worktree branch contains new unmerged commits');
+        const reason = branch.branchExists || existsSync(binding.worktreePath)
+          ? await this.finishMergedWorktreeLocked(epicId, nodeId, run.runId, binding, opts.signal) : undefined;
+        return { status: 'promoted', commitOid: run.commitOid ?? undefined, ...(reason ? { reason } : {}) };
+      }
+      const merge = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId, opts);
+      if (merge.status !== 'merged') return { ...merge, status: merge.status };
+      this.epics.updateNodeAttemptSettlement(epicId, nodeId, run.runId, { worktreeMerged: true, commitOid: merge.commitOid });
+      const reason = await this.finishMergedWorktreeLocked(epicId, nodeId, run.runId, binding, opts.signal);
+      return { status: 'promoted', commitOid: merge.commitOid, ...(reason ? { reason } : {}) };
+    });
+  }
+
   /**
    * 处理节点单轮执行与门禁结果：`passed` 时自动推进入队下游节点；`escalated` 时冻结当前分支等待人工决定。
    */
-  async handleNodeOutcome(
+  handleNodeOutcome(epicId: string, nodeId: string, runId: string, input: SettleNodeAttemptInput) {
+    return this.settleNodeAttempt(epicId, nodeId, runId, input);
+  }
+
+  async settleNodeAttempt(
     epicId: string,
     nodeId: string,
     runId: string,
-    input: {
-      outcome: EpicNodeRunOutcome;
-      gateRunId?: string | null;
-      commitOid?: string | null;
-      endTreeOid?: string | null;
-      archSnapshotId?: string | null;
-      summary?: string;
-      workspaceRoot?: string;
-      signal?: AbortSignal;
-    },
+    input: SettleNodeAttemptInput,
   ): Promise<{ epic: EpicRecord; dispatchedNext: DispatchRunnableResult | null }> {
     const existingEpic = this.epics.getEpic(epicId);
     const matchedNode = existingEpic?.nodes.find(n => n.id === nodeId);
-    const binding = this.resolveWorktreeBindingForSettlement(existingEpic, nodeId, runId, input.workspaceRoot);
+    const metrics = normalizeAttemptMetrics(input.metrics);
+    let binding: WorktreeBinding | null = null;
+    let bindingError: string | undefined;
+    try {
+      binding = this.resolveWorktreeBindingForSettlement(existingEpic, nodeId, runId, input.workspaceRoot);
+    } catch (error) {
+      bindingError = summarizeError(error);
+    }
     const effectiveWorkspace = binding?.worktreePath ?? input.workspaceRoot ?? matchedNode?.workspaceRoot;
     const endTreeOid = input.endTreeOid !== undefined
       ? input.endTreeOid
@@ -1474,45 +1670,66 @@ export class EpicDispatcher {
         ? await this.captureTreeOid(effectiveWorkspace).catch(() => null)
         : undefined;
 
-    let mergeSummaryNote: string | undefined;
+    let effectiveMergePolicy: EpicNodeMergePolicy = input.mergePolicy ?? 'auto_merge';
+    let commitOid = input.commitOid;
+    let worktreeMerged: boolean | undefined;
+    let mergeSummaryNote = bindingError;
     let worktreeCleanupSummary: string | undefined;
-    let effectiveOutcome: EpicNodeRunOutcome = input.outcome;
+    let effectiveOutcome: EpicNodeRunOutcome = bindingError ? 'escalated' : input.outcome;
     let pendingMergeCollision: OverlayCollisionEvent | null = null;
-    if (binding) {
-      // 合入、活跃 attempt 复查与成功后的清理必须共享同一工作树锁，
-      // 防止并发调度器在合入完成与删除之间复用同一工作树。
-      const releaseSettlementLock = await acquireWorktreeOperationLock(binding.repoRoot, binding.worktreeId);
-      try {
-          const worktreeLineRef = `wb/${binding.worktreeId}`;
-        if (input.outcome === 'passed') {
+    let updated: EpicRecord;
+    let summary: string | undefined;
+    const releaseSettlementLock = binding ? await acquireWorktreeOperationLock(binding.repoRoot, sanitizeWorktreeId(binding.worktreeId)) : undefined;
+    try {
+      if (binding) {
+        const current = this.epics.getEpic(epicId);
+        const lockedNode = current?.nodes.find(n => n.id === nodeId);
+        effectiveMergePolicy = input.mergePolicy ?? lockedNode?.mergePolicy ?? 'auto_merge';
+        const attempts = lockedNode?.attempts ?? [];
+        const run = attempts.find(a => a.runId === runId);
+        if (!current || !run || run.isLaunchFailureAudit || current.status === 'cancelled') throw new Error(`Invalid settlement for ${runId}`);
+        if (run.status === 'passed' && run.worktreeMerged !== undefined) return { epic: current, dispatchedNext: null };
+        const worktreeLineRef = `wb/${binding.worktreeId}`;
+        const later = laterWorktreeAttempt(attempts, run, binding);
+        const problem = this.worktreeBindingProblem(binding) ?? (later
+          ? `同一工作树已被${later.status === 'running' ? '活跃' : '后续'} attempt ${later.runId} 复用 (superseded by attempt ${later.attempt})`
+          : undefined);
+        if (problem) {
+          effectiveOutcome = 'escalated';
+          mergeSummaryNote = `${input.outcome === 'cancelled' ? '工作树清理跳过' : '工作树合入跳过'}: ${problem}`;
+        } else if (input.outcome === 'passed') {
           const protectionReason = this.getActiveWorktreeAttemptProtectionReason(binding, runId);
           if (protectionReason) {
             // 复用派发可能先在锁内落库新活跃 attempt；旧结算随后获锁时必须让出工作树。
             effectiveOutcome = 'escalated';
             mergeSummaryNote = `工作树合入跳过: ${protectionReason}`;
+          } else if (effectiveMergePolicy === 'keep_branch') {
+            const cp = await this.worktreeManager.checkpointWorktree(binding.repoRoot, binding.worktreeId);
+            if (cp.status === 'error') {
+              effectiveOutcome = 'escalated';
+              mergeSummaryNote = `worktree checkpoint failed: ${cp.reason ?? 'unknown error'}`;
+            } else {
+              commitOid = cp.commitOid ?? input.commitOid;
+              worktreeMerged = false;
+            }
+          } else if (effectiveMergePolicy === 'discard') {
+            try {
+              commitOid = await readWorktreeBranchTip(binding, input.signal);
+            } catch (error) {
+              if (input.signal?.aborted || isAbortError(error)) throw error;
+            }
+            worktreeCleanupSummary = await this.removeWorktreeAfterSettlementLocked({ epicId, nodeId, runId, ...binding });
+            if (worktreeCleanupSummary) {
+              effectiveOutcome = 'escalated';
+            } else {
+              worktreeMerged = false;
+            }
           } else if (existsSync(binding.worktreePath)) {
             const mergeRes = await this.worktreeManager.mergeWorktree(binding.repoRoot, binding.worktreeId);
             if (mergeRes.status === 'merged') {
-              worktreeCleanupSummary = await this.removeWorktreeAfterSettlementLocked({
-                epicId,
-                nodeId,
-                runId,
-                repoRoot: binding.repoRoot,
-                worktreeId: binding.worktreeId,
-                worktreePath: binding.worktreePath,
-              });
-              this.worktreeBindingsByRun.delete(runId);
-              // 合入成功后清理对应 `wb/` 覆盖层并触发行级对账，避免残留已合入分支的覆盖状态。
-              try {
-                this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
-              } catch {
-                // 覆盖层清理异常不回滚已合入的主干提交。
-              }
-              if (typeof this.overlayService?.reconcile === 'function') {
-                await this.overlayService
-                  .reconcile(binding.repoRoot, { lineRef: worktreeLineRef, trigger: 'line_merged' }, input.signal)
-                  .catch(() => undefined);
-              }
+              worktreeMerged = true;
+              commitOid = mergeRes.commitOid ?? input.commitOid;
+              worktreeCleanupSummary = await this.finishMergedWorktreeLocked(epicId, nodeId, runId, binding, input.signal);
             } else {
               // 合并冲突或出错时保留隔离工作树与分支现场，并升级节点状态等待处理，不静默丢弃成果。
               effectiveOutcome = 'escalated';
@@ -1547,12 +1764,9 @@ export class EpicDispatcher {
                 ? `工作树缺失且分支尚未合入主干（${branchStatus.reason}）`
                 : '工作树缺失且分支尚未合入主干';
             } else {
+              worktreeMerged = branchStatus.branchExists ? true : undefined;
               this.worktreeBindingsByRun.delete(runId);
-              try {
-                this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
-              } catch {
-                // 忽略缺失工作树分支已合入时的覆盖层清理异常。
-              }
+              this.clearOverlay(binding);
             }
           }
         } else if (input.outcome === 'cancelled') {
@@ -1564,29 +1778,25 @@ export class EpicDispatcher {
             worktreeId: binding.worktreeId,
             worktreePath: binding.worktreePath,
           });
-          this.worktreeBindingsByRun.delete(runId);
-          try {
-            this.overlayService?.clearWorktreeOverlay?.(binding.repoRoot, worktreeLineRef);
-          } catch {
-            // 忽略节点取消时的覆盖层清理异常。
-          }
+
         }
-      } finally {
-        releaseSettlementLock();
       }
+      const summaryParts = [input.summary, mergeSummaryNote, worktreeCleanupSummary].filter(Boolean);
+      summary = summaryParts.length ? summaryParts.join('\n') : undefined;
+      updated = this.epics.recordNodeAttemptFinish(epicId, nodeId, runId, {
+        outcome: effectiveOutcome,
+        ...(binding && input.outcome === 'passed' ? { mergePolicy: effectiveMergePolicy } : {}),
+        ...(input.metrics !== undefined ? { metrics: metrics ?? {} } : {}),
+        ...(worktreeMerged !== undefined ? { worktreeMerged } : {}),
+        ...(input.gateRunId !== undefined ? { gateRunId: input.gateRunId } : {}),
+        ...(commitOid !== undefined ? { commitOid } : {}),
+        ...(endTreeOid !== undefined ? { endTreeOid } : {}),
+        ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+      });
+    } finally {
+      releaseSettlementLock?.();
     }
-
-    const summaryParts = [input.summary, mergeSummaryNote, worktreeCleanupSummary].filter(Boolean);
-    const summary = summaryParts.length > 0 ? summaryParts.join('\n') : undefined;
-
-    const updated = this.epics.recordNodeAttemptFinish(epicId, nodeId, runId, {
-      outcome: effectiveOutcome,
-      ...(input.gateRunId !== undefined ? { gateRunId: input.gateRunId } : {}),
-      ...(input.commitOid !== undefined ? { commitOid: input.commitOid } : {}),
-      ...(endTreeOid !== undefined ? { endTreeOid } : {}),
-      ...(input.archSnapshotId !== undefined ? { archSnapshotId: input.archSnapshotId } : {}),
-      ...(summary !== undefined ? { summary } : {}),
-    });
 
     this.emitEvent({
       type: 'node_settled',

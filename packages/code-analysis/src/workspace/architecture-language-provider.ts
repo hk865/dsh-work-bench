@@ -84,7 +84,7 @@ export type ProjectFileGraphV1 = {
 
 /** The L12 extension table; every other extension is `other`. */
 const TYPESCRIPT_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
-const CPP_EXTENSIONS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inc', '.ipp', '.inl', '.tcc']);
+const CPP_EXTENSIONS = new Set(['.c', '.cc', '.cpp', '.cxx', '.cu', '.cuh', '.h', '.hh', '.hpp', '.hxx', '.inc', '.ipp', '.inl', '.tcc', '.def']);
 const PYTHON_EXTENSIONS = new Set(['.py', '.pyi']);
 const RUST_EXTENSIONS = new Set(['.rs']);
 const GO_EXTENSIONS = new Set(['.go']);
@@ -205,7 +205,7 @@ function selectCppDatabases(candidates: readonly string[]): { selected: string[]
 }
 
 /** The L12 C/C++ claims, plus the includable-but-unclaimed text files the VFS accepts. */
-const cppIncludable = (path: string) => /\.def$/.test(path) || !basenameOf(path).includes('.');
+const cppIncludable = (path: string) => !basenameOf(path).includes('.');
 
 /**
  * The C/C++ provider over the capture's frozen `ProjectSourceAccess`: it selects the

@@ -11,6 +11,7 @@ export type CompactSymbolHit = {
   path: string;
   name?: string;
   symbolKind?: string;
+  signature?: string;
   expression?: string;
   resolution?: 'resolved' | 'static_candidate' | 'unknown';
   startLine?: number;
@@ -65,6 +66,7 @@ function isCompactSymbolHit(value: unknown): value is CompactSymbolHit {
   if (typeof row['path'] !== 'string' || row['path'].length === 0) return false;
   if (row['name'] !== undefined && typeof row['name'] !== 'string') return false;
   if (row['symbolKind'] !== undefined && typeof row['symbolKind'] !== 'string') return false;
+  if (row['signature'] !== undefined && typeof row['signature'] !== 'string') return false;
   if (row['expression'] !== undefined && typeof row['expression'] !== 'string') return false;
   if (
     row['resolution'] !== undefined

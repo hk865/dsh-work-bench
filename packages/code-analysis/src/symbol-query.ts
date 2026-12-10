@@ -222,14 +222,17 @@ async function querySingleFileFallback(
       }
       hits = resolved.hits;
     } else {
-      const lookup = await entry.native.lookup(ctx, {
-        language: 'cpp',
-        path: relPath,
-        text: fileRes.value.content,
-        digest: fileRes.value.digest,
-        mode: 'read',
-      });
-      if (lookup.status !== 'parsed') {
+      const isCuda = /\.cuh?$/i.test(relPath);
+      const lookup = isCuda
+        ? null
+        : await entry.native.lookup(ctx, {
+            language: 'cpp',
+            path: relPath,
+            text: fileRes.value.content,
+            digest: fileRes.value.digest,
+            mode: 'read',
+          });
+      if (lookup?.status !== 'parsed') {
         const fastSymbols = extractCppSymbolsFast(relPath, fileRes.value.content);
         const fastHits: CompactSymbolHit[] = fastSymbols.map(s => ({
           kind: 'symbol',
@@ -240,6 +243,7 @@ async function querySingleFileFallback(
           endColumn: s.endColumn,
           name: s.name,
           symbolKind: s.kind,
+          ...(s.signature !== undefined ? { signature: s.signature } : {}),
         }));
         const fastMatched = fastHits.filter(h => matchesSubstring(h, opts.query));
         const fastHasMore = offset + limit < fastMatched.length;
@@ -257,7 +261,7 @@ async function querySingleFileFallback(
         };
       }
       exact = lookup.exact;
-      hits = nativeSymbolsToHits(relPath, lookup.symbols);
+      hits = nativeSymbolsToHits(relPath, lookup.symbols, language);
     }
 
     const matched = hits.filter(h => matchesSubstring(h, opts.query));

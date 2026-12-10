@@ -6,6 +6,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import s from '@deepseek-ai/schemastery';
 import {
   ensureWorkbenchSchema,
+  resolveKnowledgeStorage,
   resolveSharedSqlStore,
   type ContextSliceKind,
   type ContextSliceProjection,
@@ -25,7 +26,7 @@ import {
   type ScribeInvalidationServicePort,
   type WorktreeOverlayServicePort,
 } from './dispatcher.js';
-import type { GitWorktreeManager } from './worktree-manager.js';
+import { GitWorktreeManager } from './worktree-manager.js';
 import {
   detectClaimOverlaps,
   EpicDagService,
@@ -76,6 +77,8 @@ export const Config = s.object({
     .description('Maximum concurrent active nodes dispatched per Epic when no module/path claim overlaps exist.'),
   isolationMode: s.union(['overlap_gate', 'worktree']).default('overlap_gate')
     .description('Concurrency isolation mode between sibling nodes: overlap_gate or git worktree.'),
+  knowledgeMode: s.union(['auto', 'repo', 'shadow', 'off'])
+    .description('Optional knowledge storage mode for managed worktrees. Defaults to the graph service mode.'),
   defaultWorkspaceRoot: s.string()
     .description('Fallback workspace root when Advisor session cwd is unavailable.'),
   dbPath: s.string()
@@ -83,6 +86,7 @@ export const Config = s.object({
 });
 
 export interface RolesEpicConfig {
+  knowledgeMode?: 'auto' | 'repo' | 'shadow' | 'off';
   defaultPlanOnly?: boolean;
   maxConcurrency?: number;
   isolationMode?: EpicIsolationMode;
@@ -358,7 +362,21 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
   }
 
   const epicService = new EpicDagService(store);
+  const worktreeManager = new GitWorktreeManager({
+    worktreesRootResolver(realRoot) {
+      const graph = ctxLike.get?.('workbenchGraph') as {
+        knowledgeMode?: RolesEpicConfig['knowledgeMode'];
+        getKnowledgeStorageStatus?: (root: string) => { effectiveMode: 'repo' | 'shadow' | 'off'; shadowBaseRoot?: string };
+      } | undefined;
+      const storage = graph?.getKnowledgeStorageStatus?.(realRoot) ?? resolveKnowledgeStorage(realRoot);
+      const mode = config.knowledgeMode;
+      const effectiveMode = mode === undefined || mode === 'auto' ? storage.effectiveMode : mode;
+      const base = effectiveMode === 'repo' ? realRoot : storage.shadowBaseRoot ?? resolveKnowledgeStorage(realRoot).shadowBaseRoot;
+      return resolve(base, '.workbench', 'local', 'worktrees');
+    },
+  });
   const dispatcher = new EpicDispatcher(epicService, {
+    worktreeManager,
     launcher: createDshWorkerLauncher(ctxLike),
     maxConcurrency: config.maxConcurrency ?? 2,
     isolationMode: config.isolationMode ?? 'overlap_gate',

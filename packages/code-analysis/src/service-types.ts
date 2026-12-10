@@ -321,7 +321,7 @@ export function scopeIdFor(rootIdentity: string, deniedPrefixes: readonly string
 
 export const DEFAULT_DIFF_MAX_BYTES = 16 * 1024;
 export const PYTHON_EXTS = new Set(['.py', '.pyi']);
-export const CPP_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inc', '.ipp', '.inl', '.tcc', '.def']);
+export const CPP_EXTS = new Set(['.c', '.cc', '.cpp', '.cxx', '.cu', '.cuh', '.h', '.hh', '.hpp', '.hxx', '.inc', '.ipp', '.inl', '.tcc', '.def']);
 export const TS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 
 export function detectLanguage(path?: string): CodeLanguage | null {
@@ -330,7 +330,7 @@ export function detectLanguage(path?: string): CodeLanguage | null {
   if (PYTHON_EXTS.has(ext)) return 'python';
   if (CPP_EXTS.has(ext)) return 'cpp';
   if (TS_EXTS.has(ext)) return 'typescript';
-  // 未识别后缀（如 .cu / .rs / Makefile）不再静默回落到 TypeScript，由上层显式返回 unsupported。
+  // 未识别后缀（如 .rs / Makefile）不再静默回落到 TypeScript，由上层显式返回 unsupported。
   return null;
 }
 
@@ -427,12 +427,42 @@ export function matchesSubstring(hit: CompactSymbolHit, query?: string): boolean
   );
 }
 
-export function nativeSymbolsToHits(path: string, symbols: readonly NativeSymbolV1[]): CompactSymbolHit[] {
+export function normalizeCppCursorKind(rawKind: string): string {
+  switch (rawKind) {
+    case 'FunctionDecl':
+    case 'FunctionTemplate':
+      return 'function';
+    case 'CXXMethod':
+    case 'Constructor':
+    case 'Destructor':
+    case 'ConversionFunction':
+      return 'method';
+    case 'ClassDecl':
+    case 'ClassTemplate':
+      return 'class';
+    case 'StructDecl':
+      return 'struct';
+    case 'EnumDecl':
+      return 'enum';
+    case 'Namespace':
+      return 'namespace';
+    case 'VarDecl':
+    case 'FieldDecl':
+      return 'variable';
+    case 'TypedefDecl':
+    case 'TypeAliasDecl':
+      return 'type';
+    default:
+      return rawKind;
+  }
+}
+
+export function nativeSymbolsToHits(path: string, symbols: readonly NativeSymbolV1[], language?: CodeLanguage): CompactSymbolHit[] {
   return symbols.map(sym => ({
     kind: 'symbol',
     path,
     name: sym.name,
-    symbolKind: sym.kind,
+    symbolKind: language === 'cpp' ? normalizeCppCursorKind(sym.kind) : sym.kind,
     startLine: sym.start.line,
     startColumn: sym.start.column,
     endLine: sym.end.line,
@@ -448,7 +478,7 @@ export function mapCppRowToCompactHit(row: Record<string, unknown>, fallbackPath
       kind: typeof row['module'] === 'string' || typeof row['resolution'] === 'string' ? 'relation' : 'symbol',
       path,
       ...(typeof row['name'] === 'string' ? { name: row['name'] } : {}),
-      ...(typeof row['kind'] === 'string' ? { symbolKind: row['kind'] } : {}),
+      ...(typeof row['kind'] === 'string' ? { symbolKind: normalizeCppCursorKind(row['kind']) } : {}),
       ...(typeof row['module'] === 'string' ? { expression: row['module'] } : {}),
       ...(row['resolution'] === 'resolved' || row['resolution'] === 'static_candidate' || row['resolution'] === 'unknown'
         ? { resolution: row['resolution'] }
@@ -472,7 +502,7 @@ export function mapCppRowToCompactHit(row: Record<string, unknown>, fallbackPath
     kind: 'symbol',
     path,
     ...(typeof row['name'] === 'string' ? { name: row['name'] } : {}),
-    ...(typeof row['kind'] === 'string' ? { symbolKind: row['kind'] } : {}),
+    ...(typeof row['kind'] === 'string' ? { symbolKind: normalizeCppCursorKind(row['kind']) } : {}),
     ...(typeof row['line'] === 'number' ? { startLine: row['line'] } : {}),
     ...(typeof row['column'] === 'number' ? { startColumn: row['column'] } : {}),
     ...(typeof row['endLine'] === 'number' ? { endLine: row['endLine'] } : {}),
