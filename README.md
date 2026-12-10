@@ -7,12 +7,14 @@ A Cordis plugin bundle built on **DeepSeek Harness (DSH)** and **`dsh-superagent
 - **Engineering Rules**: [AGENTS.md](./AGENTS.md)
 - **Bundle Assembly Patch**: [cordis.patch.yml](./cordis.patch.yml) (plus [cordis.yml](./cordis.yml) overlay note)
 
+当前验证基线为 `main`（`6fbedd1`）。五个插件包共 284 项单测，加上 3 项真实 DSH 宿主 E2E，合计 287 项通过。仓外 `../.eval-bench/` 的 76 项单测独立统计。
+
 ## Packages
 
 | Package | Scope | Responsibility |
 |---|---|---|
-| `@dsh-workbench/code-analysis` | M1 + Track 2 | Multi-language read-only static analysis (TS/Python/C++ `libclang`), Git capture, symbol signature digests, duplicate-code candidate detection |
-| `@dsh-workbench/workbench-graph` | M2 + Tracks 1–4 | `.workbench/` plaintext files, formal vs observed diff, shared SQLite (strict 6 tables) + FTS5 trigram + `RRF(k=60)` hybrid memory, 1-hop suspect ledger & `<=16KiB` Scribe invalidation, `kind=reflection` notes |
+| `@dsh-workbench/code-analysis` | M1 + Track 2 | TS / Python / C / C++ 只读静态分析与持久符号索引、Git 批量差异读取、符号签名指纹与重复代码候选检测；无 `compile_commands.json` 时，C / C++ 可走零子进程索引路径 |
+| `@dsh-workbench/workbench-graph` | M2 + Tracks 1–4 | `.workbench/` 明文知识、formal / observed diff、宿主六表存储与 FTS5 trigram + `RRF(k=60)` 混合检索、可重建的本地派生索引、1-hop Suspect 账本、`<=16 KiB` Scribe 整理与 `kind=reflection` 笔记 |
 | `@dsh-workbench/roles-epic` | M3 + Tracks 1–4 | Secretary/Advisor/Scribe/Reviewer presets, Epic DAG (`plan_only`), `upsertEpicContract`, `steer_node`, read-only `sessions.fork`, `overlap_gate` / `worktree` isolation & Fail-Closed recovery |
 | `@dsh-workbench/quality-gate` | M3 + Track 3 | Pre-PR deterministic check gate (`tools/pre-execute` + `tools.guard`), raw stderr retry/escalation, independent 4-layer isolated Reviewer, K3 side-effect check |
 | `@dsh-workbench/workbench-ui` | M4 + Tracks 1, 4 | React 19 Workbench UI + `/workbench/api/real/{core,settings}/*` host adapter, Worktree Overlay, Eval-to-Skill approval -> `.workbench/skills/`, DSH archived sessions (`exact`/`partial`/`unavailable`), SSE ChangeFeed |
@@ -43,6 +45,10 @@ Runtime paths are resolved automatically, so no source edits are needed. Overrid
 | `DSH_WORKBENCH_LIBCLANG` | libclang shared library path (takes precedence over `LIBCLANG_PATH`) | Auto-detected common install locations per platform |
 | `LIBCLANG_PATH` | libclang ecosystem path variable | Same as above |
 
+Cordis 插件的 `knowledgeMode` 支持 `auto`、`repo`、`shadow`、`off`。默认 `auto` 在仓库已有 `.workbench/` 时使用仓内知识目录，否则将知识数据写到 `$DSH_HOME/workbench-shadows/<repoHash>/.workbench`，保持 Git 工作树干净。运行时可用 `setKnowledgeMode` 切换模式。`graph_maintain` 可通过 `storage_status` 查看存储状态，通过 `promote_to_repo` 将知识迁入仓库，或通过 `move_to_shadow` 将知识迁至仓外。两种迁移均为原子操作，并检查符号链接。
+
+宿主 `orchestrator.sqlite` 沿用 `schema v3`，严格保留 6 张逻辑表。当前知识目录中的 `.workbench/local/index.sqlite` 是独立的派生索引，可删除后重建。
+
 ## Upstream Reference Baseline (Read-Only)
 
 Located under `../refs/` (sibling directory of this repository):
@@ -60,7 +66,7 @@ nvm use 24
 pnpm install
 pnpm -r build
 pnpm -r typecheck
-pnpm -r --workspace-concurrency=1 test   # 5 packages: 247 unit tests (31+103+12+42+59)
+pnpm -r --workspace-concurrency=1 test   # 284 项单测：code-analysis 35、workbench-graph 129、roles-epic 43、quality-gate 16、workbench-ui 61
 pnpm test:e2e                           # Real DSH Host CLI (@deepseek-ai/dsh@0.2.3-alpha.4) + cordis.patch.yml E2E: 3 tests
 ```
 

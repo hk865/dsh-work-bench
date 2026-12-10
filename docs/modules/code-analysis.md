@@ -2,6 +2,8 @@
 
 > **包路径**：[packages/code-analysis/src/](../../packages/code-analysis/src/)
 >
+> **基线状态**：`main`（`6fbedd1`），本包 35 项单测通过。
+>
 > **阅读方式**：按“要做成什么 → 内部放了什么数据 → 对外提供了什么能力与联动 → 标准流程、内部机制与由此沉淀的不变量 → 去哪看源码”的顺序展开。
 
 ---
@@ -12,9 +14,9 @@
 
 `@dsh-workbench/code-analysis` 处于整个五包依赖的最底层（不依赖其他 4 个包），专门做**只读静态观察与增量变更感知**：
 
-1. **提供准确的多语言符号与依赖图谱**：统一解析 TypeScript、Python 与 C++ 的导出符号、定义、引用、跨文件导入边（区分运行时导入与 `import type`）与调用关系，避免上层靠猜。
+1. **提供多语言符号与依赖图谱**：符号查询覆盖 TypeScript、Python 与 C/C++。`code_symbols` 将结果渲染为紧凑列表，方便按文件定位定义。依赖图记录跨文件导入边，并区分 TypeScript 的运行时导入与 `import type`。
 2. **用单文件快路径与分级缓存压低查询延迟**：带显式 `path` 的 `symbols` 查询直走单文件解析（TS/Python 零全仓扫描；C++ 单文件失败时回退 `CppSourceIndex`），热点解析结果落入内存与 SQLite 分级缓存，并按工具事件驱动异步精确失效。
-3. **非破坏性地感知 Worktree 变更与隔离边界**：Worker 跑完 Shell 命令后，靠隔离的临时 Git 对象目录算变更路径和树快照 OID，既抓得准未暂存修改，又绝不污染主仓库对象库；同时用路径边界守卫挡住敏感目录与盲审禁区。
+3. **只读感知 Worktree 变更**：Worker 跑完 Shell 命令后，探针用隔离的临时 Git 对象目录计算变更路径与树快照 OID，路径边界守卫限制对敏感目录与盲审禁区的读取。生成差异摘要时，`git cat-file --batch` 批量读取 Git 对象，减少逐对象启动进程的开销。只读回退路径按目标判断软链变化，遇到二进制文件只报告变化，不生成文本差异。
 
 ---
 
@@ -26,12 +28,12 @@
    - 记录扫描到的每个源码文件节点（路径、语言 `typescript | python | cpp | other`、`byteSize`、`nonBlankLines`、内容摘要与 `indexed` 标志）；
    - 记录文件间的有向导入边（含 `count`，`typeOnly` 仅在全部引用均为纯类型导入时成立）及未解析目标 `unresolved`；
    - 顶层携带 `complete` 布尔标记与 `languages[]` / `inventory` 覆盖计数（注意：`coverage: full | partial | error` 属于 SQLite 索引行 `CodeIndexCoverage`，而 `complete` / `coverageReason` / 可选 `exact` 属于符号查询 `SymbolQueryResult`）。
-2. **四类明确分工的内存 / 持久化缓存**：
+2. **四类明确分工的内存 / 持久化缓存**：`PersistentCodeSymbolIndex` 按文件维护 TypeScript、Python 与 C/C++ 的符号。Python 提取时跳过 docstring 中的伪定义，并按作用域归属符号；对于 C/C++ 仓库，缺少 `compile_commands.json` 时可在进程内建立持久符号索引，无需启动子进程。提供 `compile_commands.json` 的仓库使用 libclang 建立索引。文件移除后，孤儿记录随索引清理，后续查询不会持续返回已删除的定义。
    - **WorkingSet L1 内存 LRU（`WorkingSetCodeIndex`）**：默认上限 `16 MiB / 10,000` 项，驻留 TS/Python 单文件符号切片，命中时核对实时文件摘要、语言、解析器键与完整覆盖；
    - **SQLite L2 缓存表（`workbench_code_files`）**：通过 `CodeIndexStore` 端口接入共享 SQLite 第 6 张表（由 `workbench-graph` 供给的 `SqlCodeIndexStore`），按 `(repo_key, scope_id, path)` 存 `blob_sha`、`coverage`（`full | partial | error`）与有界的 `facts_json`（默认单记录上限 `256 KiB`）；
    - **工作区文件图 LRU（`FileGraphLruCache`）**：默认缓存最多 `16` 个工作区 / `150,000` 总权重（单图上限 `100,000` 权重），`cache_first` 代次相符直接返回、`hybrid` 复核 Git/目录指纹、`strict` 绕过图缓存；
    - **跨 Worktree 外部事实缓存（`ExternalFileFactCache`）**：默认上限 `8 MiB / 4,000` 项（单文件事实上限 `256 KiB`），按内容哈希与导出提取规格复用单文件导入/导出声明事实，并另配 **C++ 独立索引 `CppSourceIndex`** 服务 `libclang`。
-3. **防“晚到旧结果复活”的并发失效代次**（[service.ts](../../packages/code-analysis/src/service.ts#L152-L153)）：
+3. **工作区并发准备与缓存失效**：同一工作区的并发调用共享一次进行中的 `ensureWorkspace`（single-flight），避免重复准备工作区。缓存另用失效代次防止晚到的旧结果重新写回（[service.ts](../../packages/code-analysis/src/service.ts)）：
    - `workspaceInvalidationGen`（整工作区级单调整数）；
    - `pathInvalidationGen`（按 `${resolvedRoot}\0${relPath}` 细粒度递增，上限 **4,096 键**，满后清表并把工作区代次 `+1`）；另有整图代次 `fileGraphGen` 与最多 **2,000 条**的 `accessTrace` 环形观测记录。
 4. **隔离 Git 探针目录与路径边界守卫**：

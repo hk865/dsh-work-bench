@@ -1,6 +1,8 @@
 # `dsh-workbench` 文档导航与模块地图（Diátaxis 指南）
 
-> **当前基线**：`main`（`788e12c`，Tracks 1–4、UI Polish / D10 布局、Phase 5A P0-1~P0-4 与 DSH `0.2.3-alpha.4` 升级已全部合入并推送；5 包 247 单测 + 3 E2E 全通过，SQLite `schema v3` 严格 6 张表）
+> **当前基线**：`main`（`6fbedd1`），已在 DSH `0.2.3-alpha.4` 验证。五包 284 项单测与 3 项宿主 E2E 全部通过，共 287 项。宿主 `orchestrator.sqlite` 的 `schema v3` 严格保留 6 张逻辑表，`.workbench/local/index.sqlite` 是独立、可重建的派生索引。
+>
+> **模块能力**：角色上下文同步注入，笔记按 `noteKind` 排序，全文检索支持连字归一化与大小写折叠。K3 跟踪副作用，RunStep 记录耗时与 token 用量，Skill 支持跨 Epic 去重。代码分析支持多语言持久符号索引与 Git 差异批读，知识索引支持逐文档增量同步。默认 `knowledgeMode` 在仓库已有 `.workbench/` 时使用仓内目录，否则使用仓外 shadow 目录。各包覆盖范围与仓外评测入口见 [模块能力对齐总表](ROADMAP-NEXT-FEATURES.md#11-全景能力对齐总表)。
 >
 > **诚实声明**：本导航严格区分 **已实现并有测试覆盖** 的能力与 **待开发演进规划**；各篇文档均标明了面向读者与体裁，按需选读，**无需从头通读**。
 
@@ -28,14 +30,14 @@ flowchart TB
   HOST["DSH Host / Cordis Runtime\n(sessions / tools / systemPrompt / webServer / orchestrator.store)"]
 
   subgraph CORE["dsh-workbench 五大插件包"]
-    CA["@dsh-workbench/code-analysis\nTS / Python / C++ 静态图、符号、Tree Probe"]
-    WG["@dsh-workbench/workbench-graph\n.workbench/ 真源目录、SQLite 6 表、FTS5、RoleContextProvider"]
+    CA["@dsh-workbench/code-analysis\nTS / Python / C / C++ 持久符号索引、Git 批读、Tree Probe"]
+    WG["@dsh-workbench/workbench-graph\n仓内或 shadow 知识目录、宿主 6 表、独立派生索引、RoleContextProvider"]
     QG["@dsh-workbench/quality-gate\nPre-PR 门禁、K3 观测、Reviewer 四层防线"]
     RE["@dsh-workbench/roles-epic\n5 角色预设与 Skill、Epic DAG、Dispatcher、GitWorktreeManager"]
     UI["@dsh-workbench/workbench-ui\nHTTP Adapter 投影、SSE ChangeFeed、Trace 导出、Web UI"]
   end
 
-  EVAL["仓外 A/B 评测工具\n(../.eval-bench/ : run-ab + Codex Judge)"]
+  EVAL["仓外评测工具 ../.eval-bench/\n金标基准、配对 A/B、三阶段需求变更、多代理运行与历史统计"]
 
   CA --> WG
   WG --> QG

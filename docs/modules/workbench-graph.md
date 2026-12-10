@@ -2,6 +2,8 @@
 
 > **包路径**：[packages/workbench-graph/src/](../../packages/workbench-graph/src/)
 >
+> **基线状态**：`main`（`6fbedd1`），本包 129 项单测通过。
+>
 > **阅读方式**：按“要做成什么 → 内部放了什么数据 → 对外提供了什么能力 → 核心流程怎么跑、为什么逼出了这些不变量”的顺序展开。通篇尽量用平实的话把因果讲透，可以直接当模块入门导读看。
 
 ---
@@ -15,22 +17,25 @@
 3. **要在代码改完后知道“哪些旧知识可能过期了”**：用确定性算法算出脏清单，方便 Scribe 或人在合适时机复核，不用每次全仓让大模型重新读一遍。
 4. **要按角色控制“谁能看到多少、谁必须被屏蔽”**：让 Secretary / Advisor / Scribe 拿到紧凑够用的上下文，同时保证代码审查者（Reviewer）看不到未证实的架构假设，免得先入为主漏掉 Bug。
 
-为了做成这 4 件事，`@dsh-workbench/workbench-graph` 采用了 **“`.workbench/` Git 明文真源 + SQLite 本地加速索引与状态共享库”** 的双层设计：
+为了做成这 4 件事，`workbench-graph` 用 `.workbench/` 明文保存知识真源，用 SQLite 加速检索并保存跨包状态。[knowledge-storage.ts](../../packages/workbench-graph/src/knowledge-storage.ts) 根据 `knowledgeMode: auto | repo | shadow | off` 选择存储位置：`auto` 自动选择，`repo` 使用仓内 `.workbench/`，`shadow` 使用仓外 `$DSH_HOME/workbench-shadows/<repoHash>/.workbench`，`off` 关闭知识存储。Shadow 模式沿用同一套明文布局，知识文件与本地索引都留在仓外，Git 工作树保持干净。
 
-- **为什么真源一定要放在 Git 跟踪的 `.workbench/` 明文目录，而不是只放数据库？**
+`graph_maintain` 的 `storage_status` 用于查看当前存储状态。将知识纳入版本管理时，使用 `promote_to_repo`，对应 `migrateKnowledge` / `migrateKnowledgeStorage` 的 `shadow_to_repo` 方向。将知识迁至仓外时，使用 `move_to_shadow`，对应 `repo_to_shadow` 方向。
+
+- **为什么需要随源码协作时选择 `repo` 模式？**
   - **支持分布式协作与未来三方合并**：多人、多机、多分支并行补充模块说明和笔记时，规范化的按键排序 JSON 与“一笔记一文件”的文本布局，让 Git 原生三方合并成为可能；相比之下，二进制 SQLite 文件天然无法做代码级合并。
   - **支撑当前多分支与 Worktree 并发版本管理**：Base 工作区保留随源码进入 Git 的正式 `.workbench/` 明文；多个并发 Worktree 的临时覆盖状态与共享契约按各自 `lineRef` 隔离写入 SQLite 虚拟行（`kind = 'overlay' | 'shared_contract'`，不向磁盘写临时 `.workbench/` 污染主工作区）。
   - **方便 Eval 轨迹与 PR 审阅的呈现与管理**：知识变更和源码变更在同一个 Commit、PR 或 Eval 评测轨迹里并排展示，人或评测器能清楚回溯“Agent 当时依据了什么约束、顺手更新了哪条笔记、为什么做这个改动”，也能直接复用 Git 历史做 diff、归档与回滚。
-- **既然有了 Git 明文，为什么还要 SQLite？**
-  - Git 目录适合当架构与笔记真源和做协作，但不适合高频检索与多包共享事务状态：每次查询都遍历 `.workbench/` 解码与全文匹配延迟太高；同时架构对比快照、Epic 任务图、Pre-PR 门禁流水、静态符号 L2 缓存及 Worktree Overlay 需要持久化事务存储。所以本模块用 SQLite 同时承载**可从 `.workbench/` 重建的知识文件索引/FTS5**与**跨包持久化业务/缓存表**（注意：**仅架构、模块与笔记索引可由 Git 明文重建**，快照、Epic、门禁、Overlay 与共享契约并不在 `.workbench/` 明文中，且独立场景或宿主 `orchestrator.store` 共享库均不可视为可随意删除重造的纯缓存）。
+- **有了明文真源，为什么还要 SQLite？**
+  - 逐文件解码会拖慢高频查询。[derived-index.ts](../../packages/workbench-graph/src/derived-index.ts) 在当前知识根下维护 `.workbench/local/index.sqlite`，这份派生索引可随时删除，再从明文重建。
+  - 宿主 `orchestrator.sqlite` 仍严格保留 6 张逻辑表。快照、Epic、门禁、Overlay 与共享契约另有持久化状态，仅凭 `.workbench/` 明文无法恢复共享库。
 
 ---
 
 ## 2. 内部维护了什么数据结构
 
-`workbench-graph` 内部管理的数据分成三层：**磁盘上的明文真源**、**SQLite 里的 6 张共享表**、**进程内存里的运行时状态**。
+`workbench-graph` 内部管理的数据分成三层：**磁盘上的明文真源**、**SQLite 存储**（6 张共享表与独立的本地派生索引）、**进程内存里的运行时状态**。
 
-### 2.1 磁盘真源层（`.workbench/`，随 Git 提交）
+### 2.1 磁盘真源层（`.workbench/`，仓内与 Shadow 共用布局）
 
 1. **总览清单 `.workbench/architecture.json`**（定义于 [codec.ts](../../packages/workbench-graph/src/codec.ts#L38) 的 `ArchitectureFileV1`）：
    ```ts

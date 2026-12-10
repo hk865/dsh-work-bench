@@ -1,6 +1,8 @@
 # `dsh-workbench` 架构设计与上游契约对齐
 
-> **基线状态**：基于 `main`（`f21f9fe`：M1–M5、Tracks 1–4、UI Polish / D10 分层布局、Phase 5A P0-1~P0-4、DSH `0.2.3-alpha.4` 升级及「单一拓扑知识实体 + 4 类按需视图 + 读侧维护信号与权限封洞」升级加固）；SQLite `schema v3` 严格 **6** 张逻辑表（`5` 张普通业务表 + `1` 张 FTS5 虚表，不含 FTS5 内部影子表）。
+> **基线状态**：基于 `main`（`6fbedd1`）。宿主 `orchestrator.sqlite` 的 `schema v3` 严格保留 **6** 张逻辑表（5 张普通业务表 + 1 张 FTS5 虚表，不计 FTS5 内部影子表）。派生索引单独存放在 `.workbench/local/index.sqlite`，可删除并从真源重建，无需扩充宿主表结构。
+>
+> **知识存储**：`knowledgeMode: auto | repo | shadow | off` 控制知识真源的位置或关闭知识存储。`repo` 将明文放在仓内 `.workbench/`，`shadow` 使用仓外 `$DSH_HOME/workbench-shadows/<repoHash>/.workbench`，知识文件和派生索引都不进入 Git 工作树。`graph_maintain` 的 `storage_status` 查询存储状态。`promote_to_repo` 和 `move_to_shadow` 分别对应 `migrateKnowledge` / `migrateKnowledgeStorage` 的 `shadow_to_repo` 和 `repo_to_shadow` 方向。
 >
 > **定位**：本文是整个项目的**唯一架构与技术细节白皮书**——统一沉淀 DSH/Superagent 宿主接入契约、SQLite 6 表 DDL 唯一真源，以及底层**核心工程巧思与技术选型**（双图跨包联动状态机见 [ARCH-AND-TASK-GRAPH-DESIGN.md](ARCH-AND-TASK-GRAPH-DESIGN.md)，单包心智逻辑导读见 `docs/modules/*.md`，后续特性演进见 [ROADMAP-NEXT-FEATURES.md](ROADMAP-NEXT-FEATURES.md)）。引用自 `../refs/{deepseek-harness,dsh-superagent-prototype,coding-platform}` 的宿主接口均经过源码实查。
 
