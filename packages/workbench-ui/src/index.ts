@@ -20,6 +20,7 @@ import {
   resolveDefaultPublicDir,
   type WorkbenchHttpRuntime,
 } from './routes.js';
+import type { ChangeKind } from './contracts/host-http.js';
 import { DEFAULT_MAX_BODY_BYTES, type PeerScopeVerifier } from './security.js';
 import { WorkbenchChangeFeed } from './sse.js';
 
@@ -72,11 +73,19 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
   const publicDir = config.publicDir || resolveDefaultPublicDir();
   const token = randomBytes(24).toString('hex');
   const changeFeed = new WorkbenchChangeFeed();
+  const unsubs: Array<() => void> = [];
 
-  const codeAnalysis = ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined;
-  const workbenchGraph = ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined;
-  const rolesEpic = ctxLike.get?.('rolesEpic') as RolesEpicService | undefined;
-  const qualityGate = ctxLike.get?.('qualityGate') as QualityGateService | undefined;
+  // 插件销毁时经由 Cordis ctx.effect 释放路由绑定、SSE 流与事件监听
+  ctx.effect(() => () => {
+    for (const u of unsubs) {
+      try {
+        u();
+      } catch {
+        // 忽略清理异常。
+      }
+    }
+    changeFeed.closeAll();
+  });
 
   const adapter = new WorkbenchHostAdapter({
     resolveStorageRoot: (root) => {
@@ -87,10 +96,10 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
       return targetRoot === undefined ? root : targetRoot;
     },
     workspaces: [{ projectId: 'default', workspaceId: 'main', root: defaultRoot }],
-    codeAnalysis,
-    workbenchGraph,
-    rolesEpic,
-    qualityGate,
+    resolveCodeAnalysis: () => ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
+    resolveWorkbenchGraph: () => ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined,
+    resolveRolesEpic: () => ctxLike.get?.('rolesEpic') as RolesEpicService | undefined,
+    resolveQualityGate: () => ctxLike.get?.('qualityGate') as QualityGateService | undefined,
     archivedSessionsSource: createDshArchivedSessionsSource({
       hostSessions: ctxLike.get?.('sessions'),
       dshHome: process.env['DSH_HOME'],
@@ -100,26 +109,49 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
   });
 
   // 订阅 M3 Epic 生命周期事件以实时驱动前端 SSE 刷新，并在节点派发时迁移早到的 session 步骤
-  const unsubs: Array<() => void> = [];
-  if (rolesEpic?.onEpicEvent) {
-    unsubs.push(
-      rolesEpic.onEpicEvent((evt) => {
-        const wsList = adapter.handleBootstrap(false).workspaces;
-        const epicRepo = rolesEpic.getEpic(evt.epicId)?.repoKey;
-        const matchedWs = wsList.find((w) => epicRepo && w.root === epicRepo) ?? wsList[0];
-        if (evt.type === 'node_dispatched' && evt.run.sessionId) {
-          const epic = rolesEpic.getEpic(evt.epicId);
-          const nodeWs = epic?.nodes.find((n) => n.id === evt.nodeId)?.workspaceRoot;
-          adapter.bindSessionRun(
-            evt.run.sessionId,
-            evt.run.runId,
-            nodeWs ?? matchedWs?.root ?? defaultRoot,
-          );
-        }
-        const projectId = matchedWs?.scope.projectId ?? 'default';
-        changeFeed.publish(projectId, ['goals', 'tasks', 'executions']);
-      }),
-    );
+  const publishForWorkspaces = (kinds: readonly ChangeKind[]): void => {
+    const workspaces = adapter.handleBootstrap(false).workspaces;
+    for (const projectId of new Set(workspaces.map((ws) => ws.scope.projectId))) {
+      changeFeed.publish(projectId, kinds);
+    }
+  };
+
+  let boundRolesEpic: RolesEpicService | null = null;
+  let offEpicEvent: (() => void) | undefined;
+  const subscribeRolesEpic = (svc: RolesEpicService | undefined, refresh = true): void => {
+    if (boundRolesEpic === (svc ?? null)) return;
+    offEpicEvent?.();
+    offEpicEvent = undefined;
+    boundRolesEpic = svc ?? null;
+    if (!svc) return;
+
+    offEpicEvent = svc.onEpicEvent?.((evt) => {
+      const wsList = adapter.handleBootstrap(false).workspaces;
+      const epic = svc.getEpic(evt.epicId);
+      const matchedWs = wsList.find((w) => w.root === epic?.repoKey || w.scope.projectId === epic?.repoKey) ?? wsList[0];
+      if (evt.type === 'node_dispatched' && evt.run.sessionId) {
+        const nodeWs = epic?.nodes.find((n) => n.id === evt.nodeId)?.workspaceRoot;
+        adapter.bindSessionRun(evt.run.sessionId, evt.run.runId, nodeWs ?? matchedWs?.root ?? defaultRoot);
+      }
+      changeFeed.publish(matchedWs?.scope.projectId ?? 'default', ['goals', 'tasks', 'executions']);
+    });
+    if (refresh) publishForWorkspaces(['goals', 'tasks', 'executions']);
+  };
+
+  subscribeRolesEpic(ctxLike.get?.('rolesEpic') as RolesEpicService | undefined, false);
+  unsubs.push(() => subscribeRolesEpic(undefined));
+  if (typeof ctxLike.inject === 'function') {
+    ctxLike.inject(['rolesEpic'], (childCtx) => {
+      const svc = childCtx.get('rolesEpic') as RolesEpicService | undefined;
+      subscribeRolesEpic(svc);
+      return () => {
+        if (boundRolesEpic === svc) subscribeRolesEpic(undefined);
+      };
+    });
+    ctxLike.inject(['workbenchGraph'], () => {
+      publishForWorkspaces(['architecture', 'other']);
+      return () => publishForWorkspaces(['architecture', 'other']);
+    });
   }
 
   // M5-A: 订阅运行期 tools/result，实时记录执行步骤进 RunStepStore（优先读取 DSH callId，并用单调计数器兜底）。
@@ -380,18 +412,6 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
       mountWebServer(childGet?.('webServer') as WebServerLike | undefined);
     });
   }
-
-  // 插件销毁时经由 Cordis ctx.effect 释放路由绑定、SSE 流与事件监听
-  ctx.effect(() => () => {
-    for (const u of unsubs) {
-      try {
-        u();
-      } catch {
-        // 忽略清理异常。
-      }
-    }
-    changeFeed.closeAll();
-  });
 }
 
 export * from './adapter-helpers.js';

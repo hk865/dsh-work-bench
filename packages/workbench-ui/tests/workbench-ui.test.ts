@@ -8,6 +8,7 @@
  */
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, type RequestListener } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -1660,5 +1661,91 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     }>('lines/archived', { page: { limit: 1, cursor: 'invalid-offset' } });
     expect(invalidCursorPage.value?.rows.map((r) => r.key.sessionId)).toEqual(['sess-arch-latest']);
     expect(invalidCursorPage.value?.nextCursor).toBe('1');
+  });
+
+  it('serves live goals, worklines and architecture after Cordis providers start or reload', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'workbench-ui-lifecycle-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    await writeFile(path.join(root, 'index.html'), PLATFORM_TOKEN_PLACEHOLDER);
+
+    const server = createServer();
+    const cordis = new Context();
+    cordis.provide('webServer', {
+      register: ({ handler }: { handler: RequestListener }) => {
+        server.on('request', handler);
+        return () => { server.off('request', handler); };
+      },
+    });
+    const publish = vi.spyOn(workbenchUiPlugin.WorkbenchChangeFeed.prototype, 'publish');
+    cleanups.push(async () => { publish.mockRestore(); });
+    const ui = await cordis.plugin(workbenchUiPlugin, {
+      defaultWorkspaceRoot: root, publicDir: root, persistUiState: false,
+    });
+    cleanups.push(async () => { await ui.dispose(); });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve, reject) => {
+      server.close((err) => err ? reject(err) : resolve());
+      server.closeAllConnections();
+    }));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP port');
+    const origin = `http://127.0.0.1:${address.port}`;
+    const entry = await fetch(`${origin}/workbench/`);
+    expect(entry.status).toBe(200);
+    const token = await entry.text();
+    const post = async (route: string, status = 200) => {
+      const response = await fetch(`${origin}${CORE_API_PREFIX}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [PLATFORM_TOKEN_HEADER]: token },
+        body: JSON.stringify({ scope: { projectId: 'default', workspaceId: 'main' }, input: {} }),
+      });
+      expect(response.status).toBe(status);
+      return response.json();
+    };
+
+    expect(await post('goals/list')).toMatchObject({ value: { goals: [] } });
+    await post('architecture/read', 404);
+
+    for (const id of ['late', 'reloaded']) {
+      publish.mockClear();
+      const sessionId = `session-${id}`;
+      const at = '2026-12-01T00:00:00.000Z';
+      const epic = {
+        id, title: id, repoKey: root, status: 'active', createdAt: at, updatedAt: at,
+        nodes: [{ id: 'task', title: 'Running task', status: 'active', assigneeRole: 'worker', sessionId }],
+      };
+      const off = vi.fn();
+      const onEpicEvent = vi.fn(() => off);
+      const removeRoles = cordis.provide('rolesEpic', {
+        listEpics: (key: string) => key === root ? [epic] : [],
+        getEpic: (key: string) => key === epic.id ? epic : undefined,
+        onEpicEvent,
+      });
+      const removeGraph = cordis.provide('workbenchGraph', {
+        loadArchitecture: async () => ({
+          status: 'ready',
+          adopted: { modules: [{ id, paths: ['src/'] }], dependencies: [], containment: [], requireDag: true },
+        }),
+      });
+      try {
+        await vi.waitFor(() => {
+          expect(onEpicEvent).toHaveBeenCalledTimes(1);
+          expect(publish).toHaveBeenCalledWith('default', ['goals', 'tasks', 'executions']);
+          expect(publish).toHaveBeenCalledWith('default', ['architecture', 'other']);
+        });
+        expect(await post('goals/list')).toMatchObject({ status: 'ready', value: { goals: [{ ref: { goalId: id } }] } });
+        const lines = await post('lines/list');
+        expect(lines.value.rows).toContainEqual(expect.objectContaining({
+          key: { projectId: 'default', sessionId }, status: expect.objectContaining({ bucket: 'working' }),
+        }));
+        expect(await post('architecture/read')).toMatchObject({
+          status: 'ready', value: { catalog: { catalog: { modules: [{ ref: { moduleId: id } }] } } },
+        });
+      } finally {
+        await removeRoles();
+        await removeGraph();
+      }
+      expect(off).toHaveBeenCalledTimes(1);
+    }
   });
 });

@@ -58,6 +58,10 @@ export interface WorkbenchHostAdapterOptions {
   workbenchGraph?: WorkbenchGraphService;
   rolesEpic?: RolesEpicService;
   qualityGate?: QualityGateService;
+  resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
+  resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
+  resolveRolesEpic?: () => RolesEpicService | undefined;
+  resolveQualityGate?: () => QualityGateService | undefined;
   archivedSessionsSource?: ArchivedSessionsSource;
   changeFeed?: WorkbenchChangeFeed;
   /** 是否把临时会话/通知游标缓存在 `.workbench/local/ui-state.json`（默认 false，测试全内存）。 */
@@ -71,10 +75,12 @@ export class WorkbenchHostAdapter {
   private readonly workspaces: WorkspaceRegistration[] = [];
   private readonly workspaceByKey = new Map<string, WorkspaceRegistration>();
   private readonly fileGraphCache = new Map<string, CachedFileGraph>();
-  private readonly catalogCache = new Map<string, { value: LoadedArchitectureCatalog | null; at: number }>();
-  private readonly catalogInFlight = new Map<string, Promise<LoadedArchitectureCatalog | null>>();
-  private readonly lintCache = new Map<string, { value: KnowledgeDriftReport | null; at: number }>();
-  private readonly lintInFlight = new Map<string, Promise<KnowledgeDriftReport | null>>();
+  private fileGraphOwner?: CodeAnalysisService;
+  private catalogOwner?: WorkbenchGraphService;
+  private catalogCache = new Map<string, { value: LoadedArchitectureCatalog | null; at: number }>();
+  private catalogInFlight = new Map<string, Promise<LoadedArchitectureCatalog | null>>();
+  private lintCache = new Map<string, { value: KnowledgeDriftReport | null; at: number }>();
+  private lintInFlight = new Map<string, Promise<KnowledgeDriftReport | null>>();
   private readonly requestThreads: UiRequestThread[] = [];
   private readonly answeredCards = new Map<string, { optionId: string; text: string; respondedAt: string }>();
   private readonly seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>> = {};
@@ -93,10 +99,29 @@ export class WorkbenchHostAdapter {
     resourceCaps: { memoryMaxMiB: null, tasksMax: null },
   };
 
-  private readonly codeAnalysis?: CodeAnalysisService;
-  private readonly workbenchGraph?: WorkbenchGraphService;
-  private readonly rolesEpic?: RolesEpicService;
-  private readonly qualityGate?: QualityGateService;
+  private readonly serviceResolvers: Pick<WorkbenchHostAdapterOptions,
+    'resolveCodeAnalysis' | 'resolveWorkbenchGraph' | 'resolveRolesEpic' | 'resolveQualityGate'>;
+  private readonly directCodeAnalysis?: CodeAnalysisService;
+  private readonly directWorkbenchGraph?: WorkbenchGraphService;
+  private readonly directRolesEpic?: RolesEpicService;
+  private readonly directQualityGate?: QualityGateService;
+
+  private get codeAnalysis(): CodeAnalysisService | undefined {
+    return this.serviceResolvers.resolveCodeAnalysis?.() ?? this.directCodeAnalysis;
+  }
+
+  private get workbenchGraph(): WorkbenchGraphService | undefined {
+    return this.serviceResolvers.resolveWorkbenchGraph?.() ?? this.directWorkbenchGraph;
+  }
+
+  private get rolesEpic(): RolesEpicService | undefined {
+    return this.serviceResolvers.resolveRolesEpic?.() ?? this.directRolesEpic;
+  }
+
+  private get qualityGate(): QualityGateService | undefined {
+    return this.serviceResolvers.resolveQualityGate?.() ?? this.directQualityGate;
+  }
+
   private readonly archivedSessionsSource?: ArchivedSessionsSource;
   private readonly changeFeed?: WorkbenchChangeFeed;
   private readonly persistUiState: boolean;
@@ -104,17 +129,18 @@ export class WorkbenchHostAdapter {
   private readonly reviewSnapshotSecret = randomBytes(32);
 
   constructor(options: WorkbenchHostAdapterOptions = {}) {
-    this.codeAnalysis = options.codeAnalysis;
-    this.workbenchGraph = options.workbenchGraph;
-    this.rolesEpic = options.rolesEpic;
-    this.qualityGate = options.qualityGate;
+    this.serviceResolvers = options;
+    this.directCodeAnalysis = options.codeAnalysis;
+    this.directWorkbenchGraph = options.workbenchGraph;
+    this.directRolesEpic = options.rolesEpic;
+    this.directQualityGate = options.qualityGate;
     this.archivedSessionsSource = options.archivedSessionsSource;
     this.changeFeed = options.changeFeed;
     this.persistUiState = options.persistUiState === true;
     this.runStepStore = new RunStepStore({
       persistUiState: this.persistUiState,
       resolveStorageRoot: options.resolveStorageRoot,
-      rolesEpic: this.rolesEpic,
+      resolveRolesEpic: () => this.rolesEpic,
       emitChange: (projectId, kinds) => this.emitChange(projectId, kinds),
     });
 
@@ -247,16 +273,21 @@ export class WorkbenchHostAdapter {
 
   /** 惰性捕获并缓存工作区文件依赖图（自动解包 FileGraphResult）。 */
   private async getOrCaptureFileGraph(ws: WorkspaceRegistration): Promise<CachedFileGraph | null> {
+    const codeAnalysis = this.codeAnalysis;
+    if (this.fileGraphOwner !== codeAnalysis) {
+      this.fileGraphCache.clear();
+      this.fileGraphOwner = codeAnalysis;
+    }
+    if (!codeAnalysis) return null;
     const cached = this.fileGraphCache.get(ws.root);
     if (cached) {
       this.fileGraphCache.delete(ws.root);
       this.fileGraphCache.set(ws.root, cached);
       return cached;
     }
-    if (!this.codeAnalysis) return null;
     try {
-      const res = await this.codeAnalysis.captureFileGraph(ws.root);
-      if (res.status !== 'ready') return null;
+      const res = await codeAnalysis.captureFileGraph(ws.root);
+      if (res.status !== 'ready' || this.codeAnalysis !== codeAnalysis) return null;
       const entry: CachedFileGraph = { graph: res.value, capturedAt: new Date().toISOString() };
       if (this.fileGraphCache.size >= WorkbenchHostAdapter.MAX_UI_FILE_GRAPH_ENTRIES) {
         const oldest = this.fileGraphCache.keys().next().value;
@@ -298,9 +329,22 @@ export class WorkbenchHostAdapter {
     return job;
   }
 
+  private graphForCachedRead(): WorkbenchGraphService | undefined {
+    const graph = this.workbenchGraph;
+    if (this.catalogOwner !== graph) {
+      this.catalogOwner = graph;
+      // Reads already in flight retain their old maps until they settle.
+      this.catalogCache = new Map();
+      this.catalogInFlight = new Map();
+      this.lintCache = new Map();
+      this.lintInFlight = new Map();
+    }
+    return graph;
+  }
+
   /** 读取或返回安全的架构目录结果（含短期缓存与并发去重）。 */
   private async loadCatalogSafe(ws: WorkspaceRegistration): Promise<LoadedArchitectureCatalog | null> {
-    const graphSvc = this.workbenchGraph;
+    const graphSvc = this.graphForCachedRead();
     if (!graphSvc) return null;
     return this.cachedReadSafe(ws.root, this.catalogCache, this.catalogInFlight, () =>
       graphSvc.loadArchitecture(ws.root),
@@ -309,7 +353,7 @@ export class WorkbenchHostAdapter {
 
   /** 执行确定性知识库体检（含短期缓存与并发去重）。 */
   private async lintSafe(ws: WorkspaceRegistration): Promise<KnowledgeDriftReport | null> {
-    const graphSvc = this.workbenchGraph;
+    const graphSvc = this.graphForCachedRead();
     if (!graphSvc) return null;
     return this.cachedReadSafe(ws.root, this.lintCache, this.lintInFlight, () =>
       graphSvc.lintKnowledge(ws.root),
@@ -427,12 +471,13 @@ export class WorkbenchHostAdapter {
 
 
   private asRouteContext(): AdapterRouteContext {
+    const adapter = this;
     return {
       workspaces: this.workspaces,
       workspaceByKey: this.workspaceByKey,
       fileGraphCache: this.fileGraphCache,
-      catalogCache: this.catalogCache,
-      lintCache: this.lintCache,
+      get catalogCache() { return adapter.catalogCache; },
+      get lintCache() { return adapter.lintCache; },
       requestThreads: this.requestThreads,
       answeredCards: this.answeredCards,
       seenThrough: this.seenThrough,
@@ -444,10 +489,10 @@ export class WorkbenchHostAdapter {
       roleLimits: this.roleLimits,
       rules: this.rules,
       settingsState: this.settingsState,
-      codeAnalysis: this.codeAnalysis,
-      workbenchGraph: this.workbenchGraph,
-      rolesEpic: this.rolesEpic,
-      qualityGate: this.qualityGate,
+      get codeAnalysis() { return adapter.codeAnalysis; },
+      get workbenchGraph() { return adapter.workbenchGraph; },
+      get rolesEpic() { return adapter.rolesEpic; },
+      get qualityGate() { return adapter.qualityGate; },
       archivedSessionsSource: this.archivedSessionsSource,
       runStepStore: this.runStepStore,
       findWorkspace: (scope) => this.findWorkspace(scope),

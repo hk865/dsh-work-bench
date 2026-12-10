@@ -173,9 +173,14 @@ export class RunStepStore {
       persistUiState?: boolean;
       resolveStorageRoot?: (workspaceRoot: string) => string | null;
       rolesEpic?: RolesEpicService;
+      resolveRolesEpic?: () => RolesEpicService | undefined;
       emitChange?: (projectId: string, kinds: readonly ChangeKind[]) => void;
     } = {},
   ) {}
+
+  private getRolesEpic(): RolesEpicService | undefined {
+    return this.deps.resolveRolesEpic?.() ?? this.deps.rolesEpic;
+  }
 
   private resolveStorageRoot(workspaceRoot: string): string | null {
     try {
@@ -307,8 +312,8 @@ export class RunStepStore {
     const resolvedRunId =
       input.runId
       || (input.sessionId ? this.runIdBySession.get(scopedKey(wsRoot, input.sessionId)) : undefined)
-      || (input.sessionId && this.deps.rolesEpic
-        ? this.deps.rolesEpic.findNodeBySession(input.sessionId)?.node.attempts?.at(-1)?.runId
+      || (input.sessionId
+        ? this.getRolesEpic()?.findNodeBySession(input.sessionId)?.node.attempts?.at(-1)?.runId
         : undefined)
       || (input.sessionId ? `session:${input.sessionId}` : undefined);
     if (!resolvedRunId) return null;
