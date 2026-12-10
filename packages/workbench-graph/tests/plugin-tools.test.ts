@@ -36,7 +36,7 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
 
     ctx = new Context();
     forkCode = await ctx.plugin(codeAnalysisPlugin, {});
-    forkGraph = await ctx.plugin(workbenchGraphPlugin, { dbPath: ':memory:' });
+    forkGraph = await ctx.plugin(workbenchGraphPlugin, { dbPath: ':memory:', knowledgeMode: 'repo' });
   });
 
   afterEach(async () => {

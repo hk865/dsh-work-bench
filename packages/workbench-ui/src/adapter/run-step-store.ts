@@ -170,11 +170,21 @@ export class RunStepStore {
 
   constructor(
     private readonly deps: {
-      persistUiState: boolean;
+      persistUiState?: boolean;
+      resolveStorageRoot?: (workspaceRoot: string) => string | null;
       rolesEpic?: RolesEpicService;
-      emitChange: (projectId: string, kinds: readonly ChangeKind[]) => void;
-    },
+      emitChange?: (projectId: string, kinds: readonly ChangeKind[]) => void;
+    } = {},
   ) {}
+
+  private resolveStorageRoot(workspaceRoot: string): string | null {
+    try {
+      return this.deps.resolveStorageRoot ? this.deps.resolveStorageRoot(workspaceRoot) : workspaceRoot;
+    } catch {
+      // Disk persistence is best-effort. Keep the in-memory entry if storage is unavailable.
+      return null;
+    }
+  }
 
   /** 将 sessionId 与正式 runId 绑定，并迁移此前落入 `session:<sessionId>` 临时桶的步骤与磁盘文件。 */
   bindSessionRun(sessionId: string, runId: string, workspaceRoot?: string): void {
@@ -208,11 +218,12 @@ export class RunStepStore {
     this.runSteps.set(scopedKey(workspaceRoot, runId), migrated);
     this.runSteps.delete(scopedKey(workspaceRoot, provisionalId));
 
-    if (this.deps.persistUiState && workspaceRoot) {
-      const migratedToDisk = this.rewriteRunFile(workspaceRoot, runId, mergedSteps);
+    const targetRoot = this.deps.persistUiState && workspaceRoot ? this.resolveStorageRoot(workspaceRoot) : null;
+    if (targetRoot !== null) {
+      const migratedToDisk = this.rewriteRunFile(targetRoot, runId, mergedSteps);
       const oldName = safeRunStepFilename(provisionalId);
       if (migratedToDisk && oldName) {
-        withPinnedRunStepsDir(workspaceRoot, { create: false }, (pinnedDir) => {
+        withPinnedRunStepsDir(targetRoot, { create: false }, (pinnedDir) => {
           const oldPath = path.join(pinnedDir, oldName);
           if (!isSymlinkIfExistsSync(oldPath)) {
             try {
@@ -338,15 +349,16 @@ export class RunStepStore {
     const live = input.live !== undefined ? input.live : activeBucket.summary.live;
     activeBucket.summary = recomputeSummary(activeBucket.steps, live);
 
-    if (this.deps.persistUiState && wsRoot) {
+    const targetRoot = this.deps.persistUiState && wsRoot ? this.resolveStorageRoot(wsRoot) : null;
+    if (targetRoot !== null) {
       if (trimmed) {
-        this.rewriteRunFile(wsRoot, resolvedRunId, activeBucket.steps);
+        this.rewriteRunFile(targetRoot, resolvedRunId, activeBucket.steps);
       } else {
-        this.appendRunStepFile(wsRoot, resolvedRunId, step);
+        this.appendRunStepFile(targetRoot, resolvedRunId, step);
       }
     }
 
-    this.deps.emitChange(input.projectId ?? 'default', ['executions']);
+    this.deps.emitChange?.(input.projectId ?? 'default', ['executions']);
     return step;
   }
 
@@ -370,7 +382,9 @@ export class RunStepStore {
     }
     const fileName = safeRunStepFilename(runId);
     if (!fileName) return null;
-    const raw = withPinnedRunStepsDir(workspaceRoot, { create: false }, (pinnedDir) => {
+    const targetRoot = this.resolveStorageRoot(workspaceRoot);
+    if (targetRoot === null) return null;
+    const raw = withPinnedRunStepsDir(targetRoot, { create: false }, (pinnedDir) => {
       const targetPath = path.join(pinnedDir, fileName);
       if (isSymlinkIfExistsSync(targetPath)) return null;
       const fd = openSync(targetPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);

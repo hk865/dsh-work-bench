@@ -119,6 +119,12 @@ const {
 } = helpers;
 
 
+async function requireNoteWriteRoot(host: GraphServiceHost, realRoot: string): Promise<string> {
+  const knowledgeBaseRoot = await host.resolveKnowledgeBaseRoot(realRoot, { createShadow: true });
+  if (knowledgeBaseRoot === null) throw new Error('Cannot write notes while knowledgeMode is off');
+  return knowledgeBaseRoot;
+}
+
 function deriveBucketForAnchor(anchor: NoteAnchorV1): string {
   if (anchor.kind === 'module' || anchor.kind === 'interface') {
     return slugify(anchor.moduleId);
@@ -156,11 +162,11 @@ function matchesDbRowIdentity(
  * 若原有 SHA 变化或新建路径意外出现外部文件，立即中止并标脏防覆盖。
  */
 async function verifyDiskUnchangedBeforeReplace(
-  realRoot: string,
+  knowledgeBaseRoot: string,
   relPath: string,
   expectedPrevSha: string | null,
 ): Promise<'ok' | 'changed'> {
-  const boundary = await PathBoundary.create(realRoot, {
+  const boundary = await PathBoundary.create(knowledgeBaseRoot, {
     deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
     maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
   });
@@ -184,6 +190,7 @@ async function verifyDiskUnchangedBeforeReplace(
 async function safeConditionalDiskRollback(
   host: GraphServiceHost,
   realRoot: string,
+  knowledgeBaseRoot: string,
   repoKey: string,
   lineRef: string,
   relPath: string,
@@ -208,7 +215,7 @@ async function safeConditionalDiskRollback(
     const curRow = selectRowStmt.get(repoKey, lineRef, relPath) as
       | { doc_id: number | bigint; write_rev: number; blob_sha: string }
       | undefined;
-    const boundary = await PathBoundary.create(realRoot, {
+    const boundary = await PathBoundary.create(knowledgeBaseRoot, {
       deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
       maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
     });
@@ -244,9 +251,9 @@ async function safeConditionalDiskRollback(
         return !matchesDbRowIdentity(rowBeforeWrite, prevDbIdentity) ? 'reconcile_conflict' : 'skipped';
       }
       if (prevDiskBytes !== null) {
-        await writeFileAtomicUnderRoot(realRoot, relPath, prevDiskBytes);
+        await writeFileAtomicUnderRoot(knowledgeBaseRoot, relPath, prevDiskBytes);
       } else {
-        await unlink(resolve(realRoot, relPath));
+        await unlink(resolve(knowledgeBaseRoot, relPath));
       }
       // 落盘回滚后立即复核完整行标识与锁租约，捕获写入瞬间的并发对账冲突。
       const curRowAfter = selectRowStmt.get(repoKey, lineRef, relPath) as
@@ -330,7 +337,9 @@ async function validateSupersedesChainOnDisk(
   if (supersedes === noteId) {
     return `note "${noteId}" cannot supersede itself`;
   }
-  const boundary = await PathBoundary.create(realRoot, {
+  const knowledgeBaseRoot = await host.resolveKnowledgeBaseRoot(realRoot, { createShadow: false });
+  if (knowledgeBaseRoot === null) return `supersedes target note "${supersedes}" does not exist`;
+  const boundary = await PathBoundary.create(knowledgeBaseRoot, {
     deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
     maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
   });
@@ -492,6 +501,7 @@ export async function runRecordNote(
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? host.defaultLineRef;
 
+    const knowledgeBaseRoot = await requireNoteWriteRoot(host, realRoot);
     const noteId =
       input.noteId
       ?? `${slugify(input.topic)}-${createHash('sha1').update(`${formatAnchorString(anchor)}\0${input.topic}\0${Date.now()}`).digest('hex').slice(0, 8)}`;
@@ -533,7 +543,7 @@ export async function runRecordNote(
       let prevDiskBytes: Uint8Array | null = null;
       let prevDiskSha: string | null = null;
       if (loc.status === 'found' && loc.diskExists) {
-        const boundary = await PathBoundary.create(realRoot, {
+        const boundary = await PathBoundary.create(knowledgeBaseRoot, {
           deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
           maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
         });
@@ -814,7 +824,7 @@ export async function runRecordNote(
           reason: `note lock lease lost before writing "${relPath}"`,
         };
       }
-      if ((await verifyDiskUnchangedBeforeReplace(realRoot, relPath, prevDiskSha)) !== 'ok') {
+      if ((await verifyDiskUnchangedBeforeReplace(knowledgeBaseRoot, relPath, prevDiskSha)) !== 'ok') {
         host.scheduler.markDirtyForObservation(realRoot, repoKey, lineRef, `external-disk-race:${relPath}`);
         return {
           status: 'conflict',
@@ -824,7 +834,7 @@ export async function runRecordNote(
         };
       }
 
-      await writeFileAtomicUnderRoot(realRoot, relPath, bytes);
+      await writeFileAtomicUnderRoot(knowledgeBaseRoot, relPath, bytes);
 
       let committedWriteRev = 1;
       try {
@@ -863,6 +873,7 @@ export async function runRecordNote(
         const rollbackOutcome = await safeConditionalDiskRollback(
           host,
           realRoot,
+          knowledgeBaseRoot,
           repoKey,
           lineRef,
           relPath,
@@ -943,6 +954,7 @@ export async function runVerifyNote(
     const repoKey = repoKeyFor(realRoot);
     const lineRef = opts.lineRef ?? host.defaultLineRef;
 
+    const knowledgeBaseRoot = await requireNoteWriteRoot(host, realRoot);
     const executeLockedVerify = async (
       lease: { isValid: () => boolean },
       hasScopeLock: boolean,
@@ -967,7 +979,7 @@ export async function runVerifyNote(
         };
       }
 
-      const boundary = await PathBoundary.create(realRoot, {
+      const boundary = await PathBoundary.create(knowledgeBaseRoot, {
         deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
         maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
       });
@@ -1101,7 +1113,7 @@ export async function runVerifyNote(
             blobSha: loc.row.blob_sha,
           }
         : null;
-      if ((await verifyDiskUnchangedBeforeReplace(realRoot, loc.path, diskSha)) !== 'ok') {
+      if ((await verifyDiskUnchangedBeforeReplace(knowledgeBaseRoot, loc.path, diskSha)) !== 'ok') {
         host.scheduler.markDirtyForObservation(realRoot, repoKey, lineRef, `external-disk-race:${loc.path}`);
         return {
           status: 'conflict',
@@ -1110,7 +1122,7 @@ export async function runVerifyNote(
           reason: `external disk modification detected on "${loc.path}" before verifying`,
         };
       }
-      await writeFileAtomicUnderRoot(realRoot, loc.path, nextBytes);
+      await writeFileAtomicUnderRoot(knowledgeBaseRoot, loc.path, nextBytes);
 
       let committedWriteRev = 1;
       try {
@@ -1149,6 +1161,7 @@ export async function runVerifyNote(
         const rollbackOutcome = await safeConditionalDiskRollback(
           host,
           realRoot,
+          knowledgeBaseRoot,
           repoKey,
           lineRef,
           loc.path,
@@ -1212,6 +1225,7 @@ export async function runArchiveNote(
     const lineRef = opts.lineRef ?? host.defaultLineRef;
 
     // 与 recordNote/verifyNote 共用全局 scope:__supersedes_root__ -> note:<noteId> 规范锁序，并拦截仍被 supersedes 引用的目标归档。
+    const knowledgeBaseRoot = await requireNoteWriteRoot(host, realRoot);
     return withScopedNoteLock(host, realRoot, trimmedId, true, async lease => {
       const loc = await host.resolveUniqueNoteLocation(realRoot, repoKey, lineRef, trimmedId);
       if (loc.status === 'not_found') {
@@ -1286,7 +1300,7 @@ export async function runArchiveNote(
       }
 
       if (loc.row && loc.diskExists) {
-        const boundary = await PathBoundary.create(realRoot, {
+        const boundary = await PathBoundary.create(knowledgeBaseRoot, {
           deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
           maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
         });
@@ -1368,7 +1382,7 @@ export async function runArchiveNote(
         };
       }
 
-      const { target } = await resolveContainment(realRoot, loc.path);
+      const { target } = await resolveContainment(knowledgeBaseRoot, loc.path);
       try {
         await unlink(target);
       } catch (error) {

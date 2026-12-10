@@ -504,13 +504,16 @@ export function createScribeMaintenanceTools(
   const graphMaintain: DshToolDefinition = {
     name: 'graph_maintain',
     description:
-      'Perform schema-validated Scribe maintenance inside .workbench/ (upsert_architecture, upsert_module, verify_note, archive_note, deepen_architecture).',
+      'Maintain workbench knowledge, inspect its storage, promote shadow knowledge to the repository, or move repository knowledge to shadow storage.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['upsert_architecture', 'upsert_module', 'verify_note', 'archive_note', 'deepen_architecture'],
+          enum: [
+            'upsert_architecture', 'upsert_module', 'verify_note', 'archive_note', 'deepen_architecture',
+            'storage_status', 'promote_to_repo', 'move_to_shadow',
+          ],
         },
         payload_json: {
           type: 'string',
@@ -541,6 +544,16 @@ export function createScribeMaintenanceTools(
       const root = resolveWorkspaceRoot(exec);
       const lineRef = options.resolveLineRef?.(exec);
       const action = args['action'];
+      if (action === 'storage_status') {
+        return { ...service.getKnowledgeStorageStatus(root) };
+      }
+      if (action === 'promote_to_repo') {
+        return { ...await service.migrateKnowledge(root, 'shadow_to_repo') };
+      }
+      if (action === 'move_to_shadow') {
+        return { ...await service.migrateKnowledge(root, 'repo_to_shadow', { removeSource: true }) };
+      }
+
       const expectedWriteRev =
         typeof args['expected_write_rev'] === 'number' && Number.isSafeInteger(args['expected_write_rev'])
           ? args['expected_write_rev']

@@ -194,7 +194,10 @@ export async function runWriteArchitecture(
     opts: { lineRef?: string } = {},
   ): Promise<{ path: string; blobSha: string }> {
     const bytes = encodeArchitectureFile(arch);
-    const { realRoot } = await writeFileAtomicUnderRoot(workspaceRoot, ARCHITECTURE_FILE_PATH, bytes);
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const knowledgeBaseRoot = await host.resolveKnowledgeBaseRoot(realRoot, { createShadow: true });
+    if (knowledgeBaseRoot === null) throw new Error('Cannot write architecture while knowledgeMode is off');
+    await writeFileAtomicUnderRoot(knowledgeBaseRoot, ARCHITECTURE_FILE_PATH, bytes);
     const blobSha = gitBlobId(bytes, 'sha1');
     const lineRef = opts.lineRef ?? host.defaultLineRef;
     host.upsertCleanKnowledgeRow(realRoot, lineRef, ARCHITECTURE_FILE_PATH, 'architecture', blobSha, {
@@ -222,7 +225,10 @@ export async function runWriteModule(
     }
     const relPath = `${MODULES_DIRECTORY}/${mod.id}.json`;
     const bytes = encodeModuleFile(mod);
-    const { realRoot } = await writeFileAtomicUnderRoot(workspaceRoot, relPath, bytes);
+    const realRoot = await realpath(resolve(workspaceRoot));
+    const knowledgeBaseRoot = await host.resolveKnowledgeBaseRoot(realRoot, { createShadow: true });
+    if (knowledgeBaseRoot === null) throw new Error('Cannot write a module while knowledgeMode is off');
+    await writeFileAtomicUnderRoot(knowledgeBaseRoot, relPath, bytes);
     const blobSha = gitBlobId(bytes, 'sha1');
     const lineRef = opts.lineRef ?? host.defaultLineRef;
     host.upsertCleanKnowledgeRow(realRoot, lineRef, relPath, 'module', blobSha, {

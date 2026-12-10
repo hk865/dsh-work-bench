@@ -79,6 +79,13 @@ export function apply(ctx: Context, config: Partial<WorkbenchUiConfig> = {}): vo
   const qualityGate = ctxLike.get?.('qualityGate') as QualityGateService | undefined;
 
   const adapter = new WorkbenchHostAdapter({
+    resolveStorageRoot: (root) => {
+      const graph = ctxLike.get?.('workbenchGraph') as {
+        resolveKnowledgeBaseRoot?: (workspaceRoot: string, options: { createShadow: boolean }) => string | null;
+      } | undefined;
+      const targetRoot = graph?.resolveKnowledgeBaseRoot?.(root, { createShadow: true });
+      return targetRoot === undefined ? root : targetRoot;
+    },
     workspaces: [{ projectId: 'default', workspaceId: 'main', root: defaultRoot }],
     codeAnalysis,
     workbenchGraph,

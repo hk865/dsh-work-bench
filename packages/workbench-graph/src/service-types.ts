@@ -2,6 +2,7 @@
 
 import type { CodeAnalysisService, FreshnessMode, ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import type { DerivedWorkbenchIndex } from './derived-index.js';
+import type { KnowledgeStorageMode, ResolvedKnowledgeStorage } from './knowledge-storage.js';
 
 import type { SnapshotAnchors, WorkspaceAnchor } from './anchor.js';
 
@@ -420,6 +421,8 @@ export interface SharedContractNoteRecord {
 }
 
 export interface WorkbenchGraphServiceOptions {
+  knowledgeMode?: KnowledgeStorageMode;
+  shadowBaseDir?: string;
   store: WorkbenchSqlStore;
   resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   defaultLineRef?: string;
@@ -604,6 +607,8 @@ export interface ScribeInvalidationBatch {
 
 
 export interface GraphServiceHost {
+  resolveKnowledgeBaseRoot(workspaceRoot: string, opts?: { createShadow?: boolean }): string | null;
+  getKnowledgeStorageStatus(workspaceRoot: string): ResolvedKnowledgeStorage;
   readonly store: WorkbenchSqlStore;
   readonly defaultLineRef: string;
   readonly defaultFreshnessMode: FreshnessMode;

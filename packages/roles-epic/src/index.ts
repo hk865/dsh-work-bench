@@ -569,10 +569,25 @@ const CODE_ONLY_TOOL_GUIDE = [
   '4. **Precision**: Keep reasoning short and concrete; stop exploring once the target code and tests pass.',
 ].join('\n');
 
-const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, preferFull = false): string =>
-  preferFull || hasWorkbenchKnowledgeBase(workspaceRoot)
-    ? WORKBENCH_FULL_TOOL_GUIDE
-    : CODE_ONLY_TOOL_GUIDE;
+const WORKBENCH_SHADOW_TOOL_GUIDE = [
+  '# Shadow Workbench Workflow',
+  'Shadow Workbench knowledge is enabled outside this repository. Knowledge writes leave its Git status unchanged.',
+  'Use `code_symbols` to locate declarations and `graph_find` or `graph_look` to consult architecture and notes.',
+  'Keep `bash` for builds and tests. Review changes with `workspace_diff`. Use `note_record` for a changed contract or a verified pitfall.',
+].join('\n');
+
+const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, preferFull = false): string => {
+  if (workspaceRoot) {
+    const graph = ctxLike.get?.('workbenchGraph') as {
+      getKnowledgeStorageStatus?: (root: string) => { effectiveMode: 'off' | 'shadow' | 'repo' };
+    } | undefined;
+    const mode = graph?.getKnowledgeStorageStatus?.(workspaceRoot)?.effectiveMode;
+    if (mode === 'off') return CODE_ONLY_TOOL_GUIDE;
+    if (mode === 'shadow') return WORKBENCH_SHADOW_TOOL_GUIDE;
+    if (mode === 'repo') return WORKBENCH_FULL_TOOL_GUIDE;
+  }
+  return preferFull || hasWorkbenchKnowledgeBase(workspaceRoot) ? WORKBENCH_FULL_TOOL_GUIDE : CODE_ONLY_TOOL_GUIDE;
+};
 
   const attachRoleToAgent = (agent: AgentLikeForRoles | undefined): void => {
     if (disposed || !agent || !agent.ctx || attachedAgents.has(agent)) return;

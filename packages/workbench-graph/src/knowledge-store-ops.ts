@@ -133,6 +133,8 @@ export async function resolveUniqueNoteLocation(
         diskExists: boolean;
       }
   > {
+    const knowledgeBaseRoot = await host.resolveKnowledgeBaseRoot(realRoot, { createShadow: false });
+    if (knowledgeBaseRoot === null) return { status: 'not_found' };
     const rows = host.store.db
       .prepare(
         `SELECT doc_id, path, kind, blob_sha, verify_state, verify_reason, meta_json, entity_id, codec_rev, write_rev
@@ -143,7 +145,7 @@ export async function resolveUniqueNoteLocation(
       .all(repoKey, lineRef, noteId) as ExistingKnowledgeRow[];
 
     const diskPaths: string[] = [];
-    const notesRoot = join(realRoot, NOTES_DIRECTORY);
+    const notesRoot = join(knowledgeBaseRoot, NOTES_DIRECTORY);
     try {
       const rootStat = await lstat(notesRoot);
       if (rootStat.isDirectory() && !rootStat.isSymbolicLink()) {
@@ -255,7 +257,7 @@ export function upsertKnowledgeAndSyncFts(
 
 
 export async function scanKnowledgeFiles(
-  _host: GraphServiceHost,
+  host: GraphServiceHost,
     realRoot: string,
     opts: { includeNotes?: boolean } = {},
     signal?: AbortSignal,
@@ -272,7 +274,14 @@ export async function scanKnowledgeFiles(
       incompleteNoteBuckets: new Set<string>(),
     };
 
-    const knowledgeDir = join(realRoot, KNOWLEDGE_DIRECTORY);
+    const knowledgeBaseRoot = await host.resolveKnowledgeBaseRoot(realRoot, { createShadow: false });
+    if (knowledgeBaseRoot === null) {
+      coverage.root = true;
+      coverage.modules = true;
+      coverage.notes = true;
+      return { files, readErrors, issues, coverage };
+    }
+    const knowledgeDir = join(knowledgeBaseRoot, KNOWLEDGE_DIRECTORY);
     let rootStat;
     try {
       rootStat = await lstat(knowledgeDir);
@@ -296,7 +305,7 @@ export async function scanKnowledgeFiles(
     }
     coverage.root = true;
 
-    const boundary = await PathBoundary.create(realRoot, {
+    const boundary = await PathBoundary.create(knowledgeBaseRoot, {
       deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
       maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
     });
@@ -322,7 +331,7 @@ export async function scanKnowledgeFiles(
 
     await readSafe(ARCHITECTURE_FILE_PATH, 'architecture');
 
-    const modulesDir = join(realRoot, MODULES_DIRECTORY);
+    const modulesDir = join(knowledgeBaseRoot, MODULES_DIRECTORY);
     try {
       const modStat = await lstat(modulesDir);
       if (modStat.isSymbolicLink() || !modStat.isDirectory()) {
@@ -348,7 +357,7 @@ export async function scanKnowledgeFiles(
     }
 
     if (includeNotes) {
-      const notesDir = join(realRoot, NOTES_DIRECTORY);
+      const notesDir = join(knowledgeBaseRoot, NOTES_DIRECTORY);
       try {
         const notesStat = await lstat(notesDir);
         if (notesStat.isSymbolicLink() || !notesStat.isDirectory()) {

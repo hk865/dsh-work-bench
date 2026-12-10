@@ -4,7 +4,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, lstatSync, rmdirSync } from 'node:fs';
 import { link, lstat, mkdir, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -22,6 +22,16 @@ import {
   type StaleKnowledgeProjectionRow,
 } from './context-projection.js';
 import { isTrackedKnowledgePath, probeGitStatusV2 } from './git-probe.js';
+import {
+  ensureKnowledgeBaseRootReady,
+  migrateKnowledgeStorage,
+  parseKnowledgeStorageMode,
+  resolveKnowledgeStorage,
+  type KnowledgeStorageMode,
+  type MigrateKnowledgeOptions,
+  type MigrateKnowledgeResult,
+  type ResolvedKnowledgeStorage,
+} from './knowledge-storage.js';
 import { DerivedWorkbenchIndex, deleteDerivedIndexFiles, resolveDerivedIndexPath } from './derived-index.js';
 import { loadSqlBuiltinSlicePage, sqlScopeRevision } from './projection-sql.js';
 import { inSqliteReadSnapshot } from './sqlite-hash.js';
@@ -468,6 +478,8 @@ export async function withFallbackExclOsLock<T>(
 
 
 export class WorkbenchGraphService {
+  private knowledgeMode: KnowledgeStorageMode;
+  private shadowBaseDir?: string;
   private readonly store: WorkbenchSqlStore;
   private readonly resolveCodeAnalysis?: () => CodeAnalysisService | undefined;
   private ownedCodeAnalysis: CodeAnalysisService | null = null;
@@ -664,6 +676,8 @@ export class WorkbenchGraphService {
   /** 联合检索 SQLite 与磁盘 `.workbench/notes/<bucket>/<noteId>.md`，唯一解析并拦截同名多副本冲突。 */
 
   constructor(options: WorkbenchGraphServiceOptions) {
+    this.knowledgeMode = options.knowledgeMode ?? parseKnowledgeStorageMode(process.env.DSH_WORKBENCH_KNOWLEDGE_MODE) ?? 'repo';
+    this.shadowBaseDir = options.shadowBaseDir;
     this.store = options.store;
     this.resolveCodeAnalysis = options.resolveCodeAnalysis;
     this.defaultLineRef = options.defaultLineRef ?? 'main';
@@ -1029,6 +1043,8 @@ export class WorkbenchGraphService {
       knowledgeAnchorsByScope: this.knowledgeAnchorsByScope,
       runReconcileBound: this.runReconcileBound,
       getCodeAnalysis: () => this.getCodeAnalysis(),
+      resolveKnowledgeBaseRoot: (workspaceRoot, opts) => this.resolveKnowledgeBaseRoot(workspaceRoot, opts),
+      getKnowledgeStorageStatus: workspaceRoot => this.getKnowledgeStorageStatus(workspaceRoot),
       getDerivedIndex: workspaceRoot => this.getDerivedIndex(workspaceRoot),
       withNoteLock: (realRoot, noteId, fn) => this.withNoteLock(realRoot, noteId, fn),
       isNoteLocked: (realRoot, noteId) => this.isNoteLocked(realRoot, noteId),
@@ -1233,20 +1249,68 @@ export class WorkbenchGraphService {
     return runCheckSemanticLinks(this.asHost(), workspaceRoot, requests);
   }
 
+  getKnowledgeStorageStatus(workspaceRoot: string): ResolvedKnowledgeStorage {
+    return resolveKnowledgeStorage(workspaceRoot, { mode: this.knowledgeMode, shadowBaseDir: this.shadowBaseDir });
+  }
+
+  resolveKnowledgeBaseRoot(workspaceRoot: string, opts?: { createShadow?: boolean }): string | null {
+    const storage = this.getKnowledgeStorageStatus(workspaceRoot);
+    return opts?.createShadow ? ensureKnowledgeBaseRootReady(storage) : storage.knowledgeBaseRoot;
+  }
+
+  setKnowledgeMode(mode: KnowledgeStorageMode, opts?: { shadowBaseDir?: string }): void {
+    for (const index of this.derivedIndexes.values()) {
+      index.close();
+    }
+    this.derivedIndexes.clear();
+    this.knowledgeMode = mode;
+    if (opts?.shadowBaseDir !== undefined) this.shadowBaseDir = opts.shadowBaseDir;
+  }
+
+  async migrateKnowledge(
+    workspaceRoot: string,
+    direction: MigrateKnowledgeResult['direction'],
+    opts?: MigrateKnowledgeOptions,
+  ): Promise<MigrateKnowledgeResult> {
+    const result = await migrateKnowledgeStorage(workspaceRoot, direction, {
+      ...opts,
+      shadowBaseDir: opts?.shadowBaseDir ?? this.shadowBaseDir,
+    });
+    this.resetDerivedIndex(workspaceRoot);
+    if (direction === 'repo_to_shadow' && opts?.removeSource) {
+      const realRoot = dirname(result.sourceDir);
+      const localDir = join(result.sourceDir, 'local');
+      const hasLocalDir = lstatSync(localDir, { throwIfNoEntry: false })?.isDirectory();
+      if (hasLocalDir) deleteDerivedIndexFiles(realRoot);
+      for (const dir of hasLocalDir ? [localDir, result.sourceDir] : [result.sourceDir]) {
+        try {
+          rmdirSync(dir);
+        } catch (error) {
+          const { code } = error as NodeJS.ErrnoException;
+          if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
+        }
+      }
+    }
+    await this.reconcile(workspaceRoot);
+    return result;
+  }
+
   /**
    * 获取或惰性打开工作区的可重建派生索引库（`.workbench/local/index.sqlite` 或 `:memory:`）。
    * 若磁盘文件被外部删除，可调用 `resetDerivedIndex` 或下次冷启动自动重建。
    */
   getDerivedIndex(workspaceRoot: string): DerivedWorkbenchIndex {
     const key = resolve(workspaceRoot);
+    const baseRoot = this.resolveKnowledgeBaseRoot(key, { createShadow: true });
+    const dbPath = resolveDerivedIndexPath(baseRoot ?? undefined);
     const existing = this.derivedIndexes.get(key);
-    if (existing && existing.isOpen()) {
+    if (existing?.isOpen() && existing.dbPath === dbPath) {
       // LRU touch
       this.derivedIndexes.delete(key);
       this.derivedIndexes.set(key, existing);
       return existing;
     }
-    const dbPath = resolveDerivedIndexPath(key);
+    if (existing) this.resetDerivedIndex(key);
     const created = new DerivedWorkbenchIndex(dbPath);
     if (this.derivedIndexes.size >= 16) {
       const oldest = this.derivedIndexes.entries().next().value as [string, DerivedWorkbenchIndex] | undefined;
@@ -1268,7 +1332,8 @@ export class WorkbenchGraphService {
       existing.close();
     }
     if (removeFiles) {
-      deleteDerivedIndexFiles(key);
+      const baseRoot = this.resolveKnowledgeBaseRoot(key);
+      if (baseRoot !== null) deleteDerivedIndexFiles(baseRoot);
     }
   }
 

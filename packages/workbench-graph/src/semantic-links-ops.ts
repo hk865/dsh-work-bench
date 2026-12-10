@@ -279,7 +279,24 @@ async function resolveSemanticEndpoint(
     const filePath = anchor.path;
     const moduleId = matchModuleForPath(filePath);
     try {
-      const buf = await boundary.readRaw(filePath, MAX_KNOWLEDGE_FILE_BYTES);
+      let fileBoundary = boundary;
+      if (filePath.startsWith(`${NOTES_DIRECTORY}/`)) {
+        const { realRoot } = boundary;
+        const knowledgeBaseRoot = host.resolveKnowledgeBaseRoot(realRoot, { createShadow: false });
+        if (knowledgeBaseRoot === null) {
+          return {
+            info: { anchor, moduleId, filePath, symbolName, range: null, anchorStatus: 'retired' },
+            brokenReason: `知识存储已关闭，无法读取锚点文件：${filePath}`,
+          };
+        }
+        if (knowledgeBaseRoot !== realRoot) {
+          fileBoundary = await PathBoundary.create(knowledgeBaseRoot, {
+            deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
+            maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
+          });
+        }
+      }
+      const buf = await fileBoundary.readRaw(filePath, MAX_KNOWLEDGE_FILE_BYTES);
       const text = buf.toString('utf8');
       let range: { startLine: number; endLine: number } | null = null;
       if (symbolName) {

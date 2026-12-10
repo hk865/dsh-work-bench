@@ -822,8 +822,9 @@ export async function runLook(
         });
       };
 
-      if (indexedRows.length > 0) {
-        const boundary = await PathBoundary.create(realRoot, {
+      const knowledgeBaseRoot = host.resolveKnowledgeBaseRoot(realRoot, { createShadow: false });
+      if (knowledgeBaseRoot !== null && indexedRows.length > 0) {
+        const boundary = await PathBoundary.create(knowledgeBaseRoot, {
           deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
           maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
         });
@@ -938,7 +939,7 @@ export async function runLook(
         .prepare("SELECT 1 FROM workbench_knowledge_files WHERE repo_key = ? AND line_ref = ? AND kind = 'note' LIMIT 1")
         .get(repoKey, lineRef);
 
-      if (!hasAnyIndexedNote) {
+      if (knowledgeBaseRoot !== null && !hasAnyIndexedNote) {
         const scanResult = await host.scanKnowledgeFiles(realRoot, { includeNotes: true }, signal);
         for (const file of scanResult.files) {
           if (file.kind !== 'note') continue;

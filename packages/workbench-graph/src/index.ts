@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import type { CodeAnalysisService, FreshnessMode } from '@dsh-workbench/code-analysis';
 import { SqlCodeIndexStore } from './code-index-store.js';
+import type { KnowledgeStorageMode } from './knowledge-storage.js';
 import { resolveSharedSqlStore } from './schema.js';
 import { WorkbenchGraphService } from './service.js';
 import {
@@ -18,6 +19,8 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export interface WorkbenchGraphConfig {
+  knowledgeMode?: KnowledgeStorageMode;
+  shadowBaseDir?: string;
   dbPath?: string;
   defaultWorkspaceRoot?: string;
   registerTools?: boolean;
@@ -30,6 +33,8 @@ export interface WorkbenchGraphConfig {
 export const name = 'dsh-workbench-graph';
 
 export const Config = Schema.object({
+  knowledgeMode: Schema.union(['auto', 'repo', 'shadow', 'off']).default('auto').description('Knowledge storage mode. Auto uses the repository when it already contains knowledge and shadow storage otherwise.'),
+  shadowBaseDir: Schema.string().description('Parent directory for per-workspace shadow storage.'),
   dbPath: Schema.string().description('Fallback SQLite path when orchestrator.store is unavailable (defaults to :memory:).'),
   defaultWorkspaceRoot: Schema.string().description('Fallback workspace root when agent session cwd is unavailable.'),
   registerTools: Schema.boolean().default(true).description('Register graph_look, graph_find, and note_record on created agents.'),
@@ -191,6 +196,8 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
 
   const service = new WorkbenchGraphService({
     store: sql.store,
+    knowledgeMode: config.knowledgeMode,
+    shadowBaseDir: config.shadowBaseDir,
     ...(config.freshnessMode ? { defaultFreshnessMode: config.freshnessMode } : {}),
     resolveCodeAnalysis: () =>
       ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
@@ -365,6 +372,7 @@ export * from './code-index-store.js';
 export * from './codec.js';
 export * from './formal-diff.js';
 export * from './git-probe.js';
+export * from './knowledge-storage.js';
 export * from './memory-source.js';
 export * from './overlay-ops.js';
 export * from './reconcile-scheduler.js';

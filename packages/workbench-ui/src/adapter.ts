@@ -51,6 +51,7 @@ export interface WorkspaceOption {
 }
 
 export interface WorkbenchHostAdapterOptions {
+  resolveStorageRoot?: (workspaceRoot: string) => string | null;
   workspaces?: readonly WorkspaceOption[];
   defaultWorkspaceRoot?: string;
   codeAnalysis?: CodeAnalysisService;
@@ -112,6 +113,7 @@ export class WorkbenchHostAdapter {
     this.persistUiState = options.persistUiState === true;
     this.runStepStore = new RunStepStore({
       persistUiState: this.persistUiState,
+      resolveStorageRoot: options.resolveStorageRoot,
       rolesEpic: this.rolesEpic,
       emitChange: (projectId, kinds) => this.emitChange(projectId, kinds),
     });

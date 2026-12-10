@@ -430,8 +430,11 @@ export async function runReconcile(
 
       applyBatchAtomic(nonNoteDeletions, nonNoteUpserts);
 
-      if (noteBuckets.size > 0) {
-        const noteBoundary = await PathBoundary.create(realRoot, {
+      const knowledgeBaseRoot = noteBuckets.size > 0
+        ? host.resolveKnowledgeBaseRoot(realRoot, { createShadow: false })
+        : null;
+      if (knowledgeBaseRoot !== null) {
+        const noteBoundary = await PathBoundary.create(knowledgeBaseRoot, {
           deniedPrefixes: KNOWLEDGE_DENIED_PREFIXES,
           maxFileBytes: MAX_KNOWLEDGE_FILE_BYTES,
         });
