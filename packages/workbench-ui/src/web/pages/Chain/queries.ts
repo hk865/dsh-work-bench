@@ -140,7 +140,10 @@ export function useChainRead(goalId: string | null, requested: SessionRef | null
     scope === null ? [] : loaded.map((record) => ({ scope, input: { subject: record.run.ref }, final: record.run.status === 'ended' })));
   const runScopes = loaded.map((record) => ({
     ref: record.run.ref, ended: record.run.status === 'ended',
-    scope: { projectId: record.run.ref.projectId, workspaceId: record.run.workspaceSnapshot.workspaceId },
+    scope: {
+      projectId: record.run?.ref?.projectId ?? scope?.projectId ?? 'default',
+      workspaceId: record.run?.workspaceSnapshot?.workspaceId ?? scope?.workspaceId ?? 'default',
+    },
   }));
   const stepsQ = useCoreQueries<RunStepsReadV1>('executions/steps',
     runScopes.map((run) => ({ scope: run.scope, input: runStepsInput(run.ref, null), final: run.ended })));

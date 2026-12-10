@@ -40,7 +40,7 @@ import {
   type UiRuleRecord,
   type WorkspaceRegistration,
 } from './shared.js';
-import { collectGitUncommitted, collectKnowledgeGitStatus, listWorkspaceFilesSafe, readWorkspaceFileSafe, saveWorkspaceFileSafe } from './workspace-io.js';
+import { collectGitUncommitted, collectKnowledgeGitStatus, listWorkspaceFilesSafe, readWorkspaceFileSafe, readWorkspaceGitFileSafe, saveWorkspaceFileSafe } from './workspace-io.js';
 
 export async function handleExecutionsRoute(
   ctx: AdapterRouteContext,
@@ -379,13 +379,27 @@ export async function handleExecutionsRoute(
         const gid = asStr(runRef.goalId);
         const runId = asStr(runRef.runId);
         const { epic } = ctx.getEpicAndGates(ws, gid);
-        const node =
-          epic?.nodes.find((n) => runId.includes(n.id) || (n.attempts ?? []).some((a) => a.runId === runId)) ?? null;
+        const node = epic?.nodes.find((n) => n.attempts?.some((a) => a.runId === runId))
+          ?? epic?.nodes.find((n) => runId.includes(n.id));
         const attempts = node?.attempts ?? [];
+        const attempt = attempts.find((a) => a.runId === runId) ?? attempts.at(-1);
+        const attemptOutcomes = {
+          running: null,
+          passed: 'completed',
+          retry: 'failed',
+          failed: 'failed',
+          escalated: 'failed',
+          cancelled: 'cancelled',
+        } as const;
+        const outcome = attempt ? attemptOutcomes[attempt.status]
+          : node?.status === 'done' ? 'completed' : node?.status === 'failed' ? 'failed' : null;
         return okReady({
           run: {
             ref: runRef,
             task: { projectId: scope.projectId, goalId: gid, taskId: node?.id ?? 'task-1' },
+            workspaceSnapshot: { workspaceId: scope.workspaceId },
+            plan: { planId: `plan-${gid || 'default'}`, planRevision: Math.max(1, epic?.revision ?? 1) },
+            controlState: null,
             roleBinding: {
               schemaVersion: 1,
               bindingId: 'bind-worker',
@@ -394,9 +408,10 @@ export async function handleExecutionsRoute(
               bindingVersion: 1,
               policyRevision: '1',
             },
-            startedAt: attempts[0]?.startedAt ?? epic?.createdAt ?? new Date().toISOString(),
-            endedAt: attempts.at(-1)?.finishedAt ?? null,
-            outcome: node?.status === 'done' ? 'completed' : node?.status === 'failed' ? 'failed' : null,
+            startedAt: attempt?.startedAt ?? epic?.createdAt ?? new Date().toISOString(),
+            endedAt: attempt?.finishedAt ?? null,
+            status: (attempt ? attempt.status === 'running' : node?.status === 'active') ? 'running' : 'ended',
+            outcome,
           },
         });
       }
@@ -873,12 +888,18 @@ export async function handleExecutionsRoute(
       case 'files/read': {
         const rel = asStr(input.path);
         if (!rel) return reject(400, 'invalid', '缺少文件路径参数');
+        const version = asRec(input.version);
         try {
-          const data = await readWorkspaceFileSafe(ws.root, rel);
+          const data = asStr(version.kind) === 'git'
+            ? await readWorkspaceGitFileSafe(ws.root, rel, asStr(version.commit) || 'HEAD')
+            : await readWorkspaceFileSafe(ws.root, rel);
           return okReady(data);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('越界') || msg.includes('非法')) {
+          if (msg === '文件超过大小上限' || msg === '不支持二进制文件' || msg.startsWith('文件过大（')) {
+            return reject(400, 'unsupported', msg);
+          }
+          if (msg.includes('越界') || msg.includes('非法') || msg === '路径超出工作区根目录') {
             return reject(403, 'forbidden', msg);
           }
           return reject(404, 'not_found', msg);

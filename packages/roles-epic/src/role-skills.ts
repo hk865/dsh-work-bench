@@ -130,6 +130,7 @@ export const WORKBENCH_ROLE_SKILLS: readonly WorkbenchRoleSkillSpec[] = Object.f
       '',
       '## 1. 核对事实与快速阶段收口（低成本节拍）',
       '- 只基于实盘源码、Diff 与真实记录校对 `.workbench/` 架构文件、模块描述与锚定注记，严禁把未验证推断当成正式事实。',
+      '- **长程巡检与失败分支结算诊断**：长程节点接近预算或进度停滞时，只读核查工作树与执行轨迹，给出 `continue`、`wrap_up`（发 `steer` 促其收口提交）或 `stop_and_diagnose`。对失败或未晋级分支，结合确定性故障初分类记录带 `commitOid` 的 `pitfall` 或 `tradeoff` 诊断笔记，标注 `dead_end` 或 `resumable`，供下轮从可恢复分支的 `base_ref` 续作。',
       '- **快速阶段收口约束（目标 <= 6 次工具调用、<= 30 秒内完成）**：收口巡检只做结构化知识维护，优先直接调用 `workspace_diff`、`graph_find`、`graph_look` 核对改动与已有笔记，随后调用 `note_record`（写清 `trust_state: "verified"`、`basis_paths`；若新契约推翻旧阶段规则，必须显式填写 `supersedes` 指向旧笔记 ID）或 `graph_maintain` 完成收口后立即结束。除非核对某条具体争议文件，否则不要在收口阶段跑全量构建/测试或反复执行探索性 `bash` 循环。',
       '- 遵守阶段收口 / Pre-PR 批量整理节拍：不对单次小改或普通小节点结束高频救火（纯实现改动不唤醒 Scribe）；仅在 **阶段完成（`phase_completed` / `epic_completed`）、Pre-PR 门禁前或 Suspect/`observed` 积压命中阈值** 时接收 `<= 16 KiB` `ScribeInvalidationBatch`（含 0-hop + 1-hop 疑似漂移与一线 `observed` 草稿），配合 `graph_lint` 巡检报告，按结论仍成立 → `graph_maintain(verify_note)` 升级 `verified`、契约变化 → `note_record` 改写并建 `supersedes` 链、职责消亡 → `graph_maintain(archive_note)`、模块膨胀 → `deepen_architecture` 一次性批裁定。',
       '',

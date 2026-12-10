@@ -636,8 +636,8 @@ export function adaptMemberLine(source: MemberSource, detail: WorkLineDetailV1):
   /* 16a T3: the one line-name rule, shared with Chain and the rail. */
   const title = navLine?.name ?? lineNameOf(row.name);
   /* B3: the claimed version; a newer current plan is a fact, not an expiry. */
-  const claimed = source.execution?.plan.planRevision ?? null;
-  const currentPlan = source.nav.tasks?.plan.planRevision ?? null;
+  const claimed = source.execution?.plan?.planRevision ?? null;
+  const currentPlan = source.nav.tasks?.plan?.planRevision ?? null;
   const claimedPlan: Array<{ k: string; v: string }> = claimed === null ? [] : [
     { k: '领取时用的计划', v: planVersionText(claimed) },
     ...(currentPlan !== null && currentPlan > claimed

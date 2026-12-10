@@ -509,10 +509,10 @@ export function runHostsTextOf(snapshot: RunNetworkSnapshotV1): string {
 /** A10: the plan an attempt was claimed under; a newer current plan is a fact,
  *  not an expiry (E3 :118): the task stays as it is. */
 function planTextOf(run: TaskExecutionRecord, graph: TaskGraph | null): string {
-  const claimed = run.plan.planRevision;
-  const current = graph?.plan.planRevision ?? null;
+  const claimed = run.plan?.planRevision ?? null;
+  const current = graph?.plan?.planRevision ?? null;
   return '领取时用的计划：' + planVersionText(claimed)
-    + (current !== null && current > claimed
+    + (claimed !== null && current !== null && current > claimed
       ? '；当前是计划第 ' + String(current) + ' 版，这个任务原样保留' : '');
 }
 

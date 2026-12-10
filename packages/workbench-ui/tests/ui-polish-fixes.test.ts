@@ -7,7 +7,14 @@
  * 2. D07（favicon 404 消除）：入口 HTML 的内联 SVG 图标；默认/自定义 `routePrefix` 下
  *    `/favicon.ico` 的 200（GET/HEAD）与 405（POST/PUT）；未知路径仍按原契约 404。
  */
-import { readFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
+import { WorkbenchHostAdapter } from '../src/adapter.js';
+import { mapEpicToDisplayPhase, MAX_READ_FILE_BYTES } from '../src/adapter/shared.js';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -145,6 +152,88 @@ describe('D05 Settings 的令牌数自适应单位', () => {
     });
     expect(htmlWithSaved).toContain('清空就回默认');
     expect(htmlWithSaved).not.toContain('disabled=""');
+  });
+});
+
+describe('执行详情、历史文件与并行分支阶段', () => {
+  const scope = { projectId: 'project-a', workspaceId: 'workspace-b' };
+  const first = { runId: 'run-task-first', attempt: 1, status: 'failed', sessionId: null,
+    startedAt: '2026-01-01T00:00:00Z', finishedAt: '2026-01-01T01:00:00Z' } as const;
+  const second = { runId: 'run-task-second', attempt: 2, status: 'running', sessionId: null,
+    startedAt: '2026-01-02T00:00:00Z', finishedAt: null } as const;
+  const epic: EpicRecord = {
+    id: 'goal-a', repoKey: scope.projectId, rootTicketId: null, title: '并行探索',
+    status: 'active', mode: 'execute', revision: 4, contracts: [],
+    createdAt: first.startedAt, updatedAt: second.startedAt,
+    nodes: [
+      { id: 'task', title: '分支 A', status: 'failed', dependsOn: [], ticketId: null },
+      { id: 'task-b', title: '分支 B', status: 'active', dependsOn: [], ticketId: null, attempts: [first, second] },
+    ],
+  };
+
+  it('executions/read 按 runId 读取对应尝试及工作区与计划，旧引用回退到最近尝试', async () => {
+    const adapter = new WorkbenchHostAdapter({
+      workspaces: [{ ...scope, root: tmpdir() }],
+      rolesEpic: { getEpic: () => epic } as RolesEpicService,
+    });
+    const readRun = (runId: string) => adapter.handleCorePost('executions/read', {
+      scope, input: { aggregateType: 'Run', projectId: scope.projectId, goalId: epic.id, runId },
+    });
+    await expect(readRun(first.runId)).resolves.toMatchObject({ httpStatus: 200, body: { value: { run: {
+      task: { taskId: 'task-b' }, workspaceSnapshot: { workspaceId: scope.workspaceId },
+      plan: { planId: 'plan-goal-a', planRevision: 4 }, controlState: null,
+      startedAt: first.startedAt, endedAt: first.finishedAt, outcome: 'failed',
+    } } } });
+    await expect(readRun(second.runId)).resolves.toMatchObject({ body: { value: { run: {
+      startedAt: second.startedAt, endedAt: null, outcome: null,
+    } } } });
+    const legacy = { ...epic, nodes: epic.nodes.slice(1) };
+    const legacyAdapter = new WorkbenchHostAdapter({ workspaces: [{ ...scope, root: tmpdir() }],
+      rolesEpic: { getEpic: () => legacy } as RolesEpicService });
+    await expect(legacyAdapter.handleCorePost('executions/read', {
+      scope, input: { goalId: epic.id, runId: 'run-goal-a-task-b-2' },
+    })).resolves.toMatchObject({ body: { value: { run: { startedAt: second.startedAt, endedAt: null, outcome: null } } } });
+  });
+
+  it('files/read 分别读取 HEAD 和工作树，按版本报告缺失、非法和不支持的文件', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'workbench-file-versions-'));
+    try {
+      const git = promisify(execFile);
+      await git('git', ['init'], { cwd: root });
+      await writeFile(join(root, 'tracked.txt'), '已提交');
+      await writeFile(join(root, 'binary'), Buffer.from([65, 0, 66]));
+      await writeFile(join(root, 'large'), Buffer.alloc(MAX_READ_FILE_BYTES + 65537, 65));
+      await git('git', ['add', 'tracked.txt', 'binary', 'large'], { cwd: root });
+      await git('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--no-gpg-sign', '-m', 'snapshot'], { cwd: root });
+      await writeFile(join(root, 'tracked.txt'), '工作树');
+      await writeFile(join(root, 'untracked.txt'), '未跟踪');
+      const adapter = new WorkbenchHostAdapter({ workspaces: [{ ...scope, root }] });
+      const read = (path: string, version: { kind: string; commit?: string }) =>
+        adapter.handleCorePost('files/read', { scope, input: { path, version } });
+      const head = { kind: 'git', commit: 'HEAD' };
+      await expect(read('tracked.txt', head)).resolves.toMatchObject({ httpStatus: 200, body: { value: {
+        path: 'tracked.txt', content: '已提交', bytes: Buffer.byteLength('已提交'),
+      } } });
+      await expect(read('tracked.txt', { kind: 'working_tree' })).resolves.toMatchObject({
+        httpStatus: 200, body: { value: { content: '工作树' } },
+      });
+      await expect(read('untracked.txt', head)).resolves.toMatchObject({ httpStatus: 404, body: { code: 'not_found' } });
+      for (const path of ['dir/../tracked.txt', '/tracked.txt', 'dir\\file', 'a\0b', './.git/config']) {
+        await expect(read(path, head)).resolves.toMatchObject({ httpStatus: 403, body: { code: 'forbidden' } });
+      }
+      for (const path of ['binary', 'large']) {
+        await expect(read(path, head)).resolves.toMatchObject({ httpStatus: 400, body: { code: 'unsupported' } });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('失败分支保留现场，其余分支可运行时仍显示 RUNNING', () => {
+    for (const status of ['active', 'ready', 'done'] as const) {
+      const nodes = epic.nodes.map((node) => node.id === 'task-b' ? { ...node, status } : node);
+      expect(mapEpicToDisplayPhase({ ...epic, nodes }, [])).toBe(status === 'done' ? 'FAILED' : 'RUNNING');
+    }
   });
 });
 

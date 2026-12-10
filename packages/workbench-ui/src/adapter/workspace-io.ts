@@ -165,6 +165,42 @@ export async function listWorkspaceFilesSafe(
   return { paths, partial };
 }
 
+/** 从指定提交读取文本，包括工作树中已删除的文件。 */
+export async function readWorkspaceGitFileSafe(
+  workspaceRoot: string,
+  relPath: string,
+  commit: string,
+): Promise<{ path: string; content: string; bytes: number; readAt: string }> {
+  if (commit !== 'HEAD' && !/^[0-9a-f]{7,64}$/i.test(commit)) {
+    throw new Error('非法 Git 版本');
+  }
+  const parts = relPath.split('/');
+  const normalizedRel = path.posix.normalize(relPath);
+  if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.includes('\0')
+    || parts.includes('..') || parts.some((part) => part.toLowerCase() === '.git')
+    || normalizedRel === '.' || normalizedRel.endsWith('/')) {
+    throw new Error('非法工作区相对路径');
+  }
+  let buf: Buffer;
+  try {
+    const { stdout } = await execFileAsync('git', ['show', `${commit}:${normalizedRel}`], {
+      cwd: workspaceRoot,
+      encoding: 'buffer',
+      maxBuffer: MAX_READ_FILE_BYTES + 65536,
+      timeout: 10_000,
+    });
+    buf = stdout;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      throw new Error('文件超过大小上限');
+    }
+    throw new Error('指定提交中未找到文件');
+  }
+  if (buf.byteLength > MAX_READ_FILE_BYTES) throw new Error('文件超过大小上限');
+  if (buf.includes(0)) throw new Error('不支持二进制文件');
+  return { path: normalizedRel, content: buf.toString('utf8'), bytes: buf.byteLength, readAt: new Date().toISOString() };
+}
+
 /** 读取单个工作区文件内容及摘要。 */
 export async function readWorkspaceFileSafe(
   workspaceRoot: string,

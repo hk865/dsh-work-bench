@@ -262,9 +262,9 @@ export function mapEpicToDisplayPhase(
   if (epic.status === 'done') return 'COMPLETED';
   if (epic.status === 'draft' || epic.status === 'awaiting_confirm') return 'PLANNING';
   const latestGate = gateRuns.at(-1);
-  if (latestGate && (latestGate.verdict === 'escalated' || latestGate.verdict === 'retry')) {
-    return latestGate.verdict === 'escalated' ? 'FAILED' : 'BLOCKED';
-  }
+  if (latestGate?.verdict === 'escalated') return 'FAILED';
+  if (epic.nodes.some((n) => n.status === 'active' || n.status === 'ready')) return 'RUNNING';
+  if (latestGate?.verdict === 'retry') return 'BLOCKED';
   const hasFailed = epic.nodes.some((n) => n.status === 'failed');
   if (hasFailed) return 'FAILED';
   const hasBlocked = epic.nodes.some((n) => n.status === 'blocked');
