@@ -82,13 +82,14 @@ function useConsultationIds(refs: readonly SessionMessageRef[]): ReadonlyMap<str
 /** boot `writeBasisOf`: the Task row and its Goal's revision behind one 重新入队, from the read the view shows. */
 function writeBasisOf(nav: NavData, line: MemberLine, execution: TaskExecutionRecord | null, graph: TaskGraph | null): MemberWriteBasis | null {
   const taskRef = line.taskRef;
-  if (execution === null || taskRef === null) return null;
+  const run = execution?.run;
+  if (!run || taskRef === null) return null;
   const taskRow = graph?.tasks.find((row) => row.ref.projectId === taskRef.projectId && row.ref.goalId === taskRef.goalId
     && row.ref.taskId === taskRef.taskId) ?? null;
   const goalRow = taskRow === null ? null : nav.goals.find((goal) => goal.goalId === taskRow.ref.goalId) ?? null;
   if (taskRow === null || goalRow === null || !requeueVisible(taskRow)) return null;
   return {
-    taskRef: taskRow.ref, afterRunRef: execution.run.ref, runRevision: execution.run.revision,
+    taskRef: taskRow.ref, afterRunRef: run.ref, runRevision: run.revision,
     goalRef: { aggregateType: 'Goal', projectId: taskRow.ref.projectId, goalId: goalRow.goalId }, goalRevision: goalRow.revision,
   };
 }
@@ -143,13 +144,13 @@ export function useLineRead(scope: CoreScope, nav: NavData, key: LineKey, rawTo:
   const live = runItems.filter((item) => item.status !== 'ended');
   const current = live.at(-1) ?? runItems.filter((item) => item.status === 'ended').at(-1) ?? null;
   const currentQ = current === null ? null : recordsQ[runItems.indexOf(current)] ?? null;
-  const execution = currentQ?.data ?? null;
-  const intentRef = execution?.run.controlState?.intentRef ?? null;
+  const execution = currentQ?.data?.run ? currentQ.data : null;
+  const intentRef = execution?.run?.controlState?.intentRef ?? null;
   const controlQ = useCoreQuery<ControlIntentSnapshotV1>(scope, 'controls/read', intentRef, { enabled: detail !== null && intentRef !== null });
   const runs = new Map(runItems.map((item, index): [string, LineRun] => {
-    const workspaceId = recordsQ[index]?.data?.run.workspaceSnapshot.workspaceId;
+    const workspaceId = recordsQ[index]?.data?.run?.workspaceSnapshot?.workspaceId ?? scope.workspaceId;
     return [item.runRef.runId, { ref: item.runRef, ended: item.status === 'ended',
-      scope: workspaceId === undefined ? null : { projectId: item.runRef.projectId, workspaceId } }];
+      scope: recordsQ[index]?.data == null ? null : { projectId: item.runRef.projectId, workspaceId } }];
   }));
   const steppedRuns = [...runs.values()].flatMap((run) => (run.scope === null ? [] : [{ ...run, scope: run.scope }]));
   const stepsQ = useCoreQueries<RunStepsReadV1>('executions/steps',
