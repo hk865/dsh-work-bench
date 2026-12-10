@@ -41,7 +41,8 @@ import {
 } from './unknown-call-review.js';
 
 export type GateVerdict = 'pass' | 'retry' | 'escalated';
-export type GateCheckStatus = 'disabled' | 'not_applicable' | 'passed' | 'failed';
+export type GateCheckEnforcementMode = 'advisory' | 'blocking';
+export type GateCheckStatus = 'disabled' | 'not_applicable' | 'passed' | 'advisory' | 'failed';
 
 export interface GateCheckOutcome {
   status: GateCheckStatus;
@@ -77,13 +78,19 @@ export interface InvariantChecker {
   run(ctx: InvariantCheckContext): Promise<InvariantCheckerResult> | InvariantCheckerResult;
 }
 
-/** 独立盲审裁判输入：仅接收过滤掉 `.workbench/` 等内部记忆路径后的变更文件列表。 */
+/** Reviewer input includes permitted changed paths and evidence from the structural checks. */
 export interface ReviewerJudgeInput {
   readonly ticketId: string;
   readonly workspaceRoot: string;
   readonly changedPaths: readonly string[];
   readonly anchor: WorkspaceAnchor;
   readonly deterministicPassed: boolean;
+  readonly advisoryEvidence?: {
+    readonly formalDiffCheck?: GateCheckOutcome;
+    readonly archFindings?: readonly { kind: string; moduleId: string | null; path: string | null; detail: string }[];
+    readonly duplicateCheck?: GateCheckOutcome;
+    readonly duplicateCandidates?: readonly unknown[];
+  };
   readonly signal?: AbortSignal;
 }
 
@@ -106,7 +113,9 @@ export interface EvaluatePrePrGateInput {
   commands?: readonly string[];
   changedPaths?: readonly string[];
   runFormalDiff?: boolean;
+  formalDiffMode?: GateCheckEnforcementMode;
   runDuplicateCheck?: boolean;
+  duplicateCheckMode?: GateCheckEnforcementMode;
   maxRetries?: number;
   reworkCap?: number;
   repoKey?: string;
@@ -175,6 +184,8 @@ export interface QualityGateServiceOptions {
   resolveWorkbenchGraph?: () => WorkbenchGraphService | undefined;
   invokeReviewer?: ReviewerJudgePort;
   probeFn?: KnowledgeProbeFn;
+  defaultFormalDiffMode?: GateCheckEnforcementMode;
+  defaultDuplicateCheckMode?: GateCheckEnforcementMode;
   defaultReworkCap?: number;
 }
 
@@ -278,6 +289,7 @@ function parseStoredOutcomes(raw: unknown): GraderOutcome[] {
       || (rec['status'] !== 'disabled'
         && rec['status'] !== 'not_applicable'
         && rec['status'] !== 'passed'
+        && rec['status'] !== 'advisory'
         && rec['status'] !== 'failed')
       || typeof rec['count'] !== 'number'
     ) {
@@ -309,6 +321,8 @@ export class QualityGateService {
   private readonly invariantCheckers = new Map<string, InvariantChecker>();
   private readonly inFlightTickets = new Map<string, number>();
   private readonly unknownReviews = new UnknownCallReviewStore();
+  private readonly defaultFormalDiffMode?: GateCheckEnforcementMode;
+  private readonly defaultDuplicateCheckMode?: GateCheckEnforcementMode;
   private defaultReworkCap?: number;
 
   constructor(options: QualityGateServiceOptions = {}) {
@@ -316,6 +330,8 @@ export class QualityGateService {
     this.resolveWorkbenchGraph = options.resolveWorkbenchGraph;
     this.invokeReviewer = options.invokeReviewer;
     this.probeFn = options.probeFn;
+    this.defaultFormalDiffMode = options.defaultFormalDiffMode;
+    this.defaultDuplicateCheckMode = options.defaultDuplicateCheckMode;
     if (typeof options.defaultReworkCap === 'number' && Number.isFinite(options.defaultReworkCap)) {
       this.defaultReworkCap = Math.max(0, Math.floor(options.defaultReworkCap));
     }
@@ -429,19 +445,19 @@ export class QualityGateService {
     return false;
   }
 
-  /**
-   * Independent Reviewer path filter: blocks `.workbench`, `.workbench/...`, `.git`, `.env*`, and denied prefixes.
-   */
-  isReviewerPathAllowed(relPath: string): boolean {
-    if (typeof relPath !== 'string' || relPath.length === 0) return false;
+  /** Check workspace-relative paths before exposing them to the Reviewer. */
+  isReviewerPathAllowed(relPath: string, opts?: { allowKnowledgeDir?: boolean }): boolean {
+    if (typeof relPath !== 'string' || relPath.trim().length === 0) return false;
+    if (relPath.split('/').some(segment => segment === '.' || segment === '..')) return false;
     if (/[\\:\0]/.test(relPath) || relPath.startsWith('/')) return false;
     const normalized = posix.normalize(relPath.replace(/\/+$/, ''));
     if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return false;
     const segments = normalized.split('/');
     if (segments.some(seg => !seg || seg === '.' || seg === '..')) return false;
 
-    if (withinKnowledgeDirectory(normalized)) return false;
-    if (segments.includes('.workbench') || segments.includes('.git')) return false;
+    if (segments.includes('.git')) return false;
+    if (segments.some((segment, i) => segment === '.workbench' && segments[i + 1] === 'local')) return false;
+    if (opts?.allowKnowledgeDir === false && (withinKnowledgeDirectory(normalized) || segments.includes('.workbench'))) return false;
     if (segments.some(seg => seg === '.env' || seg.startsWith('.env.'))) return false;
 
     for (const prefix of WORKSPACE_DENIED_PREFIXES) {
@@ -470,6 +486,26 @@ export class QualityGateService {
         this.inFlightTickets.set(ticketId, nextCount);
       }
     }
+  }
+
+  private isReviewerDuplicateAllowed(candidate: unknown): boolean {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false;
+    const record = candidate as Record<string, unknown>;
+    const paths: unknown[] = [];
+    for (const key of ['path', 'fileA', 'fileB']) {
+      if (key in record) paths.push(record[key]);
+    }
+    if ('paths' in record) {
+      if (!Array.isArray(record['paths'])) return false;
+      paths.push(...record['paths']);
+    }
+    for (const key of ['first', 'second']) {
+      if (!(key in record)) continue;
+      const location = record[key];
+      if (!location || typeof location !== 'object' || !('path' in location)) return false;
+      paths.push(location.path);
+    }
+    return paths.length > 0 && paths.every(path => typeof path === 'string' && this.isReviewerPathAllowed(path));
   }
 
   private async runEvaluatePrePrGate(
@@ -522,16 +558,18 @@ export class QualityGateService {
               count: commands.length,
             };
 
+    const formalDiffMode: GateCheckEnforcementMode = input.formalDiffMode ?? this.defaultFormalDiffMode ?? 'advisory';
+    const duplicateCheckMode: GateCheckEnforcementMode = input.duplicateCheckMode ?? this.defaultDuplicateCheckMode ?? 'advisory';
+    const formalIssueStatus = formalDiffMode === 'blocking' ? 'failed' : 'advisory';
+    const duplicateIssueStatus = duplicateCheckMode === 'blocking' ? 'failed' : 'advisory';
     let findingsCount = 0;
     const archFindings: Array<{ kind: string; moduleId: string | null; path: string | null; detail: string }> = [];
     let formalDiffCheck: GateCheckOutcome = { status: 'disabled', count: 0 };
     if (input.runFormalDiff) {
       signal?.throwIfAborted();
-      const graph = this.resolveWorkbenchGraph?.();
-      if (!graph) {
-        // 已启用正式架构检查但图谱服务缺失时，严禁按 0 计数放行。
-        formalDiffCheck = { status: 'failed', count: 0, reason: 'workbenchGraph service unavailable' };
-      } else {
+      try {
+        const graph = this.resolveWorkbenchGraph?.();
+        if (!graph?.compareArchitecture) throw new Error('workbenchGraph service unavailable');
         const diff = await graph.compareArchitecture(
           input.workspaceRoot,
           { persistSnapshot: false, freshnessMode: 'strict' },
@@ -554,7 +592,7 @@ export class QualityGateService {
           findingsCount = archFindings.length;
           if (fatalConflicts.length > 0 || findingsCount > 0) {
             formalDiffCheck = {
-              status: 'failed',
+              status: formalIssueStatus,
               count: findingsCount + fatalConflicts.length,
               reason:
                 fatalConflicts.length > 0
@@ -565,7 +603,7 @@ export class QualityGateService {
             formalDiffCheck = { status: 'passed', count: 0 };
           }
         } else if (diff.status === 'missing') {
-          // 只有确认工作区可读、既无 .workbench 目录且 HEAD 也从未记录过 architecture.json 时，才判为 not_applicable。
+          // Distinguish an uninitialized workspace from a missing tracked baseline in the evidence.
           let rootAccessible = false;
           let knowledgeDirPresent = false;
           try {
@@ -586,24 +624,18 @@ export class QualityGateService {
           const hadArchInHead = rootAccessible
             ? await gitHeadHasPath(input.workspaceRoot, '.workbench/architecture.json', signal)
             : false;
-          if (!rootAccessible || knowledgeDirPresent || hadArchInHead) {
-            formalDiffCheck = {
-              status: 'failed',
-              count: 0,
-              reason: !rootAccessible
-                ? 'workspace root inaccessible during strict architecture check'
-                : 'formal .workbench/architecture.json is missing while .workbench/ or HEAD baseline exists',
-            };
-          } else {
-            formalDiffCheck = {
-              status: 'not_applicable',
-              count: 0,
-              reason: 'workspace has not initialized .workbench/ formal architecture',
-            };
-          }
+          formalDiffCheck = {
+            status: !rootAccessible || knowledgeDirPresent || hadArchInHead ? formalIssueStatus : 'not_applicable',
+            count: 0,
+            reason: !rootAccessible
+              ? 'workspace root inaccessible during strict architecture check'
+              : knowledgeDirPresent || hadArchInHead
+                ? 'formal .workbench/architecture.json is missing while .workbench/ or HEAD baseline exists'
+                : 'workspace has not initialized .workbench/ formal architecture',
+          };
         } else {
           formalDiffCheck = {
-            status: 'failed',
+            status: formalIssueStatus,
             count: 0,
             reason:
               diff.reason
@@ -612,30 +644,38 @@ export class QualityGateService {
                 : `architecture check finished with status "${diff.status}"`),
           };
         }
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        formalDiffCheck = {
+          status: formalIssueStatus,
+          count: archFindings.length,
+          reason: error instanceof Error ? error.message : String(error),
+        };
       }
     }
 
+    let duplicateCandidates: readonly unknown[] = [];
     let duplicateCount = 0;
     let duplicateCheck: GateCheckOutcome = { status: 'disabled', count: 0 };
     if (input.runDuplicateCheck) {
       signal?.throwIfAborted();
-      const codeAnalysis = this.resolveCodeAnalysis?.();
-      if (!codeAnalysis) {
-        // 已启用重复检测但分析服务缺失时，严禁按 0 候选放行。
-        duplicateCheck = { status: 'failed', count: 0, reason: 'codeAnalysis service unavailable' };
-      } else {
+      try {
+        const codeAnalysis = this.resolveCodeAnalysis?.();
+        if (!codeAnalysis?.analyzeWorkspaceDiff) throw new Error('codeAnalysis service unavailable');
         const diff = await codeAnalysis.analyzeWorkspaceDiff(
           input.workspaceRoot,
           { includeDuplicates: true, freshnessMode: 'strict' },
           signal,
         );
-        if (diff.status === 'ready' && diff.duplicates !== null) {
-          duplicateCount = diff.duplicates.candidates.length;
+        const candidates = diff.duplicates?.candidates;
+        duplicateCandidates = (candidates ?? []).slice(0, 20);
+        duplicateCount = candidates?.length ?? 0;
+        if (diff.status === 'ready' && candidates != null) {
           duplicateCheck =
             duplicateCount === 0
               ? { status: 'passed', count: 0 }
               : {
-                  status: 'failed',
+                  status: duplicateIssueStatus,
                   count: duplicateCount,
                   reason: `Duplicate detector found ${duplicateCount} candidate(s).`,
                 };
@@ -647,11 +687,18 @@ export class QualityGateService {
           };
         } else {
           duplicateCheck = {
-            status: 'failed',
-            count: 0,
+            status: duplicateIssueStatus,
+            count: duplicateCount,
             reason: diff.reason ?? 'duplicate candidate report unavailable under strict check',
           };
         }
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
+        duplicateCheck = {
+          status: duplicateIssueStatus,
+          count: duplicateCount,
+          reason: error instanceof Error ? error.message : String(error),
+        };
       }
     }
 
@@ -726,6 +773,12 @@ export class QualityGateService {
           changedPaths: safeReviewerPaths,
           anchor,
           deterministicPassed,
+          advisoryEvidence: structuredClone({
+            formalDiffCheck,
+            archFindings: archFindings.filter(f => f.path === null || this.isReviewerPathAllowed(f.path)),
+            duplicateCheck,
+            duplicateCandidates: duplicateCandidates.filter(candidate => this.isReviewerDuplicateAllowed(candidate)),
+          }),
           signal,
         });
         if (typeof judgeRes.reviewerSessionId === 'string' && judgeRes.reviewerSessionId.trim().length > 0) {
@@ -922,14 +975,26 @@ export class QualityGateService {
         reasons.push(`Auto-rework cap reached (${consecutiveFailures}/${reworkCap}); escalated for human decision.`);
       }
 
-      const feedback = passed
+      const verdictFeedback = passed
         ? `Pre-PR quality gate passed (attempt ${attempt}).`
         : verdict === 'escalated'
           ? `[ESCALATED(${rescueTier}): attempt ${attempt}/${maxRetries}${stopReason ? ` stopReason=${stopReason}` : ''}]\n${reasons.join('\n')}`
           : `[RETRY: attempt ${attempt}/${maxRetries}]\n${reasons.join('\n')}`;
 
+      const feedbackLines = [verdictFeedback];
+      for (const [label, check] of [['Architecture formal diff', formalDiffCheck], ['Duplicate check', duplicateCheck]] as const) {
+        if (check.status === 'advisory') {
+          const summary = check.reason?.replace(/\s+/g, ' ').trim().slice(0, 240);
+          feedbackLines.push(`[ADVISORY] ${label}: ${summary || `${check.count} finding(s)`}`);
+        }
+      }
+      const feedback = feedbackLines.join('\n');
+
       const evidence = {
         commands,
+        formalDiffMode,
+        duplicateCheckMode,
+        duplicateCandidates,
         ...(failedCommand !== undefined ? { failedCommand, exitCode, stderrTail } : {}),
         findingsCount,
         archFindings,

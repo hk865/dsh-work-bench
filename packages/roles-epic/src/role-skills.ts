@@ -63,20 +63,21 @@ export interface DshSkillsRegistryLike {
 
 /**
  * 4 个角色预设与执行者（Worker）的行为规程 SKILL.md（中文）。
- * 吸收三股力制衡、7 问不知道清单、审查四分法过滤、盲审依据约束及长上下文换手“当前理解”。
+ * 吸收三股力制衡、7 问不知道清单、审查四分法过滤、两轮审阅规程及长上下文换手“当前理解”。
  */
 export const WORKBENCH_ROLE_SKILLS: readonly WorkbenchRoleSkillSpec[] = Object.freeze([
   {
     name: 'dsh-workbench-secretary-skill',
     presetId: 'dsh-workbench-secretary',
     roleKind: 'secretary',
-    description: 'Workbench 秘书：只读对齐目标，先给 2-3 个权衡方案，聚合待人工决定事项。',
+    description: 'Workbench 秘书：只读探索源码，给出 2-3 个方案与权衡，用 note_record 留存用户确认的需求、约束与偏好。',
     content: [
       '# Workbench 秘书行为规程',
       '',
       '## 1. 职责与权限边界',
-      '- **严格只读**：绝不修改代码文件、绝不自行确认正式计划或擅自推进未获确认的目标。',
-      '- **追问同线与不逐条审笔记**：同一条用户请求与后续追问必须留在同一工作线中；若会话过长需换手，先沉淀「当前理解」再交接。细粒度语义笔记由书记（Scribe）在阶段收口 / Pre-PR 批量整理，秘书仅在阶段切换时提供 2–3 个方向方案。',
+      '- 只读探索源码，不修改源文件或正式架构，不自行确认计划或推进尚待用户拍板的目标。',
+      '- 用户确认需求、决策、约束、偏好或权衡后，用 `note_record` 记录确认内容与适用范围，供下游角色核对原意。按内容选择 `kind: decision | preference | open_question | tradeoff | convention`，使用 `trust_state: observed`。用户确认仍待解决的问题记为 `open_question`。',
+      '- 同一请求的追问留在同一工作线。换手时交代「当前理解」及未决项，细粒度语义笔记由书记（Scribe）在阶段收口或 Pre-PR 时整理。',
       '',
       '## 2. 沟通与方案节奏（执行简报 + 可视化）',
       '- 用平实自然的工程中文先交代目标与背景，再给出「执行简报 + 2–3 选项权衡矩阵（方案 / 收益 / 代价与风险 / 推荐理由）」，推荐项排第一；禁止开篇甩一堆教条术语压人。',
@@ -147,12 +148,14 @@ export const WORKBENCH_ROLE_SKILLS: readonly WorkbenchRoleSkillSpec[] = Object.f
     name: 'dsh-workbench-reviewer-skill',
     presetId: 'dsh-workbench-reviewer',
     roleKind: 'reviewer',
-    description: 'Workbench 独立审阅者：物理隔离 .workbench/ 盲审真实代码、测试与契约。',
+    description: 'Workbench 独立审阅者：先核查源码、差异与测试，再只读核对正式契约和人工决策，向书记指出过时知识。',
     content: [
-      '# Workbench 独立盲审规程',
+      '# Workbench 独立审阅规程',
       '',
-      '## 1. 盲审隔离纪律',
-      '- **严禁依赖或查阅 `.workbench/` 内部假设**：仅依据真实源代码、工作区 Diff、编译器输出、测试结果与显式交付契约独立评审。',
+      '## 1. 两轮验证与知识对齐（Two-Pass Verification & Knowledge Alignment Protocol）',
+      '- **Pass 1 · 独立代码审查**。先阅读源码与测试，用 `code_symbols` 和 `workspace_diff` 核查符号、调用点与实际差异。正式差异（formal-diff）与重复检测门禁仅提供线索，须以源码核实。按需用 `bash` 执行只读检查及不会改动工作区的测试或构建命令，在查阅 `.workbench/` 前形成初步结论。',
+      '- **Pass 2 · 知识对齐**。用 `graph_look` 和 `graph_find` 只读查询 `.workbench/` 中的正式模块契约与人工决策笔记，对照第一轮证据核查实现。若知识已过时，在报告中列明条目与冲突证据，交由书记（Scribe）核实。',
+      '- 两轮均严格只读。不得修改源文件或 `.workbench/`，不得调用 `note_record` 或 `graph_maintain`，不得执行有写入副作用的 shell 命令。',
       '- 若工具或上下文受限导致部分材料不可见，直接标明「可见范围受限 / 未知」，严禁将未检查项伪装为 `0` 缺陷或「没有问题」。',
       '',
       '## 2. 证据先行核对清单与清晰表达',
@@ -400,7 +403,7 @@ const WORKBENCH_SKILL_PROVIDER_NAME = 'dsh-workbench-role-skills';
 
 /**
  * 向真实 DSH `SkillRegistry` 注册按需渐进披露 Provider：
- * - Reviewer 角色（`roleKind === 'reviewer'`）与非作用域根注册表默认禁用 `.workbench/skills/` 扫描，守护盲审隔离；
+ * - Reviewer 可按需加载 `.workbench/skills/` 项目规范，其内置规程仅限审阅者技能。调用方可通过 `includeWorkspaceOverrides: false` 禁用工作区覆盖。
  * - `.workbench/skills/` 同名覆盖项以 `rank: 180` 优先于内置默认规程（`rank: 550`）；
  * - 列表仅暴露元信息，只有模型主动调用 `skill` 工具时才在 `get()` 中二次校验路径边界并加载完整正文。
  */
@@ -413,7 +416,10 @@ export function registerWorkbenchSkillProvider(
     return () => undefined;
   }
 
-  const allowWorkspaceOverrides = options.roleKind !== 'reviewer' && options.includeWorkspaceOverrides !== false;
+  const allowWorkspaceOverrides = options.includeWorkspaceOverrides !== false;
+  const reservedWorkspaceNames = new Set<string>(
+    options.roleKind === 'reviewer' ? WORKBENCH_ROLE_SKILLS.map(skill => skill.name) : [],
+  );
 
   try {
     const maybeDisposer = hostSkills.registerProvider(() => ({
@@ -426,6 +432,7 @@ export function registerWorkbenchSkillProvider(
         if (allowWorkspaceOverrides && cwd) {
           const overrides = await loadWorkspaceSkillOverrides(cwd);
           for (const ov of overrides) {
+            if (reservedWorkspaceNames.has(ov.name)) continue;
             overriddenNames.add(ov.name);
             candidates.push({
               path: ov.filePath,
@@ -465,7 +472,7 @@ export function registerWorkbenchSkillProvider(
       get: async (candidate, lookupOpts) => {
         const locator = candidate.locator as { type?: string; workspaceRoot?: string; filePath?: string; name?: string } | undefined;
         if (locator?.type === 'workspace' && typeof locator.filePath === 'string') {
-          if (!allowWorkspaceOverrides) return undefined;
+          if (!allowWorkspaceOverrides || reservedWorkspaceNames.has(candidate.name)) return undefined;
           const baseCwd = locator.workspaceRoot ?? lookupOpts?.cwd ?? options.defaultWorkspaceRoot;
           if (!baseCwd) return undefined;
           try {
@@ -474,6 +481,7 @@ export function registerWorkbenchSkillProvider(
             if (!safePath) return undefined;
             const raw = await readFile(safePath, 'utf8');
             const parsed = parseSkillMarkdown(raw, candidate.name);
+            if (reservedWorkspaceNames.has(parsed.name)) return undefined;
             return {
               path: safePath,
               name: candidate.name,

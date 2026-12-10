@@ -7,7 +7,7 @@ import {
   type WorkbenchGraphService,
   type WorkbenchSqlStore,
 } from '@dsh-workbench/workbench-graph';
-import { QualityGateService } from './gate-service.js';
+import { QualityGateService, type GateCheckEnforcementMode } from './gate-service.js';
 import { createAgentK3Tracker } from './k3-effects.js';
 
 export const name = 'dsh-workbench-quality-gate';
@@ -21,6 +21,10 @@ export const Config = s.object({
     .description('Shell commands to execute as deterministic pre-PR checks.'),
   runFormalDiff: s.boolean().default(false)
     .description('Run workbenchGraph.compareArchitecture during pre-PR evaluation.'),
+  formalDiffMode: s.union(['advisory', 'blocking']).default('advisory')
+    .description('How architecture findings and unavailable baselines affect the gate.'),
+  duplicateCheckMode: s.union(['advisory', 'blocking']).default('advisory')
+    .description('How duplicate candidates and unavailable duplicate reports affect the gate.'),
   runDuplicateCheck: s.boolean().default(false)
     .description('Run codeAnalysis.analyzeWorkspaceDiff duplicate check during pre-PR evaluation.'),
   dbPath: s.string()
@@ -34,7 +38,9 @@ export interface QualityGateConfig {
   reworkCap?: number;
   commands?: string[];
   runFormalDiff?: boolean;
+  formalDiffMode?: GateCheckEnforcementMode;
   runDuplicateCheck?: boolean;
+  duplicateCheckMode?: GateCheckEnforcementMode;
   dbPath?: string;
   defaultWorkspaceRoot?: string;
 }
@@ -69,17 +75,66 @@ interface ToolResultLike {
   output?: unknown;
 }
 
-/** 独立盲审 Reviewer 禁止调用全部 5 个知识图谱与维护工具，避免读取假设记忆或篡改知识库。 */
 const REVIEWER_FORBIDDEN_TOOLS = new Set([
-  'graph_look',
-  'graph_find',
-  'note_record',
-  'graph_lint',
-  'graph_maintain',
+  'note_record', 'graph_maintain', 'write', 'write_file', 'edit', 'edit_file', 'multi_edit',
+  'patch', 'apply_patch', 'delete', 'delete_file', 'move', 'rename',
+]);
+
+const REVIEWER_FORBIDDEN_SKILLS = new Set([
+  'dsh-workbench-worker-skill', 'dsh-workbench-scribe-skill',
+  'dsh-workbench-advisor-skill', 'dsh-workbench-secretary-skill',
 ]);
 
 const REVIEWER_SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'shell', 'exec']);
-const WORKBENCH_SHELL_REF_RE = /(?:^|[\s'"`/\\=:])\.workbench(?:$|[\s'"`/\\;:|&)])/;
+const REVIEWER_RESTRICTED_PATH = /\.workbench(?:\/+\.?) *\/local\b|\.workbench\/local\b|\.git\/|\/\.git\b|(?:^|[\s'"=:])\.git(?=$|[\s'"/])|\.env/i;
+const REVIEWER_MUTATION = /[><;]|\|\||\||\$\(|\x60|\b(?:rm|mv|cp|chmod|chown|tee|dd|truncate|touch|mkdir|sed\s+-i|perl\s+-i|git\s+(?:push|commit|reset|clean|checkout|switch|merge|rebase|add|rm|mv|tag|stash|branch\s+-[dD])|npm\s+(?:install|i|add|remove|uninstall|update)|pnpm\s+(?:install|i|add|remove|update)|yarn\s+(?:install|add|remove)|curl|wget)\b/i;
+const REVIEWER_COMMAND_PREFIXES = [
+  /^(?:pnpm|npm|yarn)\s+(?:(?:-r|--recursive|--filter\s+\S+|-C\s+\S+|--dir\s+\S+)\s+)*(?:run\s+)?(?:test|typecheck|lint|check|build)(?=\s|$)/,
+  /^(?:npx\s+)?(?:vitest|jest|pytest|tsc\s+--noEmit|eslint|ruff|mypy|pyright|flake8)(?=\s|$)/,
+  /^(?:cargo\s+(?:test|check|clippy|bench)|go\s+(?:test|vet)|ctest|cmake\s+--build|(?:make|ninja)\s+(?:test|check))(?=\s|$)/,
+  /^git\s+(?:status|diff|log|show|rev-parse|branch\s+(?:-a|-v|--list))(?=\s|$)/,
+  /^(?:grep|rg|ls|cat|head|tail|wc|find)(?=\s|$)/,
+];
+
+// Accept literal words, including quoted arguments containing spaces. Shell expansion and nested commands are outside this grammar.
+const REVIEWER_WORD = /(?:[A-Za-z0-9_@%+=:,./*-]+|'[A-Za-z0-9_@%+=:,./* -]*'|"[A-Za-z0-9_@%+=:,./* -]*")/g;
+const REVIEWER_UNSAFE_OPTION = /(?:^|\s)(?:--watch\S*|-w|--fix\S*|--updateSnapshot|-uSnapshot|--output(?:-file)?|--outFile|--pre|--exec(?:-path)?|--ext-diff|--textconv|--open-files-in-pager|--eval|--script-shell)(?=[=\s]|$)/i;
+
+export function isSafeReviewerVerificationCommand(cmd: string): {
+  allowed: boolean;
+  code?: 'REVIEWER_PATH_DENIED' | 'REVIEWER_TOOL_DENIED';
+  reason?: string;
+} {
+  const denied = {
+    allowed: false,
+    code: 'REVIEWER_TOOL_DENIED' as const,
+    reason: 'Reviewer shell is restricted to read-only inspection and test/build verification commands',
+  };
+  if (typeof cmd !== 'string' || !cmd.trim()) return denied;
+  const pathText = cmd.replace(/['"]/g, '').replace(/\\/g, '/').replace(/\/(?:\.\/|\/)+/g, '/');
+  const parentSegment = /(?:[=:/]|(?:^|\s)(?:-[A-Za-z]+)?)\.\.(?=$|[\s/&])/;
+  const absolutePath = /(?:[=:]|(?:^|\s)(?:-[A-Za-z]+)?)\/(?!dev\/null(?=$|[\s&]))/;
+  if (REVIEWER_RESTRICTED_PATH.test(pathText)) {
+    return { allowed: false, code: 'REVIEWER_PATH_DENIED', reason: 'Reviewer shell references a restricted workspace path' };
+  }
+  if (/[\r\n\0]/.test(cmd) || REVIEWER_MUTATION.test(cmd)) return denied;
+  if (parentSegment.test(pathText) || absolutePath.test(pathText)) {
+    return { allowed: false, code: 'REVIEWER_PATH_DENIED', reason: 'Reviewer shell references a restricted workspace path' };
+  }
+  for (const part of cmd.split('&&')) {
+    const segment = part.trim();
+    const words = segment.match(REVIEWER_WORD);
+    if (!words || !/^[ \t]*$/.test(segment.replace(REVIEWER_WORD, ''))) return denied;
+    // Require whitespace between words so quoting cannot splice together a different executable or option.
+    if (words.join(' ') !== segment.replace(/[ \t]+/g, ' ') && words.join(' ') !== segment) return denied;
+    const literal = words.map(word => word.replace(/^['"]|['"]$/g, '')).join(' ');
+    if (!REVIEWER_COMMAND_PREFIXES.some(pattern => pattern.test(segment))) return denied;
+    if (REVIEWER_MUTATION.test(literal) || REVIEWER_UNSAFE_OPTION.test(literal)) return denied;
+    if (/^find\s/.test(literal) && /\s-(?:delete|exec(?:dir)?|ok(?:dir)?|fprint0?|fprintf|fls)(?=\s|$)/i.test(literal)) return denied;
+    if (/^git branch\s/.test(literal) && !/^git branch\s+(?:-a|-v|--list)(?:\s+(?:-a|-v|--list))*$/.test(literal) && !/^git branch --list(?:\s+[\w./*-]+)*$/.test(literal)) return denied;
+  }
+  return { allowed: true };
+}
 
 /** 显式 preset 优先判定 Reviewer 身份，未声明 preset 时再回退 reviewer-* 前缀。 */
 function isReviewerAgent(agent?: ToolExecutionLike['agent']): boolean {
@@ -199,6 +254,8 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     ownsFallbackStore,
     resolveCodeAnalysis: () => ctxLike.get?.('codeAnalysis') as CodeAnalysisService | undefined,
     resolveWorkbenchGraph: () => ctxLike.get?.('workbenchGraph') as WorkbenchGraphService | undefined,
+    defaultFormalDiffMode: config.formalDiffMode ?? 'advisory',
+    defaultDuplicateCheckMode: config.duplicateCheckMode ?? 'advisory',
     ...(typeof config.reworkCap === 'number' ? { defaultReworkCap: config.reworkCap } : {}),
   });
 
@@ -309,6 +366,8 @@ function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): b
         commands: config.commands ?? [],
         runFormalDiff: config.runFormalDiff ?? false,
         runDuplicateCheck: config.runDuplicateCheck ?? false,
+        formalDiffMode: config.formalDiffMode ?? 'advisory',
+        duplicateCheckMode: config.duplicateCheckMode ?? 'advisory',
         maxRetries: config.maxRetries ?? 3,
         ...(service.getDefaultReworkCap() !== undefined ? { reworkCap: service.getDefaultReworkCap() } : {}),
         ...(k3Facts !== undefined ? { k3Facts } : {}),
@@ -423,7 +482,7 @@ function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): b
       if (isReviewerAgent(exec.agent)) {
         if (REVIEWER_FORBIDDEN_TOOLS.has(exec.name)) {
           return {
-            reason: `Reviewer access denied for memory/graph tool: ${exec.name}`,
+            reason: `Reviewer access denied for mutation tool: ${exec.name}`,
             info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
           };
         }
@@ -436,17 +495,16 @@ function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): b
           }
         }
         if (REVIEWER_SHELL_TOOLS.has(exec.name)) {
-          const cmdText = extractShellCommandText(args) ?? '';
-          if (cmdText && WORKBENCH_SHELL_REF_RE.test(cmdText)) {
+          const decision = isSafeReviewerVerificationCommand(extractShellCommandText(args) ?? '');
+          if (!decision.allowed) {
             return {
-              reason: 'Reviewer access denied for restricted knowledge directory command',
-              info: { name: 'ReviewerPathDenied', code: 'REVIEWER_PATH_DENIED' },
+              reason: decision.reason ?? 'Reviewer shell command denied',
+              info: {
+                name: decision.code === 'REVIEWER_PATH_DENIED' ? 'ReviewerPathDenied' : 'ReviewerToolDenied',
+                code: decision.code ?? 'REVIEWER_TOOL_DENIED',
+              },
             };
           }
-          return {
-            reason: 'Reviewer is read-only and shell execution is disabled to guarantee .workbench/ blind isolation',
-            info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
-          };
         }
         if (exec.name === 'skill') {
           const rec = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
@@ -458,9 +516,9 @@ function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): b
                 : typeof rec['skillName'] === 'string'
                   ? rec['skillName'].trim()
                   : '';
-          if (requestedSkill !== 'dsh-workbench-reviewer-skill') {
+          if (!requestedSkill || REVIEWER_FORBIDDEN_SKILLS.has(requestedSkill)) {
             return {
-              reason: `Reviewer access denied for workspace/non-reviewer skill: ${requestedSkill || '(unspecified)'}`,
+              reason: `Reviewer access denied for skill: ${requestedSkill || '(unspecified)'}`,
               info: { name: 'ReviewerToolDenied', code: 'REVIEWER_TOOL_DENIED' },
             };
           }

@@ -16,7 +16,7 @@
 
 1. **提供多语言符号与依赖图谱**：符号查询覆盖 TypeScript、Python 与 C/C++。`code_symbols` 将结果渲染为紧凑列表，方便按文件定位定义。依赖图记录跨文件导入边，并区分 TypeScript 的运行时导入与 `import type`。
 2. **用单文件快路径与分级缓存压低查询延迟**：带显式 `path` 的 `symbols` 查询直走单文件解析（TS/Python 零全仓扫描；C++ 单文件失败时回退 `CppSourceIndex`），热点解析结果落入内存与 SQLite 分级缓存，并按工具事件驱动异步精确失效。
-3. **只读感知 Worktree 变更**：Worker 跑完 Shell 命令后，探针用隔离的临时 Git 对象目录计算变更路径与树快照 OID，路径边界守卫限制对敏感目录与盲审禁区的读取。生成差异摘要时，`git cat-file --batch` 批量读取 Git 对象，减少逐对象启动进程的开销。只读回退路径按目标判断软链变化，遇到二进制文件只报告变化，不生成文本差异。
+3. **只读感知 Worktree 变更**：Worker 跑完 Shell 命令后，探针用隔离的临时 Git 对象目录计算变更路径与树快照 OID，路径边界守卫限制对敏感目录的读取，并防止路径经软链越出工作区。生成差异摘要时，`git cat-file --batch` 批量读取 Git 对象，减少逐对象启动进程的开销。只读回退路径按目标判断软链变化，遇到二进制文件只报告变化，不生成文本差异。
 
 ---
 
@@ -60,13 +60,13 @@ flowchart BT
   CA["@dsh-workbench/code-analysis\n静态图谱 + 4 类缓存 + 隔离 TreeProbe"]
   WG["@dsh-workbench/workbench-graph\n建图深化 / FormalDiff / 语义链与依据核验"]
   RE["@dsh-workbench/roles-epic\n节点启动/结算 startTreeOid & endTreeOid"]
-  QG["@dsh-workbench/quality-gate\n重复检查 + Reviewer 路径净化"]
+  QG["@dsh-workbench/quality-gate\n重复候选与 Reviewer 严格新鲜度查询"]
   UI["@dsh-workbench/workbench-ui\n观测图画布 + Eval diffstat 导出"]
 
   WG -->|"注入 SqlCodeIndexStore 写穿第 6 张表"| CA
   CA -->|"ProjectFileGraphV1 / 增量构图 / 声明指纹 / PathBoundary"| WG
   CA -->|"captureWorktreeTreeOid()"| RE
-  CA -->|"analyzeWorkspaceDiff / 盲审 strict+排除.workbench"| QG
+  CA -->|"analyzeWorkspaceDiff / 当前工作树的差异证据"| QG
   CA -->|"ObservedGraph / getWorkspaceProbeGitEnv"| UI
 ```
 
@@ -74,7 +74,7 @@ flowchart BT
 | :--- | :--- | :--- |
 | **`@dsh-workbench/workbench-graph`** | 接收其注入的 `SqlCodeIndexStore`；提供 `querySymbols`（内部实现 [executeSymbolQuery](../../packages/code-analysis/src/symbol-query.ts#L264)）、`captureFileGraph` / `captureIncrementalFileGraph`、[listFileExternalSymbols](../../packages/code-analysis/src/service.ts#L924)（底层 [listFileExternalSymbolsForWorkspace](../../packages/code-analysis/src/external-symbols.ts#L1182)）、`computeSymbolSignatureMap`、`PathBoundary` | 共享第 6 张表做 L2 缓存；支撑架构冷启动、2 层深化（注意 `workbench-graph` 加固后 `depth=1` 模块查询 **0 次**调用 `codeAnalysis`，`depth>=2` 才查符号）、`Formal vs Observed` 比对、Worktree 增量构图及 `basisFiles` 声明级指纹校验。 |
 | **`@dsh-workbench/roles-epic`** | 调度器调用 [captureWorktreeTreeOid](../../packages/code-analysis/src/tree-probe.ts#L102) | 节点派发前拍 `startTreeOid`、结算时拍 `endTreeOid`，不污染宿主 `.git/objects` 就能精确记录工作树前后树标识。 |
-| **`@dsh-workbench/quality-gate`** | 门禁调用工作区 diff 与重复检查；Reviewer 闭包强制锁定 `strict + excludeKnowledgeDir` | 给 Pre-PR 门禁提供重复代码信号，并从最底层确保 Reviewer 查询路径绝不包含 `.workbench/`。 |
+| **`@dsh-workbench/quality-gate`** | 门禁启用 `runDuplicateCheck` 时查询工作区差异与重复候选。Reviewer 的静态查询固定使用 `freshnessMode: 'strict'` | `duplicateCheckMode` 默认 `'advisory'`，候选进入 `advisoryEvidence` 供 Reviewer 判断是否需要重构。项目显式设为 `'blocking'` 时，该项失败才直接阻断 Pre-PR。 |
 | **`@dsh-workbench/workbench-ui`** | UI 投影观测架构图；`trace-exporter.ts` 使用 [getWorkspaceProbeGitEnv](../../packages/code-analysis/src/tree-probe.ts#L57) | 前端架构画布实时显示模块依赖观测；Eval 导出包通过隔离探针安全统计各节点提交 diffstat。 |
 
 ---
@@ -117,15 +117,15 @@ flowchart TD
 > - **失效代次单调防复活**：异步慢解析绝不允许覆盖它起跑之后已经发生的新修改。
 > - **外部改盘不承诺无延迟定时一致性**：绕过工具钩子的磁盘改动在下次 `hybrid` 文件图查询时经 Git/目录指纹发现；`cache_first` 允许返回既有快照。
 
-### 4.2 非破坏性 Tree Probe 与盲审路径边界
+### 4.2 非破坏性 Tree Probe 与审阅时的路径边界
 
 - **如何在独立临时空间计算 Tree OID 与脏路径**：[captureWorktreeTreeOid](../../packages/code-analysis/src/tree-probe.ts#L102) 与 [probeDirtyPathsCore](../../packages/code-analysis/src/tree-probe.ts#L170) 在系统临时目录下用独立 `GIT_INDEX_FILE` 和 `GIT_OBJECT_DIRECTORY` 配合只读 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 运行 `git read-tree` / `add` / `write-tree` / `diff-tree`（Git 子命令统一带 **10 秒**超时）。就算节点开在隔离 Worktree 里、还有未暂存新文件，也能安全算出脏路径与 `TreeOid`。
-- **路径边界与盲审隔离**：所有文件读取经 `PathBoundary` 过滤注入的拒绝前缀（`.git`、`.workbench/local`、`.env` 等）并防软链逃逸；Reviewer（可信 `preset` 优先，缺省回退 `reviewer-` ID）查符号强走 `strict + excludeKnowledgeDir`，`workspace_diff` 亦过滤知识目录变更端。
+- **路径边界与审阅新鲜度。** `PathBoundary` 按注入的拒绝前缀保护 `.git/`、`.workbench/local`、`.env` 等路径，并防止软链逃逸。Reviewer 的 Pass 1 用 `code_symbols` 和 `workspace_diff` 严格核实当前工作树。静态发现附带路径与覆盖情况，供审阅者判断是否需要用受控 Shell 再跑测试。
 
 > **这一步沉淀出的不变量**
 > - **零污染宿主的 `.git/objects` 与暂存区**：所有探测用 `write-tree` 对象全部隔离在系统临时目录，绝不干扰用户或 Worker 的 `git status`。
 > - **`tools/pre-execute` 钩子绝不截断下游门禁**：本插件挂载的前置监听在提供 `next` 时显式透传 `next()`，确保下游 `@dsh-workbench/quality-gate` 的 Pre-PR 拦截一定能收到调用。
-> - **盲审 Reviewer 强制锁定 `strict + excludeKnowledgeDir`**：在 [tools.ts](../../packages/code-analysis/src/tools.ts) 闭包层面检测 Reviewer 后，跳过共享 L1/L2 缓存并排除 `.workbench/` 目录（宿主 `read` 预热本身也会跳过 `.workbench/`）。
+> - **严格新鲜度与知识访问分别控制。** 工具闭包为 Reviewer 选择 `freshnessMode: 'strict'`。Pass 2 核对正式契约和人类决策时使用 `workbench-graph` 的只读工具，敏感路径仍受 `PathBoundary` 保护。
 
 ---
 

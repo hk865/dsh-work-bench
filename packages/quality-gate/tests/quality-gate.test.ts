@@ -30,6 +30,11 @@ import {
   type VerificationPolicy,
 } from '../src/index.js';
 
+function reviewerGuardDecision(guards: Array<(exec: unknown) => unknown>, name: string, args: Record<string, unknown> = {}) {
+  const exec = { name, arguments: args, agent: { id: 'reviewer-main', preset: 'dsh-workbench-reviewer' } };
+  return guards.map(guard => guard(exec)).find(Boolean);
+}
+
 describe('@dsh-workbench/quality-gate', () => {
   let workspace: string;
   let db: DatabaseSync;
@@ -122,8 +127,13 @@ describe('@dsh-workbench/quality-gate', () => {
     expect(gate.isPrePrInterceptTarget('orchestrator_report', { state: 'ready' })).toBe(true);
     expect(gate.isPrePrInterceptTarget('orchestrator_report', { state: 'working' })).toBe(false);
 
-    expect(gate.isReviewerPathAllowed('.workbench')).toBe(false);
-    expect(gate.isReviewerPathAllowed('.workbench/architecture.json')).toBe(false);
+    for (const path of ['.workbench/architecture.json', '.workbench/modules/auth.md', '.workbench/notes/n1.md', '.workbench/skills/rework-triage.md']) {
+      expect(gate.isReviewerPathAllowed(path), path).toBe(true);
+    }
+    expect(gate.isReviewerPathAllowed('.workbench/architecture.json', { allowKnowledgeDir: false })).toBe(false);
+    expect(gate.isReviewerPathAllowed('.workbench', { allowKnowledgeDir: false })).toBe(false);
+    expect(gate.isReviewerPathAllowed('.workbench/local')).toBe(false);
+    expect(gate.isReviewerPathAllowed('.workbench/local/state.db')).toBe(false);
     expect(gate.isReviewerPathAllowed('.git/config')).toBe(false);
     expect(gate.isReviewerPathAllowed('.env')).toBe(false);
     expect(gate.isReviewerPathAllowed('.env.local')).toBe(false);
@@ -238,18 +248,91 @@ describe('@dsh-workbench/quality-gate', () => {
     await fork.dispose();
   });
 
-  it('strict 门禁检查在缺少服务、半初始化知识库、已提交但被删除及重复检测 rejected 时 fail-closed，未初始化仓库返回 not_applicable', async () => {
-    const execFileAsync = promisify(execFile);
-
-    // 1) 缺少 workbenchGraph / codeAnalysis 服务时必须判定失败，不得 silently pass。
-    const missingServicesGate = new QualityGateService({ store: wrapDatabaseSync(db) });
+  it.each([
+    ['advisory', 'blocking', 'advisory', 'failed'],
+    ['blocking', 'advisory', 'failed', 'advisory'],
+  ] as const)('enforces formal=%s and duplicates=%s with filtered Reviewer evidence', async (
+    formalDiffMode, duplicateCheckMode, formalStatus, duplicateStatus,
+  ) => {
+    const finding = { kind: 'import_undeclared', moduleId: 'core', path: 'src/a.ts', detail: 'undeclared import' };
+    const cycle = { kind: 'cycle', moduleId: null, path: null, detail: 'module cycle' };
+    const findings = [finding, cycle, { ...finding, path: '.workbench/local/state' }];
+    const first = { path: 'src/a.ts', line: 1 };
+    const second = { path: 'src/b.ts', line: 2 };
+    const pair = { kind: 'definition', name: 'shared', first, second };
+    const flat = { fileA: first.path, fileB: second.path };
+    const candidates = [
+      pair, flat,
+      { path: '.env' },
+      { ...flat, fileA: '.git/config' },
+      { ...flat, fileB: '.env.local' },
+      { paths: [first.path, '.workbench/local/state'] },
+      { ...pair, first: { ...first, path: '.git/HEAD' } },
+      { ...pair, second: { ...second, path: '.env' } },
+    ];
+    const graph = {
+      compareArchitecture: async () => ({
+        status: 'ready', catalogConflicts: [], findings: findings.map(f => ({ ...f, certainty: 'proven' })),
+      }),
+    } as unknown as WorkbenchGraphService;
+    const analysis = {
+      analyzeWorkspaceDiff: async () => ({ status: 'ready', duplicates: { candidates } }),
+    } as unknown as CodeAnalysisService;
+    const invokeReviewer = vi.fn(async (_input: qualityGatePlugin.ReviewerJudgeInput) => ({ verdict: 'pass' as const }));
+    const mixedGate = new QualityGateService({
+      store: wrapDatabaseSync(db), resolveWorkbenchGraph: () => graph, resolveCodeAnalysis: () => analysis, invokeReviewer,
+    });
     try {
+      const result = await mixedGate.evaluatePrePrGate({
+        ticketId: 'T-MIXED', workspaceRoot: workspace, runFormalDiff: true, runDuplicateCheck: true,
+        formalDiffMode, duplicateCheckMode,
+      });
+      expect(result.verdict).toBe('retry');
+      expect(result.formalDiffCheck).toMatchObject({ status: formalStatus, count: findings.length });
+      expect(result.duplicateCheck).toMatchObject({ status: duplicateStatus, count: candidates.length });
+      expect(invokeReviewer).toHaveBeenCalledTimes(1);
+      const [input] = invokeReviewer.mock.calls[0]!;
+      expect(input.deterministicPassed).toBe(false);
+      expect(input.advisoryEvidence).toStrictEqual({
+        formalDiffCheck: result.formalDiffCheck,
+        archFindings: [finding, cycle],
+        duplicateCheck: result.duplicateCheck,
+        duplicateCandidates: [pair, flat],
+      });
+    } finally {
+      mixedGate.close();
+    }
+  });
+
+  it('门禁默认向 Reviewer 提供 advisory 证据，显式 blocking 时 fail-closed，未初始化仓库返回 not_applicable', async () => {
+    const execFileAsync = promisify(execFile);
+    const invokeReviewer = vi.fn(async () => ({
+      verdict: 'pass' as const,
+      reviewerSessionId: 'rev-advisory',
+      findingsCount: 0,
+    }));
+    const missingServicesGate = new QualityGateService({ store: wrapDatabaseSync(db), invokeReviewer });
+    try {
+      const checks = { workspaceRoot: workspace, runFormalDiff: true, runDuplicateCheck: true, maxRetries: 2 };
+      const advisory = await missingServicesGate.evaluatePrePrGate({ ...checks, ticketId: 'T-ADVISORY-1' });
+      expect(advisory.verdict).toBe('pass');
+      expect(advisory.formalDiffCheck?.status).toBe('advisory');
+      expect(advisory.duplicateCheck?.status).toBe('advisory');
+      expect(advisory.feedback).toContain('[ADVISORY]');
+      expect(invokeReviewer).toHaveBeenCalledWith(expect.objectContaining({
+        advisoryEvidence: {
+          formalDiffCheck: advisory.formalDiffCheck,
+          archFindings: [],
+          duplicateCheck: advisory.duplicateCheck,
+          duplicateCandidates: [],
+        },
+      }));
+
       const missingRes = await missingServicesGate.evaluatePrePrGate({
+        ...checks,
         ticketId: 'T-STRICT-1',
-        workspaceRoot: workspace,
-        runFormalDiff: true,
-        runDuplicateCheck: true,
-        maxRetries: 2,
+        formalDiffMode: 'blocking',
+        duplicateCheckMode: 'blocking',
       });
       expect(missingRes.verdict).toBe('retry');
       expect(missingRes.formalDiffCheck?.status).toBe('failed');
@@ -302,6 +385,7 @@ describe('@dsh-workbench/quality-gate', () => {
         ticketId: 'T-STRICT-3',
         workspaceRoot: workspace,
         runFormalDiff: true,
+        formalDiffMode: 'blocking',
         runDuplicateCheck: false,
       });
       expect(halfRes.verdict).toBe('retry');
@@ -329,6 +413,7 @@ describe('@dsh-workbench/quality-gate', () => {
         ticketId: 'T-STRICT-4',
         workspaceRoot: workspace,
         runFormalDiff: true,
+        formalDiffMode: 'blocking',
         runDuplicateCheck: false,
       });
       expect(deletedRes.verdict).toBe('retry');
@@ -352,6 +437,7 @@ describe('@dsh-workbench/quality-gate', () => {
         workspaceRoot: workspace,
         runFormalDiff: false,
         runDuplicateCheck: true,
+        duplicateCheckMode: 'blocking',
       });
       expect(dupRes.verdict).toBe('retry');
       expect(dupRes.duplicateCheck?.status).toBe('failed');
@@ -550,7 +636,7 @@ describe('@dsh-workbench/quality-gate', () => {
     await execFileAsync('git', ['add', '.'], { cwd: workspace });
     await execFileAsync('git', ['commit', '-m', 'init'], { cwd: workspace });
 
-    const receivedPaths: string[][] = [];
+    const reviewerInputs = vi.fn();
     let releaseReviewer!: () => void;
     let notifyReviewerEntered: (() => void) | undefined;
     let holdReviewer = false;
@@ -558,7 +644,7 @@ describe('@dsh-workbench/quality-gate', () => {
     const svc = new QualityGateService({
       store: wrapDatabaseSync(db),
       invokeReviewer: async input => {
-        receivedPaths.push([...input.changedPaths]);
+        reviewerInputs(input);
         if (holdReviewer) {
           await new Promise<void>(resolve => {
             releaseReviewer = resolve;
@@ -577,17 +663,23 @@ describe('@dsh-workbench/quality-gate', () => {
       });
 
       // Attempt 1 & 2 (maxRetries=2): 不变量失败 + 裁判 pass 绝不可覆盖失败；第2次升级 tier1_direction。
-      const changed = ['src/core.ts', '.workbench/notes/a.md', '.git/HEAD', '.env.local'];
+      const changed = ['src/core.ts', '.workbench/architecture.json', '.workbench/notes/a.md', '.workbench/local/state.db', '.git/HEAD', '.env.local'];
       const r1 = await svc.evaluatePrePrGate({
         ticketId: 'T-SVC-1',
         workspaceRoot: workspace,
+        runDuplicateCheck: true,
         changedPaths: changed,
         maxRetries: 2,
       });
       expect(r1.verdict).toBe('retry');
       expect(r1.rescueTier).toBeUndefined();
       expect(r1.reviewerSessionId).toBe('rev-sess-42');
-      expect(receivedPaths[0]).toEqual(['src/core.ts']);
+      expect(r1.duplicateCheck?.status).toBe('advisory');
+      expect(reviewerInputs).toHaveBeenNthCalledWith(1, expect.objectContaining({
+        changedPaths: expect.arrayContaining(['src/core.ts', '.workbench/architecture.json', '.workbench/notes/a.md']),
+        advisoryEvidence: expect.anything(),
+      }));
+      expect(reviewerInputs.mock.calls[0]![0].changedPaths).toHaveLength(3);
 
       const r2 = await svc.evaluatePrePrGate({
         ticketId: 'T-SVC-1',
@@ -676,7 +768,7 @@ describe('@dsh-workbench/quality-gate', () => {
     }
   });
 
-  it('Cordis tools.guard 封锁 Reviewer 图谱/笔记工具，Per-Agent K3 采集器按窗口精确配对', async () => {
+  it('Cordis tools.guard 允许 Reviewer 只读查验并拦截写入与受限路径，Per-Agent K3 采集器按窗口精确配对', async () => {
     const tracker = createAgentK3Tracker();
     expect(effectsOf(tracker.snapshot('cold-agent'))).toBe('unknown');
 
@@ -687,7 +779,6 @@ describe('@dsh-workbench/quality-gate', () => {
     tracker.recordToolResult('worker-1', 'read', { callId: 'call-1', isError: false });
     expect(effectsOf(tracker.snapshot('worker-1'))).toBe('none');
 
-    // Cordis 集成验证：tools.guard 禁止 Reviewer 调用 graph_look/graph_find/note_record，且 K3 驱动预检通过与拦截。
     const ctx = new Context();
     const guards: Array<(exec: unknown) => unknown> = [];
     (ctx as unknown as { provide(name: string, val: unknown): void }).provide('tools', {
@@ -705,43 +796,44 @@ describe('@dsh-workbench/quality-gate', () => {
     });
 
     try {
-      // Reviewer tools.guard 封锁全部 5 个 M2 图谱/维护工具，以及 paths/cwd/bash 中的 .workbench 路径。
-      for (const forbidden of ['graph_look', 'graph_find', 'note_record', 'graph_lint', 'graph_maintain']) {
-        const blocked = guards
-          .map(fn =>
-            fn({
-              name: forbidden,
-              arguments: {},
-              agent: { id: 'reviewer-main', preset: 'dsh-workbench-reviewer' },
-            }),
-          )
-          .find(Boolean) as { info?: { code?: string } } | undefined;
-        expect(blocked?.info?.code).toBe('REVIEWER_TOOL_DENIED');
+      const toolDenied = { info: { code: 'REVIEWER_TOOL_DENIED' } };
+      const pathDenied = { info: { code: 'REVIEWER_PATH_DENIED' } };
+      for (const name of ['graph_look', 'graph_find', 'graph_lint']) {
+        expect(reviewerGuardDecision(guards, name), name).toBeUndefined();
+      }
+      expect(reviewerGuardDecision(guards, 'read', { path: '.workbench/architecture.json' })).toBeUndefined();
+      for (const name of ['note_record', 'graph_maintain', 'write', 'edit', 'patch']) {
+        expect(reviewerGuardDecision(guards, name), name).toMatchObject(toolDenied);
       }
 
-      for (const pathCall of [
-        { name: 'read', arguments: { paths: ['src/a.ts', '.workbench/notes/sentinel/secret.md'] } },
-        { name: 'grep', arguments: { cwd: '.workbench/notes', query: 'secret' } },
-        { name: 'bash', arguments: { command: 'cat .workbench/notes/sentinel/secret.md' } },
-        { name: 'workspace_diff', arguments: { prefix: '.workbench' } },
-        { name: 'code_symbols', arguments: { prefix: '.workbench/notes' } },
-      ]) {
-        const blocked = guards
-          .map(fn =>
-            fn({
-              ...pathCall,
-              agent: { id: 'reviewer-main', preset: 'dsh-workbench-reviewer' },
-            }),
-          )
-          .find(Boolean) as { info?: { code?: string } } | undefined;
-        expect(blocked?.info?.code).toBe('REVIEWER_PATH_DENIED');
+      for (const shell of ['bash', 'pwsh', 'sh', 'shell', 'exec']) {
+        for (const command of ['pnpm test', 'git diff', 'tsc --noEmit', 'rg foo src']) {
+          expect(reviewerGuardDecision(guards, shell, { command }), `${shell}: ${command}`).toBeUndefined();
+        }
+        for (const command of ['rm -rf tmp', 'git commit -m x', 'echo a > src/a.ts', 'bash -c pwd']) {
+          expect(reviewerGuardDecision(guards, shell, { command }), `${shell}: ${command}`).toMatchObject(toolDenied);
+        }
+        for (const command of [
+          'cat .env', 'ls .workbench/local', 'cat .git/config',
+          'cat ../secret', 'cat /etc/passwd', 'grep -f/etc/passwd src/a.ts',
+        ]) {
+          expect(reviewerGuardDecision(guards, shell, { command }), `${shell}: ${command}`).toMatchObject(pathDenied);
+        }
+      }
+
+      for (const path of ['.workbench/local/db.sqlite', '.git/config']) {
+        expect(reviewerGuardDecision(guards, 'read', { paths: ['src/a.ts', path] }), path).toMatchObject(pathDenied);
+      }
+      expect(reviewerGuardDecision(guards, 'grep', { cwd: '.workbench/local', query: 'state' })).toMatchObject(pathDenied);
+      for (const name of ['workspace_diff', 'code_symbols']) {
+        expect(reviewerGuardDecision(guards, name, { prefix: '.workbench/local' }), name).toMatchObject(pathDenied);
       }
 
       // 显式非 reviewer preset 优先于 reviewer-* ID 前缀，不应误触发 Reviewer 禁令。
       const nonReviewerAllowed = guards
         .map(fn =>
           fn({
-            name: 'graph_look',
+            name: 'note_record',
             arguments: {},
             agent: { id: 'reviewer-named-scribe', preset: 'dsh-workbench-scribe' },
           }),
@@ -1154,7 +1246,7 @@ describe('@dsh-workbench/quality-gate', () => {
       expect(nullAnchorBlocked.blockers).toContain('anchor_unknown');
 
       // 3) 真实 Cordis 插件：codeAnalysis + qualityGate 共存时普通工具放行；PR 拦截若仍有历史 open 复核则拒绝；
-      // Reviewer guards 拦截非 dsh-workbench-reviewer-skill 的 skill 工具调用。
+      // Reviewer 可以读取工作区规范，守卫拦截写入角色的内置技能。
       const ctx = new Context();
       const guards: Array<(exec: unknown) => unknown> = [];
       ctx.provide('tools', {
@@ -1199,36 +1291,22 @@ describe('@dsh-workbench/quality-gate', () => {
         expect(pr2.kind).toBe('deny');
         expect(pr2.reason).toContain('unknown_call_review_pending');
 
-        const revSkillBlock = guards
-          .map(g => g({ name: 'skill', arguments: { name: 'custom-workspace-skill' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
-          .find(Boolean) as { info?: { code?: string } } | undefined;
-        expect(revSkillBlock?.info?.code).toBe('REVIEWER_TOOL_DENIED');
-
-        const revBuiltinSkillAllow = guards
-          .map(g => g({ name: 'skill', arguments: { name: 'dsh-workbench-reviewer-skill' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
-          .find(Boolean);
-        expect(revBuiltinSkillAllow).toBeUndefined();
-
-        // 4) Reviewer 在混合变更（源码 + .workbench/ 笔记）工作树下：
-        //    - presets 已移除 bash，同时 tools.guard 对全部 REVIEWER_SHELL_TOOLS（含 pnpm/vitest/find/git）无条件封锁；
-        //    - workspace_diff(excludeKnowledgeDir: true) 彻底隐藏 .workbench/ 路径与内容。
-        for (const deniedShellCmd of [
-          'git diff',
-          "find . -name '*.md' -exec cat {} +",
-          'grep -rn secret .',
-          'pnpm test',
-          'vitest run',
-          'pytest -q',
-        ]) {
-          const shellBlocked = guards
-            .map(g => g({ name: 'bash', arguments: { command: deniedShellCmd }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
-            .find(Boolean) as { info?: { code?: string } } | undefined;
-          expect(shellBlocked?.info?.code).toBe('REVIEWER_TOOL_DENIED');
+        for (const name of ['dsh-workbench-reviewer-skill', 'rework-triage']) {
+          expect(reviewerGuardDecision(guards, 'skill', { name }), name).toBeUndefined();
         }
-        const refBlocked = guards
-          .map(g => g({ name: 'bash', arguments: { command: 'cat .workbench/notes/secret.md' }, agent: { id: 'rev-1', preset: 'dsh-workbench-reviewer' } }))
-          .find(Boolean) as { info?: { code?: string } } | undefined;
-        expect(refBlocked?.info?.code).toBe('REVIEWER_PATH_DENIED');
+        for (const name of ['dsh-workbench-worker-skill', 'dsh-workbench-scribe-skill', 'dsh-workbench-advisor-skill', 'dsh-workbench-secretary-skill', '']) {
+          expect(reviewerGuardDecision(guards, 'skill', { name }), `skill '${name}'`).toMatchObject({
+            info: { code: 'REVIEWER_TOOL_DENIED' },
+          });
+        }
+        expect(reviewerGuardDecision(guards, 'bash', { command: 'rm -rf /tmp/x' })).toMatchObject({
+          info: { code: 'REVIEWER_TOOL_DENIED' },
+        });
+        expect(reviewerGuardDecision(guards, 'bash', { command: 'cat .workbench/local/state.db' })).toMatchObject({
+          info: { code: 'REVIEWER_PATH_DENIED' },
+        });
+
+        // 4) 显式设置 excludeKnowledgeDir 时，混合变更的 diff 仅包含源码。
 
         const mixedDir = await mkdtemp(join(tmpdir(), 'dsh-wb-rev-mixed-'));
         try {

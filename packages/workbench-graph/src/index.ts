@@ -217,20 +217,15 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
 
     const role = resolveWorkbenchRole(agent);
 
-    // 独立审阅者（dsh-workbench-reviewer / reviewer-*）必须与 .workbench/ 知识目录完全隔离，既不挂知识工具，也不注入陈旧摘要。
-    if (role === 'reviewer') {
-      return;
-    }
-
     if (config.registerTools !== false && typeof agent.ctx?.tools?.register === 'function') {
       const resolveRoot = (exec: DshToolRunContext): string =>
         resolveAgentWorkspaceRoot(ctx, exec.agent ?? agent, config.defaultWorkspaceRoot);
       const resolveLineRef = (exec: DshToolRunContext): string | undefined =>
         resolveAgentLineRef(ctx, exec.agent ?? agent);
       const baseTools = createWorkbenchGraphTools(service, resolveRoot, { actorRole: role, resolveLineRef });
-      // 秘书保持只读（仅挂 graph_look / graph_find），不挂写笔记工具；Scribe 额外挂载维护工具；Worker 保持 3 个 M2 工具。
+      // Reviewer 仅在第二轮按需查询知识。Secretary 使用 note_record 留存人工决策。
       const toolsToRegister =
-        role === 'secretary'
+        role === 'reviewer'
           ? baseTools.filter(t => t.name !== 'note_record')
           : baseTools;
       for (const tool of toolsToRegister) {
@@ -245,6 +240,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
 
     if (
       config.injectStaleContext !== false
+      && role !== 'reviewer'
       && !isMasterAgent(agent)
       && typeof agent.ctx?.systemPrompt?.context === 'function'
     ) {
@@ -277,7 +273,7 @@ export function apply(ctx: Context, config: WorkbenchGraphConfig = {}): void {
   // 事件监听独立于 registerTools，保证写入 .workbench/、依据源码或运行 shell 后能异步合并触发对账。
   const offToolResult = ctxLike.on('tools/result', (rawExec, rawResult) => {
     const exec = rawExec as { name?: unknown; arguments?: unknown; args?: unknown; agent?: DshAgentLike } | undefined;
-    // Reviewer 四层盲审隔离：事件钩子最先拦截，禁止读取任何知识库元数据或触发对账探测。
+    // Reviewer 的只读查询与验证命令无需触发知识对账。
     if (isReviewerAgent(exec?.agent)) return;
 
     const result = rawResult as { isError?: unknown } | undefined;

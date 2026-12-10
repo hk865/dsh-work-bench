@@ -15,7 +15,7 @@
 1. **要维护一份“活的架构地图 + 锚定笔记”**：不仅记录系统有哪些模块、各自负责什么边界、对外暴露什么接口、允许依赖谁，还要把设计决策、踩坑经验和跨模块调用链路直接挂到具体模块、接口或文件上。
 2. **要把“口头声明的架构”和“代码里真实的 `import`”对上号**：自动找出还没归属模块的新目录、声明外偷偷引入的跨模块依赖，以及不应该出现的循环依赖。
 3. **要在代码改完后知道“哪些旧知识可能过期了”**：用确定性算法算出脏清单，方便 Scribe 或人在合适时机复核，不用每次全仓让大模型重新读一遍。
-4. **要按角色控制“谁能看到多少、谁必须被屏蔽”**：让 Secretary / Advisor / Scribe 拿到紧凑够用的上下文，同时保证代码审查者（Reviewer）看不到未证实的架构假设，免得先入为主漏掉 Bug。
+4. **要按角色控制“谁能看到多少、谁必须被屏蔽”**：让 Secretary / Advisor / Scribe 拿到紧凑够用的上下文，Reviewer 则从空默认切片启动，先独立验证代码，再主动读取正式契约和人类决策。这样既保留了初审的独立性，也能查出与当前实现不符的知识。
 
 为了做成这 4 件事，`workbench-graph` 用 `.workbench/` 明文保存知识真源，用 SQLite 加速检索并保存跨包状态。[knowledge-storage.ts](../../packages/workbench-graph/src/knowledge-storage.ts) 根据 `knowledgeMode: auto | repo | shadow | off` 选择存储位置：`auto` 自动选择，`repo` 使用仓内 `.workbench/`，`shadow` 使用仓外 `$DSH_HOME/workbench-shadows/<repoHash>/.workbench`，`off` 关闭知识存储。Shadow 模式沿用同一套明文布局，知识文件与本地索引都留在仓外，Git 工作树保持干净。
 
@@ -105,12 +105,12 @@
 - **`Worker` / `Advisor`（3 工具）**：`graph_look`、`graph_find`、`note_record`（`Master` / `unknown` 当前亦挂此 3 工具）。
   - `graph_look`：支持 `view = 'doc' | 'tree' | 'trace'`、`direction = 'downstream' | 'upstream'` 与 `cursor` 分页；按目标下钻看架构总览、`module:<id>` 3 层 Doc（`docOrder` 置顶 + 4 语义章节 + `extraAnchors` 相关说明 + 子资源下钻 + `<= 12 KiB` 块分页）、`module:<id>`/`file:<path>` 零冷扫描 `Tree`（formal/import 聚合、`downstream` 折叠 `typeOnly` / `upstream` 保留 `[typeOnly]`、`↺` 环 vs `[已见]` 钻石、非根 Hub `>= 32` 止步、`⚡` 动态桥接）、`trace:<flowId>` / `note:<flowId>(view='trace')` 逐步独立 `Trace`，或 `file:<path>` / `note:<id>`（均控制输出在 `16 KiB` 预算内；`depth=1` 0 次 `codeAnalysis` 调用，`depth=2` 将 `observed.symbols` 直接渲染进 `summary`）。
   - `graph_find`：支持 `format = 'json' | 'md'`（`md` 输出 `<= 8 KiB` 卡片边界对齐 Markdown，带 `supersededCount` 与 `staleMatchCount`）；按粗粒度相关性优先、同梯队 `verified > observed > pending > stale` 排序，并在截断前执行安全 `supersedes` 同域折叠（默认 20 条、上限 50 条）。
-  - `note_record`：原子创建或修订一条结构化笔记，支持 `doc_order`、`basis_policy`、`steps`、`supersedes` 与 `expected_write_rev` 乐观锁；仅 `basis_paths` / `extra_anchors` 在工具层严格区分“省略沿用原值 vs `[]` 清空”，省略 `kind` 时保留既有笔记原 `kind`（仅新建默认 `'understanding'`，且禁止将含 `steps` 的 `'flow'` 改为其他类型）。所有非 `scribe`/`human` 的角色（含 Worker / Advisor / Reviewer / 未绑定 `'unknown'`）均禁止写入 `trust_state='verified'` 或声明 `supersedes`，修订 `verified` 笔记自动重置为 `observed` 并剥离 `verifiedBy` 与库内 `verifiedBlobSha`，且 `supersedes` 拒绝自引用、磁盘缺失/损坏目标与成环。
-- **`Secretary`（只读 2 工具）**：仅挂载 `graph_look`、`graph_find`（插件显式过滤 `note_record`）。
+  - `note_record`：原子创建或修订一条结构化笔记，支持 `doc_order`、`basis_policy`、`steps`、`supersedes` 与 `expected_write_rev` 乐观锁；仅 `basis_paths` / `extra_anchors` 在工具层严格区分“省略沿用原值 vs `[]` 清空”，省略 `kind` 时保留既有笔记原 `kind`（普通新笔记默认 `'understanding'`，Secretary 新建对齐笔记默认 `'decision'`。含 `steps` 的 `'flow'` 禁止改为其他类型）。所有非 `scribe`/`human` 的角色（含 Worker / Advisor / Reviewer / 未绑定 `'unknown'`）均禁止写入 `trust_state='verified'` 或声明 `supersedes`，修订 `verified` 笔记自动重置为 `observed` 并剥离 `verifiedBy` 与库内 `verifiedBlobSha`，且 `supersedes` 拒绝自引用、磁盘缺失/损坏目标与成环。
+- **`Secretary`（3 个图工具，预设共 9 个工具）。** `graph_look` 和 `graph_find` 用来核实已有约束，`note_record` 保存这次与用户对齐的结果。允许 `decision`、`preference`、`open_question`、`tradeoff`、`convention`，新建省略类型时取 `decision`，以 `trust_state: 'observed'` 写入。禁止写 `flow`、`link`、`reflection`，禁止设 `verified` 或声明 `supersedes`。Secretary 无 `graph_maintain` 或源码写权限，不能改正式架构图。
 - **`Scribe`（全部 5 工具）**：在基础 3 工具外额外挂载园丁维护专属 2 工具：
   - `graph_lint`：跑一遍确定性 P0/P1/P2 知识库体检，输出待修剪清单（工具暴露body/note数/模块字节三项阈值覆盖）；
   - `graph_maintain`：执行结构化维护操作——全量替换架构/模块文件（`upsert_architecture` / `upsert_module`）、核验并清脏笔记（`verify_note`，支持 `expected_write_rev` 与四态返回）、**从索引删行并 `unlink` 磁盘明文的旧笔记删除（`archive_note`，不搬去归档副本，支持 `expected_write_rev`）**，以及自动深化模块到 2 层（`deepen_architecture`）。
-- **`Reviewer`（0 工具）**：以上工具全部不挂载，`tools/result` 钩子最先放行跳过且零读库，所有只读上下文切片全被拒绝并固定回传 `restricted`。
+- **`Reviewer`（2 个只读图工具，预设共 9 个工具）。** `defaultContextSlices: []` 避免第一阶段被动收到旧摘要。第二阶段用 `graph_find` 找到人类决策，用 `graph_look` 核对正式契约与依据，指出需由 Scribe 重验的条目。`hideKnowledgeDir: false` 开放正式知识读取，`note_record` 与 `graph_maintain` 均不挂载。
 - **宿主陈旧摘要上下文**：除基础工具外，插件另在非 `Master`、非 `Reviewer` 会话的 `systemPrompt.context(order: 90)` 注入最多 **8 条**待核验路径摘要（超出附余数，干净时为空串）。
 
 ### 3.2 面向其他 4 个模块暴露的服务与联动闭环
@@ -128,7 +128,7 @@ flowchart LR
   CA -->|"ProjectFileGraphV1 / PathBoundary / 签名指纹"| WG
   WG -->|"SqlCodeIndexStore (L2 缓存表)"| CA
   WG -->|"getSqlStore() + ContextProvider + Overlay/Scribe"| RE
-  WG -->|"getSqlStore() + compareArchitecture() + 盲审屏蔽"| QG
+  WG -->|"共享门禁流水与正式架构差异证据"| QG
   WG -->|"语义链 / verifyNote(human) / traceDiff"| UI
 ```
 
@@ -136,7 +136,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **`@dsh-workbench/code-analysis`** | 1. 注入 `SqlCodeIndexStore`（[index.ts](../../packages/workbench-graph/src/index.ts#L202)）<br>2. 消费 `ProjectFileGraphV1`、`PathBoundary`、`computeSymbolSignatureMapFromBytes` / `computeSymbolSignatureMap`、`gitBlobId` | 为静态分析提供第 6 张表做 L2 缓存；同时用真实导入边、符号列表与声明签名支撑建图、`Formal vs Observed` 对比、`basisFiles` 漂移评估以及语义 `link`/`flow` 核验。 |
 | **`@dsh-workbench/roles-epic`** | 1. 共享 `getSqlStore()`（[roles-epic/src/index.ts](../../packages/roles-epic/src/index.ts#L350-L352)）<br>2. 消费 `createRoleContextProvider`（[roles-epic/src/index.ts](../../packages/roles-epic/src/index.ts#L586-L596)；图包入口 [service.ts](../../packages/workbench-graph/src/service.ts#L245)）<br>3. 调度 `projectWorktreeOverlay` / `detectOverlayCollisions` / `buildScribeInvalidationBatch` / `recordEpicReflection` | 两包共用同一 SQLite；Secretary/Advisor/Scribe 由 `roles-epic` 在 `12 KiB` 尾部总预算内拉取 `architecture` / `stale` / `domain` / `project` / `shared_contracts`（单切片上限 `64 KiB`）；阶段/Pre-PR 自动汇总 `<= 16 KiB` 批清单并在 `epic_completed` 写入反思。 |
-| **`@dsh-workbench/quality-gate`** | 1. 门禁启用 `arch:formal_diff` 时调用 `compareArchitecture(..., { freshnessMode: 'strict', persistSnapshot: false })`（[gate-service.ts](../../packages/quality-gate/src/gate-service.ts#L535)）<br>2. 共享库与延迟注入（[quality-gate/src/index.ts](../../packages/quality-gate/src/index.ts#L207)） | 当配置启用时将正式架构中的越界依赖、`cycle` 与严重目录冲突拦在 PR 前；同时共守 Reviewer 四层隔离。 |
+| **`@dsh-workbench/quality-gate`** | 1. 门禁启用 `arch:formal_diff` 时调用 `compareArchitecture(..., { freshnessMode: 'strict', persistSnapshot: false })`（[gate-service.ts](../../packages/quality-gate/src/gate-service.ts#L535)）<br>2. 共享库与延迟注入（[quality-gate/src/index.ts](../../packages/quality-gate/src/index.ts#L207)） | 启用 `runFormalDiff` 时报告未声明依赖、依赖环和目录冲突。`formalDiffMode` 默认 `'advisory'`，门禁将发现写入 `advisoryEvidence` 并生成 `[ADVISORY]` 摘要，供 Reviewer 判断契约是否被违反。显式 `'blocking'` 时该项失败直接阻断。 |
 | **`@dsh-workbench/workbench-ui`** | 1. 架构、深化与语义链路由（[routes-architecture.ts](../../packages/workbench-ui/src/adapter/routes-architecture.ts#L174-L217) / [#L295-L312](../../packages/workbench-ui/src/adapter/routes-architecture.ts#L295-L312)）<br>2. 决策批准卡分派（[routes-requests-decisions.ts](../../packages/workbench-ui/src/adapter/routes-requests-decisions.ts#L481-L486)）<br>3. Eval 轨迹导出调用 `compareArchitecture`（[trace-exporter.ts](../../packages/workbench-ui/src/trace-exporter.ts#L459-L466)） | UI 直接展示架构和 `flow`/`link`、触发建图深化；人审批 `note_review` 选 `verify_note` 时调 `verifyNote(..., { actorRole: 'human', updatedBy: 'human' })` 清脏；Eval 导出器把前后架构 diff 打包进评测报告（DSH `0.2.3` 会话归档回退、跨站 403 与 D10 布局能力属 UI 包，见 UI 导读）。 |
 
 ---
@@ -197,7 +197,7 @@ sequenceDiagram
 
 1. **校验与排队**：检查锚点格式和路径安全性（拒绝对 `.git`、`.workbench/local`、`.env` 的访问），再用 `withNoteLock` 结合进程内互斥队列与宿主每 UID 隔离临时锁目录 `<tmpdir>/dsh-workbench-locks-<uid>/<repoKey>/<sha>.lock`（目录 fd 逐段 `O_DIRECTORY|O_NOFOLLOW` + UID 校验，Linux 下绑定 `/usr/bin/flock` 排他锁且父进程保留 `lockFh` 直至子进程退出后释放、活租约 `lease.isValid()` 检测，非 Linux 回退 `O_CREAT|O_EXCL|O_NOFOLLOW|O_NONBLOCK` + 死进程 PID 回收）串行化写操作；涉及 `supersedes` 时按全局 `scope:__supersedes_root__` -> `note:<noteId>` 规范序加锁并逐跳查盘校验无环，同时用 [resolveUniqueNoteLocation](../../packages/workbench-graph/src/knowledge-store-ops.ts#L119) 查盘核库，发现同名多副本立即拒绝。
 2. **双保险防覆盖**：若传了 `expectedWriteRev`，先核对 SQLite `write_rev`，再读磁盘原文件算 `gitBlobId`；哪怕 `write_rev` 没变，只要磁盘文件内容已经被外部编辑器改过，立刻返回 `status: 'conflict'`，逼调用方先对账看清楚再写。
-3. **保留既有字段并采样依据指纹**：无论是 `runRecordNote` 服务层还是 `note_record` 工具层，修订已有 `noteId` 时省略 `kind`、`basisPaths`、`extraAnchors`、`supersedes` 均**沿用原值**（其中 `basisPaths` / `extraAnchors` 显式传 `[]` 清空，新建默认 `kind: 'understanding'`，且禁止将含 `steps` 的 `'flow'` 改为其他类型）。随后采集 SHA-1 与可选公开声明指纹写入笔记头。所有非 `scribe`/`human` 的角色（含 `'unknown'` 缺省角色 / Worker / Advisor / Reviewer）均禁止写入 `verified` 或声明/清除 `supersedes`，且修订既有 `verified` 笔记省略 `trustState` 时仅在实质内容零改动（如仅改 `docOrder`）且服务端基线一致（非 `needs_verification` 且 `meta_json.verifiedBlobSha === row.blob_sha === prevDiskSha`）时可保留 `verified` 与原 `verifiedBy`，一旦实质内容变化立即降为 `'observed'` 并剥离 `verifiedBy` / `verifiedBlobSha`。
+3. **保留既有字段并采样依据指纹**：无论是 `runRecordNote` 服务层还是 `note_record` 工具层，修订已有 `noteId` 时省略 `kind`、`basisPaths`、`extraAnchors`、`supersedes` 均**沿用原值**（其中 `basisPaths` / `extraAnchors` 显式传 `[]` 清空，普通新笔记默认 `kind: 'understanding'`，Secretary 新建对齐笔记默认 `kind: 'decision'`。含 `steps` 的 `'flow'` 禁止改为其他类型）。随后采集 SHA-1 与可选公开声明指纹写入笔记头。所有非 `scribe`/`human` 的角色（含 `'unknown'` 缺省角色 / Worker / Advisor / Reviewer）均禁止写入 `verified` 或声明/清除 `supersedes`，且修订既有 `verified` 笔记省略 `trustState` 时仅在实质内容零改动（如仅改 `docOrder`）且服务端基线一致（非 `needs_verification` 且 `meta_json.verifiedBlobSha === row.blob_sha === prevDiskSha`）时可保留 `verified` 与原 `verifiedBy`，一旦实质内容变化立即降为 `'observed'` 并剥离 `verifiedBy` / `verifiedBlobSha`。
 4. **先原子落盘，再带 CAS 更新索引**：落盘前及 `store.atomic()` 事务内双检活租约 `lease.isValid()` 与 `doc_id`/`write_rev` CAS，通过后写入 `workbench_knowledge_files`（`write_rev + 1`、服务端写入 `verifiedBlobSha`）并同步刷新 `workbench_notes_fts`；若发生 SQLite 异常或 CAS 冲突，仅在活租约 `lease.isValid()` 有效、磁盘仍为未提交 SHA 且库内行未偏离写前 `prevDbBlobSha` 时回滚磁盘，租约失效或并发已覆写时只调用 `markDirtyForObservation`。
 
 配套的核验入口 [runVerifyNote](../../packages/workbench-graph/src/note-ops.ts#L766) 严格校验显式 `actorRole` 属于 `'scribe' | 'human'`（缺省视作 `'unknown'` 拒绝，绝不从 `updatedBy` 反推权限），刷新 `basisHashes` / `basisSymbolDigests`、写入 `verifiedBy = actorRole` 与服务端 `verifiedBlobSha` 并清除脏标；[runArchiveNote](../../packages/workbench-graph/src/note-ops.ts#L1004) 按 `scope:__supersedes_root__` -> `note:<id>` 规范序加锁、守卫活 `lease.isValid()` 并拒绝归档仍被任意磁盘/索引 `supersedes` 引用的笔记。
@@ -228,7 +228,7 @@ sequenceDiagram
 不同角色只需要各自关心的最小切片：Secretary 订阅 `architecture_summary` 与 `project_memory`；Advisor 订阅 `architecture_summary`、`stale_knowledge`、`domain_knowledge` 与 `project_memory`；Scribe 订阅 `stale_knowledge`、`notes_digest` 与 `architecture_summary`；非 Reviewer 角色还会追加 `shared_contracts`。[service.ts `createRoleContextProvider`](../../packages/workbench-graph/src/service.ts#L245) 通过 [sliceUtf8ByCodePoints](../../packages/workbench-graph/src/context-projection.ts#L219) 按 Unicode 码点严格卡字节数（单切片硬上限 `64 KiB`），`stale_knowledge`、`notes_digest`、`shared_contracts` 的版本计算与分页已下推至 SQL 增量快照（`architecture_summary` 仍加载目录）；外部只读记忆源由多源融合按页返回并在单源失效时降级剔除，全部不可用才返 `unavailable`。消费端 `@dsh-workbench/roles-epic` 在 `12 KiB` 尾部总预算内注水分配。
 
 > **这一步沉淀出的不变量**
-> - **权限检查必须先于任何文件与 SQL 读取**：[context-projection.ts 权限契约](../../packages/workbench-graph/src/context-projection.ts#L49-L65) 在读库之前判定角色，一旦来者是 Reviewer，内置与非白名单切片直接回传固定空对象 `availability: 'restricted'`（外部源须同时满足 `containsKnowledgeAssumptions === false` 且 `allowedRoles` 显式含 `'reviewer'` 才放行），配合 `index.ts` 钩子早退、[quality-gate](quality-gate.md) `tools.guard` 与 [code-analysis](code-analysis.md) 路径过滤共守盲审边界。
+> - **权限检查必须先于任何文件与 SQL 读取**：[context-projection.ts 权限契约](../../packages/workbench-graph/src/context-projection.ts#L49-L65) 在读库之前判定角色，一旦来者是 Reviewer，内置与非白名单切片直接回传固定空对象 `availability: 'restricted'`（外部源须同时满足 `containsKnowledgeAssumptions === false` 且 `allowedRoles` 显式含 `'reviewer'` 才放行），这项检查约束被动上下文投影。Reviewer 第二阶段主动使用 `graph_look`、`graph_find` 的只读查询走角色工具权限。
 
 ---
 

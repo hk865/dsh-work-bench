@@ -43,7 +43,7 @@ export interface DshAgentLike {
   };
 }
 
-/** 显式 preset 优先判定是否为独立盲审 Reviewer，未声明 preset 时再回退到 reviewer-* 前缀。 */
+/** 显式 preset 优先判定 Reviewer 身份，未声明 preset 时再回退到 reviewer-* 前缀。 */
 function isReviewerAgent(agent?: DshAgentLike): boolean {
   if (typeof agent?.preset === 'string' && agent.preset.trim().length > 0) {
     return agent.preset.trim() === 'dsh-workbench-reviewer';
@@ -95,17 +95,15 @@ export function renderCodeSymbolsCompact(value: unknown): string {
 
 /**
  * 为指定 Agent 作用域创建 2 个扁平 DSH 工具（`code_symbols` 与 `workspace_diff`）。
- * `workspaceRoot`、审阅者强制 `strict` 策略与 `.workbench/` 隔离均通过可信闭包注入，绝不暴露给模型参数。
+ * 通过可信闭包解析工作区并为 Reviewer 强制 `strict` 新鲜度。工作区差异包含 `.workbench/` 契约与文档变更，供第二轮核对。
  */
 export function createCodeAnalysisTools(
   service: CodeAnalysisService,
   resolveWorkspaceRoot: (exec: DshToolRunContext) => string,
   registeredAgent?: DshAgentLike,
 ): DshToolDefinition[] {
-  const resolveReviewerPolicy = (exec: DshToolRunContext): { freshnessMode?: FreshnessMode; excludeKnowledgeDir?: true } =>
-    isReviewerAgent(exec.agent ?? registeredAgent)
-      ? { freshnessMode: 'strict', excludeKnowledgeDir: true }
-      : {};
+  const resolveReviewerPolicy = (exec: DshToolRunContext): { freshnessMode?: FreshnessMode } =>
+    isReviewerAgent(exec.agent ?? registeredAgent) ? { freshnessMode: 'strict' } : {};
   const codeSymbols: DshToolDefinition = {
     name: 'code_symbols',
     description:
@@ -177,7 +175,6 @@ export function createCodeAnalysisTools(
         || args['operation'] === 'calls'
           ? (args['operation'] as SymbolOperation)
           : undefined;
-      const { freshnessMode, excludeKnowledgeDir } = resolveReviewerPolicy(exec);
       const result = await service.querySymbols(
         root,
         {
@@ -189,8 +186,7 @@ export function createCodeAnalysisTools(
           ...(typeof args['line'] === 'number' ? { line: args['line'] } : {}),
           ...(typeof args['column'] === 'number' ? { column: args['column'] } : {}),
           ...(typeof args['offset'] === 'number' ? { offset: Math.max(0, args['offset']) } : {}),
-          ...(freshnessMode ? { freshnessMode } : {}),
-          ...(excludeKnowledgeDir ? { excludeKnowledgeDir: true } : {}),
+          ...resolveReviewerPolicy(exec),
           limit: typeof args['limit'] === 'number' ? Math.min(Math.max(1, args['limit']), 200) : 50,
         },
         exec.signal,
@@ -231,7 +227,6 @@ export function createCodeAnalysisTools(
     },
     execute: async (args, exec) => {
       const root = resolveWorkspaceRoot(exec);
-      const { freshnessMode, excludeKnowledgeDir } = resolveReviewerPolicy(exec);
       const prefix = typeof args['prefix'] === 'string' && args['prefix'].trim().length > 0
         ? args['prefix'].trim()
         : undefined;
@@ -240,8 +235,7 @@ export function createCodeAnalysisTools(
         {
           ...(typeof args['base_commit'] === 'string' ? { baseCommit: args['base_commit'] } : {}),
           ...(prefix ? { prefix } : {}),
-          ...(freshnessMode ? { freshnessMode } : {}),
-          ...(excludeKnowledgeDir ? { excludeKnowledgeDir: true } : {}),
+          ...resolveReviewerPolicy(exec),
           includeDuplicates: args['include_duplicates'] === true,
         },
         exec.signal,

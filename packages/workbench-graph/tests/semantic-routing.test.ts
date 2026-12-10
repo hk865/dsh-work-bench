@@ -339,7 +339,7 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
     expect(report.flowCoverage.verifiedFlowAndLinkNotes).toBe(0);
   });
 
-  it('插件层工具边界：Worker 3 工具(默认 observed)、Secretary 仅 2 只读工具、Scribe 5 工具(严格全量校验)、Reviewer 零工具', async () => {
+  it('mounts role-specific graph tools and enforces Secretary note permissions', async () => {
     await mkdir(join(repo, 'docs'), { recursive: true });
     await writeFile(join(repo, 'docs/PRD.md'), '# Spec\n', 'utf8');
 
@@ -382,8 +382,8 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
 
       expect(registered['worker']!.map(t => t.name)).toEqual(['graph_look', 'graph_find', 'note_record']);
       expect(registered['spoofedWorker']!.map(t => t.name)).toEqual(['graph_look', 'graph_find', 'note_record']);
-      expect(registered['secretary']!.map(t => t.name)).toEqual(['graph_look', 'graph_find']);
-      expect(registered['reviewer']!).toHaveLength(0);
+      expect(registered['secretary']!.map(t => t.name)).toEqual(['graph_look', 'graph_find', 'note_record']);
+      expect(registered['reviewer']!.map(t => t.name)).toEqual(['graph_look', 'graph_find']);
       expect(registered['scribe']!.map(t => t.name)).toEqual([
         'graph_look',
         'graph_find',
@@ -493,6 +493,34 @@ describe('M2 语义路由、basisHashes 漂移检测、Doc Linter 与 Scribe 维
       );
       expect(archiveRes['status']).toBe('archived');
       expect((await ctx.workbenchGraph.look(repo, 'note:worker-note-1')).status).toBe('not_found');
+
+      const secretaryNote = registered['secretary']!.find(t => t.name === 'note_record')!;
+      const execCtx = { signal: new AbortController().signal };
+      const note = {
+        anchor: 'module:app',
+        topic: 'PRD review',
+        conclusion: 'Use the PRD as the review baseline.',
+        basis_paths: ['docs/PRD.md'],
+        body: 'Agreed during planning.',
+      };
+      for (const kind of [undefined, 'decision', 'preference', 'open_question', 'tradeoff', 'convention']) {
+        const id = `secretary-${kind ?? 'default'}`;
+        const result = await secretaryNote.execute({ ...note, note_id: id, ...(kind ? { kind, trust_state: 'observed' } : {}) }, execCtx);
+        expect(result['status']).toBe('recorded');
+        const saved = await ctx.workbenchGraph.look(repo, `note:${id}`);
+        expect(saved.data['note']).toMatchObject({ kind: kind ?? 'decision', trustState: 'observed' });
+      }
+      for (const fields of [
+        { kind: 'flow' },
+        { kind: 'link' },
+        { kind: 'reflection' },
+        { kind: 'decision', trust_state: 'verified' },
+        { kind: 'decision', supersedes: 'secretary-decision' },
+      ]) {
+        const result = await secretaryNote.execute({ ...note, note_id: 'secretary-denied', ...fields }, execCtx);
+        expect(result['status'], JSON.stringify(fields)).toBe('rejected');
+      }
+      expect((await ctx.workbenchGraph.look(repo, 'note:secretary-denied')).status).toBe('not_found');
     } finally {
       await fork.dispose();
     }

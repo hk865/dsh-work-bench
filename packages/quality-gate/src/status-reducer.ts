@@ -185,13 +185,13 @@ export function reduceVerification(
       }
     }
 
-    if (outcome.status === 'failed') {
-      if (!failedKeys.includes(outcome.key)) {
-        failedKeys.push(outcome.key);
-      }
-      if (outcome.tier === 'deterministic' || outcome.tier === 'invariants') {
-        deterministicOrInvariantFailed = true;
-      }
+    // Advisory outcomes are indexed above, so they provide coverage without recording a failure.
+    if (outcome.status !== 'failed') continue;
+    if (!failedKeys.includes(outcome.key)) {
+      failedKeys.push(outcome.key);
+    }
+    if (outcome.tier === 'deterministic' || outcome.tier === 'invariants') {
+      deterministicOrInvariantFailed = true;
     }
   }
 

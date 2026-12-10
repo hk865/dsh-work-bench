@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as codeAnalysisPlugin from '../src/index.js';
 import { CodeAnalysisService, type DshToolDefinition } from '../src/index.js';
 
@@ -89,29 +89,17 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     expect(diffTool.output.render({}, diffResult)[0]?.text).toContain('src/index.ts');
   }, 20_000);
 
-  it('独立盲审 Reviewer 的 workspace_diff 与 code_symbols 严格过滤并拒绝 .workbench/ 哨兵内容', async () => {
-    const sentinelMarker = 'SENTINEL_SECRET_MARKER_9F3A7C';
-    await mkdir(join(repo, '.workbench/notes/sentinel'), { recursive: true });
-    await writeFile(
-      join(repo, '.workbench/notes/sentinel/secret.md'),
-      `# note\n${sentinelMarker}_BASELINE\n`,
-      'utf8',
-    );
-    await writeFile(
-      join(repo, '.workbench/notes/sentinel/hidden.ts'),
-      `export const ${sentinelMarker}_SYM = "${sentinelMarker}_LITERAL";\n`,
-      'utf8',
-    );
-    await execFileAsync('git', ['add', '.'], { cwd: repo });
-    await execFileAsync('git', ['commit', '-m', 'add sentinel knowledge files'], { cwd: repo });
+  it('uses strict Reviewer analysis and includes changed contract docs unless the service caller excludes them', async () => {
+    const contractPath = '.workbench/contracts/greeting.md';
+    await mkdir(join(repo, '.workbench/contracts'), { recursive: true });
+    await writeFile(join(repo, contractPath), 'Call greet(name).\n', 'utf8');
+    await execFileAsync('git', ['add', '-f', '--', contractPath], { cwd: repo });
+    await execFileAsync('git', ['commit', '-m', 'document greeting contract'], { cwd: repo });
 
-    // 修改源码与 .workbench 哨兵笔记，构造未提交差异。
-    await writeFile(join(repo, 'src/index.ts'), 'export function greet(name: string): string { return `hi! ${name}`; }\n', 'utf8');
-    await writeFile(
-      join(repo, '.workbench/notes/sentinel/secret.md'),
-      `# note\n${sentinelMarker}_MODIFIED\n`,
-      'utf8',
-    );
+    await writeFile(join(repo, 'src/index.ts'), 'export function welcome(name: string) { return name; }\n', 'utf8');
+    await writeFile(join(repo, contractPath), 'Call welcome(name).\n', 'utf8');
+    const diffSpy = vi.spyOn(ctx.codeAnalysis, 'analyzeWorkspaceDiff');
+    const symbolsSpy = vi.spyOn(ctx.codeAnalysis, 'querySymbols');
 
     const workerTools: DshToolDefinition[] = [];
     const reviewerTools: DshToolDefinition[] = [];
@@ -140,20 +128,19 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     expect(revDiffRes['status']).toBe('ready');
     const revChanges = revDiffRes['changes'] as Array<{ path: string }>;
     expect(revChanges.some(c => c.path === 'src/index.ts')).toBe(true);
-    expect(revChanges.some(c => c.path.startsWith('.workbench'))).toBe(false);
-    expect(JSON.stringify(revDiffRes)).not.toContain('.workbench');
-    expect(JSON.stringify(revDiffRes)).not.toContain(sentinelMarker);
+    expect(revChanges.map(c => c.path)).toContain(contractPath);
+    expect(diffSpy.mock.calls[0]).toContainEqual(expect.objectContaining({ freshnessMode: 'strict' }));
 
     const revSym = reviewerTools.find(t => t.name === 'code_symbols')!;
-    const revSymExplicit = await revSym.execute({ path: '.workbench/notes/sentinel/hidden.ts' }, { signal: ac.signal });
-    expect(revSymExplicit['status']).toBe('rejected');
+    symbolsSpy.mockClear();
+    const symbols = await revSym.execute({ path: 'src/index.ts' }, { signal: ac.signal });
+    expect(symbols['status']).toBe('ready');
+    expect(symbols['items']).toContainEqual(expect.objectContaining({ name: 'welcome' }));
+    expect(symbolsSpy.mock.calls[0]).toContainEqual(expect.objectContaining({ freshnessMode: 'strict' }));
 
-    const revSymPrefix = await revSym.execute({ prefix: '.workbench' }, { signal: ac.signal });
-    expect(revSymPrefix['status']).toBe('rejected');
-
-    // Reviewer 对 workspace_diff 传入 .workbench* prefix 同样必须被拒绝；Worker 则可使用合法 prefix 缩窄 diff 范围。
-    const revDiffKnowledgePrefix = await revDiff.execute({ prefix: '.workbench/notes' }, { signal: ac.signal });
-    expect(revDiffKnowledgePrefix['status']).toBe('rejected');
+    const filtered = await ctx.codeAnalysis.analyzeWorkspaceDiff(repo, { freshnessMode: 'strict', excludeKnowledgeDir: true });
+    expect(filtered.status).toBe('ready');
+    expect(filtered.changes.map(c => c.path)).toEqual(['src/index.ts']);
 
     const workerDiff = workerTools.find(t => t.name === 'workspace_diff')!;
     const workerScopedDiff = await workerDiff.execute({ prefix: 'src' }, { signal: ac.signal });
@@ -162,23 +149,21 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     expect(scopedChanges.some(c => c.path === 'src/index.ts')).toBe(true);
     expect(scopedChanges.some(c => c.path.startsWith('.workbench'))).toBe(false);
 
-    // 普通 Worker 不受 Reviewer 限制，workspace_diff 默认正常运行并返回更改清单。
     const workerDiffRes = await workerDiff.execute({}, { signal: ac.signal });
     expect(workerDiffRes['status']).toBe('ready');
-    expect((workerDiffRes['changes'] as Array<{ path: string }>).some(c => c.path === '.workbench/notes/sentinel/secret.md')).toBe(true);
+    expect(workerDiffRes['changes']).toContainEqual(expect.objectContaining({ path: contractPath }));
   }, 20_000);
 
-  it('workspace_diff gracefully handles committed symlinks and untracked __pycache__/*.pyc binaries while keeping blind Reviewer isolated', async () => {
+  it('includes changed docs alongside source when a committed symlink and untracked Python bytecode are present', async () => {
     const { symlink } = await import('node:fs/promises');
-    const sentinelPath = '.workbench/notes/sentinel/secret.md';
-    const sentinelMarker = 'BLIND_REVIEW_FALLBACK_SENTINEL';
-    await mkdir(join(repo, '.workbench/notes/sentinel'), { recursive: true });
-    await writeFile(join(repo, sentinelPath), 'Initial note\n', 'utf8');
+    const docPath = '.workbench/docs/greeting.md';
+    await mkdir(join(repo, '.workbench/docs'), { recursive: true });
+    await writeFile(join(repo, docPath), 'The greeting starts with hi.\n', 'utf8');
     await symlink('src/index.ts', join(repo, 'link-to-index.ts'));
-    await execFileAsync('git', ['add', '-f', '--', 'link-to-index.ts', sentinelPath], { cwd: repo });
-    await execFileAsync('git', ['commit', '-m', 'add symlink and reviewer isolation fixture'], { cwd: repo });
+    await execFileAsync('git', ['add', '-f', '--', 'link-to-index.ts', docPath], { cwd: repo });
+    await execFileAsync('git', ['commit', '-m', 'add symlink and greeting docs'], { cwd: repo });
 
-    await writeFile(join(repo, sentinelPath), `${sentinelMarker}\n`, 'utf8');
+    await writeFile(join(repo, docPath), 'The greeting starts with yo.\n', 'utf8');
     await mkdir(join(repo, 'src/__pycache__'), { recursive: true });
     await writeFile(join(repo, 'src/__pycache__/mod.cpython-312.pyc'), Buffer.from([0x00, 0xff, 0xfe, 0x01, 0x02]));
     await writeFile(join(repo, 'src/index.ts'), 'export function greet(name: string): string { return `yo ${name}`; }\n', 'utf8');
@@ -208,15 +193,14 @@ describe('dsh-workbench-code-analysis Cordis plugin', () => {
     expect(resAll['status']).toBe('ready');
     const workerPaths = (resAll['changes'] as Array<{ path: string }>).map(c => c.path);
     expect(workerPaths).toContain('src/index.ts');
-    expect(workerPaths).toContain(sentinelPath);
+    expect(workerPaths).toContain(docPath);
     expect(JSON.stringify(resAll)).not.toContain('.pyc');
 
     const rDiff = reviewerTools.find(t => t.name === 'workspace_diff')!;
     const resRev = await rDiff.execute({}, { signal: ac.signal });
     expect(resRev['status']).toBe('ready');
-    expect((resRev['changes'] as Array<{ path: string }>).some(c => c.path === 'src/index.ts')).toBe(true);
-    const reviewerOutput = JSON.stringify(resRev);
-    expect(reviewerOutput).not.toContain('.workbench');
-    expect(reviewerOutput).not.toContain(sentinelMarker);
+    const reviewerPaths = (resRev['changes'] as Array<{ path: string }>).map(c => c.path);
+    expect(reviewerPaths.sort()).toEqual([docPath, 'src/index.ts']);
+    expect(JSON.stringify(resRev)).not.toContain('.pyc');
   }, 20_000);
 });

@@ -1184,7 +1184,7 @@ describe('topology-views & hardening (single entity + 4 views + role/supersedes)
     expect(legacyTrace.summary).toContain('Legacy prose steps.');
   });
 
-  it('Group 10: Reviewer 四层隔离不变、各角色工具数 <= 10 且新参数在 tools.ts 端到端透传', async () => {
+  it('Group 10: Reviewer 只读查询且无被动上下文，各角色工具数 <= 10，工具参数端到端透传', async () => {
     const repo = await initGitRepo();
     tempDirs.push(repo);
 
@@ -1233,11 +1233,21 @@ describe('topology-views & hardening (single entity + 4 views + role/supersedes)
     emit('agent/created', { agent: mkAgent('scribe-1', 'dsh-workbench-scribe', byRole['scribe']!) });
     emit('agent/created', { agent: mkAgent('rev-1', 'dsh-workbench-reviewer', byRole['reviewer']!, reviewerPrompts) });
 
-    expect(byRole['reviewer']).toHaveLength(0);
-    expect(reviewerPrompts).toHaveLength(0);
-    expect(byRole['worker']!.length).toBeLessThanOrEqual(10);
-    expect(byRole['secretary']!.length).toBeLessThanOrEqual(10);
-    expect(byRole['scribe']!.length).toBeLessThanOrEqual(10);
+    expect(byRole['worker']).toHaveLength(3);
+    expect(byRole['secretary']).toHaveLength(3);
+    expect(byRole['scribe']).toHaveLength(5);
+    expect(byRole['reviewer']!.map(t => t.name)).toEqual(['graph_look', 'graph_find']);
+    expect(reviewerPrompts).toEqual([]);
+    for (const tools of Object.values(byRole)) {
+      expect(tools.length).toBeLessThanOrEqual(10);
+    }
+
+    const directNote = createWorkbenchGraphTools(ctx.workbenchGraph, () => repo).find(t => t.name === 'note_record')!;
+    const denied = await directNote.execute(
+      { anchor: 'file:src/core/calc.ts', kind: 'decision', topic: 'Calc API', conclusion: 'Keep add public.', body: 'Review finding.' },
+      { signal: new AbortController().signal, agent: mkAgent('rev-1', 'dsh-workbench-reviewer', []) },
+    );
+    expect(denied['status']).toBe('rejected');
 
     // 验证 note_record / graph_find(format='md') / graph_look(view='tree') 工具端到端可用且封堵 Worker 越权
     const workerNote = byRole['worker']!.find(t => t.name === 'note_record')!;

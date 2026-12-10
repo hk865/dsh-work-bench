@@ -426,39 +426,28 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
         }),
       );
 
-      // 触发真实 `agent/created` 生命周期：验证 Worker 获得工作区与图谱只读工具，而 Reviewer 仅获得代码只读工具、零图谱工具。
-      const workerTools: string[] = [];
-      const reviewerTools: string[] = [];
-      ctxLike.emit('agent/created', {
-        agent: {
-          id: 'worker-bind-1',
-          preset: 'dsh-workbench-worker',
-          session: { header: { cwd: tmpRepo } },
-          ctx: {
-            tools: {
-              register: (def: { name?: string }) => {
-                if (typeof def?.name === 'string') workerTools.push(def.name);
-                return () => undefined;
+      function collectMountedTools(role: 'worker' | 'reviewer' | 'secretary'): string[] {
+        const names: string[] = [];
+        ctxLike.emit('agent/created', {
+          agent: {
+            id: `${role}-bind-1`,
+            preset: `dsh-workbench-${role}`,
+            session: { header: { cwd: tmpRepo } },
+            ctx: {
+              tools: {
+                register: (def: { name?: string }) => {
+                  if (typeof def?.name === 'string') names.push(def.name);
+                  return () => undefined;
+                },
               },
             },
           },
-        },
-      });
-      ctxLike.emit('agent/created', {
-        agent: {
-          id: 'reviewer-bind-1',
-          preset: 'dsh-workbench-reviewer',
-          session: { header: { cwd: tmpRepo } },
-          ctx: {
-            tools: {
-              register: (def: { name?: string }) => {
-                if (typeof def?.name === 'string') reviewerTools.push(def.name);
-                return () => undefined;
-              },
-            },
-          },
-        },
-      });
+        });
+        return names;
+      }
+      const workerTools = collectMountedTools('worker');
+      const reviewerTools = collectMountedTools('reviewer');
+      const secretaryTools = collectMountedTools('secretary');
       expect(workerTools).toEqual(
         expect.arrayContaining([
           'code_symbols',
@@ -468,9 +457,9 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
           'note_record',
         ]),
       );
-      expect(reviewerTools).toEqual(expect.arrayContaining(['code_symbols', 'workspace_diff']));
-      expect(reviewerTools).not.toContain('graph_look');
-      expect(reviewerTools).not.toContain('graph_find');
+      expect(secretaryTools).toEqual(expect.arrayContaining(['graph_look', 'graph_find', 'note_record']));
+      expect(reviewerTools).toEqual(expect.arrayContaining(['code_symbols', 'workspace_diff', 'graph_look', 'graph_find']));
+      expect(reviewerTools).not.toContain('graph_maintain');
       expect(reviewerTools).not.toContain('note_record');
       expect(reviewerTools).not.toContain('graph_lint');
       expect(reviewerTools).not.toContain('epic_plan');
@@ -483,34 +472,34 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
         return undefined;
       };
 
-      // 1) 验证 Reviewer 四层隔离守卫：禁止图谱工具 / `.workbench/` 路径 / bash / 非 reviewer skill；放行普通源码读取。
-      const reviewerAgent = { id: 'reviewer-e2e', preset: 'dsh-workbench-reviewer' };
-      expect(runGuardChain({ name: 'graph_look', agent: reviewerAgent })).toMatchObject({
-        info: { code: 'REVIEWER_TOOL_DENIED' },
-      });
-      expect(
-        runGuardChain({ name: 'read', arguments: { path: '.workbench/notes/a.md' }, agent: reviewerAgent }),
-      ).toMatchObject({
-        info: { code: 'REVIEWER_PATH_DENIED' },
-      });
-      expect(
-        runGuardChain({ name: 'bash', arguments: { command: 'ls' }, agent: reviewerAgent }),
-      ).toMatchObject({
-        info: { code: 'REVIEWER_TOOL_DENIED' },
-      });
-      expect(
-        runGuardChain({ name: 'skill', arguments: { name: 'custom-worker' }, agent: reviewerAgent }),
-      ).toMatchObject({
-        info: { code: 'REVIEWER_TOOL_DENIED' },
-      });
-      expect(
-        runGuardChain({ name: 'skill', arguments: { name: 'dsh-workbench-reviewer-skill' }, agent: reviewerAgent }),
-      ).toBeUndefined();
-      expect(
-        runGuardChain({ name: 'read', arguments: { path: 'src/index.ts' }, agent: reviewerAgent }),
-      ).toBeUndefined();
+      // 1) Reviewer 可读取源码和项目知识，并运行验证命令。
+      const reviewerAgent = { id: 'reviewer-e2e', preset: 'dsh-workbench-reviewer', session: { header: { cwd: tmpRepo } } };
+      const review = (name: string, args: Record<string, unknown> = {}) =>
+        runGuardChain({ name, arguments: args, agent: reviewerAgent });
+      for (const name of ['graph_look', 'graph_find']) {
+        expect(review(name), name).toBeUndefined();
+      }
+      for (const path of ['src/index.ts', '.workbench/architecture.json', '.workbench/notes/a.md']) {
+        expect(review('read', { path }), path).toBeUndefined();
+      }
+      for (const command of ['git status', 'pnpm test']) {
+        expect(review('bash', { command }), command).toBeUndefined();
+      }
+      for (const name of ['custom-worker', 'dsh-workbench-reviewer-skill']) {
+        expect(review('skill', { name }), name).toBeUndefined();
+      }
 
-      // 2) 验证 `skills` Provider：非 Reviewer Worker 可发现 `rank: 180` `.workbench/skills/` 覆盖，Reviewer 严格隔离。
+      const toolDenied = { info: { code: 'REVIEWER_TOOL_DENIED' } };
+      for (const name of ['note_record', 'graph_maintain', 'write', 'edit']) {
+        expect(review(name), name).toMatchObject(toolDenied);
+      }
+      expect(review('bash', { command: 'rm -rf tmp' })).toMatchObject(toolDenied);
+      expect(review('skill', { name: 'dsh-workbench-worker-skill' })).toMatchObject(toolDenied);
+      for (const path of ['.workbench/local/db.sqlite', '.git/config']) {
+        expect(review('read', { path }), path).toMatchObject({ info: { code: 'REVIEWER_PATH_DENIED' } });
+      }
+
+      // 2) Worker 与 Reviewer 均能以 rank 180 发现仓库中的项目规范。
       expect(skillProviderFactories.length).toBeGreaterThan(0);
       const rolesEpicMod = loadedModules.get('dsh-workbench-roles-epic') as {
         registerWorkbenchSkillProvider: (
@@ -543,8 +532,12 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
         { defaultWorkspaceRoot: tmpRepo, roleKind: 'reviewer' },
       );
       const reviewerSkillList = await reviewerProviders[0]!().list({ cwd: tmpRepo });
-      expect(reviewerSkillList.some(s => s.name === 'custom-worker')).toBe(false);
-      expect(reviewerSkillList.every(s => s.name === 'dsh-workbench-reviewer-skill')).toBe(true);
+      expect(reviewerSkillList.find(s => s.name === 'custom-worker')).toMatchObject({ rank: 180 });
+      const reviewerSkillNames = reviewerSkillList.map(s => s.name);
+      expect(reviewerSkillNames).toContain('dsh-workbench-reviewer-skill');
+      for (const role of ['worker', 'scribe', 'advisor', 'secretary']) {
+        expect(reviewerSkillNames).not.toContain(`dsh-workbench-${role}-skill`);
+      }
 
       // 3) 验证真实 `tools/pre-execute` Pre-PR 门禁拦截与后续 `tools.guard` 阻断。
       const workerAgent = {

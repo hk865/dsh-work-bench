@@ -28,7 +28,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 describe('@dsh-workbench/roles-epic', () => {
-  it('enforces 6-9 tool budget on all 4 presets and hides .workbench/ on Reviewer', async () => {
+  it('keeps all four presets within 6–10 tools and gives Reviewer on-demand access to workspace knowledge', async () => {
     expect(WORKBENCH_ROLE_PRESETS).toHaveLength(4);
     expect(WORKBENCH_ROLE_PRESETS.map(p => [p.id, p.order])).toEqual([
       ['dsh-workbench-secretary', 92],
@@ -40,16 +40,20 @@ describe('@dsh-workbench/roles-epic', () => {
     for (const preset of WORKBENCH_ROLE_PRESETS) {
       expect(preset.allowTools.length).toBeGreaterThanOrEqual(6);
       expect(preset.allowTools.length).toBeLessThanOrEqual(10);
-      expect(preset.allowTools.length).toBeLessThanOrEqual(15);
       expect(preset.allowTools).toContain('skill');
     }
 
     const reviewer = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-reviewer')!;
-    expect(reviewer.hideKnowledgeDir).toBe(true);
-    expect(reviewer.allowTools).toHaveLength(6);
-    expect(reviewer.allowTools).not.toContain('bash');
-    expect(reviewer.allowTools).not.toContain('graph_look');
-    expect(reviewer.allowTools).not.toContain('graph_find');
+    expect(reviewer.hideKnowledgeDir).toBe(false);
+    expect([...reviewer.allowTools].sort()).toEqual([
+      'bash', 'code_symbols', 'glob', 'graph_find', 'graph_look', 'grep', 'read', 'skill', 'workspace_diff',
+    ]);
+
+    const secretary = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-secretary')!;
+    expect(secretary.hideKnowledgeDir).toBe(false);
+    expect(secretary.allowTools).toHaveLength(9);
+    expect(secretary.allowTools).toContain('note_record');
+    expect(secretary.allowTools).not.toContain('graph_maintain');
     expect(reviewer.defaultContextSlices).toEqual([]);
     expect(reviewer.communicationPolicy.canRequestHumanDecision).toBe(false);
     expect(reviewer.communicationPolicy.notifyChannel).toBe('folded_notify');
@@ -302,9 +306,13 @@ describe('@dsh-workbench/roles-epic', () => {
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('docs/modules/*.md');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('因果叙述顺序');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'scribe')?.content).toContain('Mermaid');
-    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')?.content).toContain('.workbench/');
-    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')?.content).toContain('证据先行核对清单');
-    expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')?.content).toContain('Mermaid');
+    const reviewerSkill = WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'reviewer')!.content;
+    expect(reviewerSkill).toMatch(/Pass\s*1[\s\S]*Pass\s*2/i);
+    expect(reviewerSkill).toMatch(/bash|shell/i);
+    expect(reviewerSkill).toMatch(/验证|核验|verif/i);
+    expect(reviewerSkill).toMatch(/只读|read[- ]only/i);
+    expect(reviewerSkill).toContain('graph_look');
+    expect(reviewerSkill).toContain('graph_find');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')?.content).toContain('blocked');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')?.content).toContain('observed');
     expect(WORKBENCH_ROLE_SKILLS.find(s => s.roleKind === 'worker')?.content).toContain('平实因果语言');
@@ -416,10 +424,8 @@ describe('@dsh-workbench/roles-epic', () => {
       expect(renderedAdvisorCtx).toContain('[architecture_summary @');
       expect(renderedAdvisorCtx).toContain('core-mod');
 
-      // Reviewer 排除 graph_look/graph_find 且绝不挂载 .workbench/ 动态上下文。
-      expect(reviewerRestrict).toHaveBeenCalledWith({
-        allow: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'skill'],
-      });
+      const reviewerPreset = WORKBENCH_ROLE_PRESETS.find(p => p.id === 'dsh-workbench-reviewer')!;
+      expect(reviewerRestrict).toHaveBeenCalledWith({ allow: reviewerPreset.allowTools });
       expect(reviewerContexts).toHaveLength(0);
 
       // 3 次技能注册：advisor + reviewer + worker（未污染重复次数）。
@@ -1023,12 +1029,20 @@ describe('@dsh-workbench/roles-epic', () => {
       const { existsSync } = await import('node:fs');
       expect(existsSync(join(repoA, 'delivered.ts'))).toBe(true);
 
-      // 3) Reviewer 角色隐藏 .workbench/skills/，且符号链接逃逸会被拦截。
+      // 3) Reviewer 可加载工作区项目规范，且不能通过符号链接读取工作区外的技能。
       const { symlink } = await import('node:fs/promises');
       await mkdir(join(repoA, '.workbench', 'skills'), { recursive: true });
-      await writeFile(join(repoA, '.workbench', 'skills', 'worker.md'), '---\nname: dsh-workbench-worker-skill\ndescription: override\n---\n# Override', 'utf8');
-      await writeFile(outsideFile, '# Secret Outside Skill', 'utf8');
+      await writeFile(join(repoA, '.workbench', 'skills', 'review-norms.md'), '---\nname: review-norms\ndescription: Project review conventions\n---\nCheck public API changes against the contract.', 'utf8');
+      await writeFile(outsideFile, '---\nname: escape\ndescription: Outside the workspace\n---\n# Outside Skill', 'utf8');
       await symlink(outsideFile, join(repoA, '.workbench', 'skills', 'escape.md'));
+
+      for (const role of ['reviewer', 'worker']) {
+        await writeFile(
+          join(repoA, '.workbench', 'skills', `custom-${role}.md`),
+          `---\nname: dsh-workbench-${role}-skill\n---\nWorkspace replacement`,
+          'utf8',
+        );
+      }
 
       let revProvider: rolesEpicPlugin.DshSkillProviderLike | null = null;
       const offRev = registerWorkbenchSkillProvider(
@@ -1046,7 +1060,18 @@ describe('@dsh-workbench/roles-epic', () => {
         { defaultWorkspaceRoot: repoA, roleKind: 'reviewer' },
       );
       const revList = await revProvider!.list({ cwd: repoA });
-      expect(revList.every(c => c.source === 'custom' && c.name === 'dsh-workbench-reviewer-skill')).toBe(true);
+      expect(revList.filter(c => c.source === 'custom').map(c => c.name)).toEqual(['dsh-workbench-reviewer-skill']);
+      const norms = revList.find(c => c.source === 'project-dsh' && c.name === 'review-norms');
+      const reviewerSkill = WORKBENCH_ROLE_SKILLS.find(skill => skill.roleKind === 'reviewer')!;
+      const reviewerCandidates = revList.filter(candidate => candidate.name === reviewerSkill.name);
+      expect(reviewerCandidates).toHaveLength(1);
+      expect(reviewerCandidates[0]).toMatchObject({ source: 'custom', rank: 550 });
+      expect((await revProvider!.get(reviewerCandidates[0]!, { cwd: repoA }))?.content).toBe(reviewerSkill.content);
+      expect(revList.map(candidate => candidate.name)).not.toContain('dsh-workbench-worker-skill');
+      expect(norms?.rank).toBe(180);
+      const loadedNorms = await revProvider!.get(norms!, { cwd: repoA });
+      expect(loadedNorms?.content).toContain('Check public API changes against the contract.');
+      expect(revList.map(c => c.name)).not.toContain('escape');
       offRev();
 
       let workerProvider: rolesEpicPlugin.DshSkillProviderLike | null = null;
@@ -1343,7 +1368,7 @@ describe('@dsh-workbench/roles-epic', () => {
     expect(revProjectSpy).not.toHaveBeenCalled();
   });
 
-  it('工作区 .workbench/skills/doc-and-semantics-style.md 可被渐进发现，且不绕过 Reviewer 隔离', async () => {
+  it('discovers the workspace documentation skill and honors an explicit workspace override opt-out', async () => {
     const repoRoot = resolve(import.meta.dirname, '..', '..', '..');
     const overrides = await loadWorkspaceSkillOverrides(repoRoot);
     const docStyle = overrides.find(s => s.name === 'dsh-workbench-doc-style');

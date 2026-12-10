@@ -123,7 +123,7 @@ flowchart LR
    - `workbench-graph` 注入 `['orchestrator']`，通过类型化适配器接口读取 `(ctx.orchestrator as OrchestratorRuntimeInternal).store`（单测下可直接传入 `:memory:` `DatabaseSync`），初始化 `workbench_*` 扩展表，并将版本号保存在 `kv['workbench-schema']`（当前版本 `3`，绝不改动上游 9 张表及 `kv['schema']`）。
 2. **PR 前门禁拦截（替代并不存在的 `before_pr`）**：
    - **源码实查结论**：上下游仓库均**不存在** `before_pr` / `beforePr` 钩子。Worker 是通过 `bash`/`pwsh` 执行 `gh pr create`（`worker-bin/gh`）并在 `orchestrator_report` 中回报 PR 编号（`src/app/tools/executor.ts:82-102`），而 `Engine` `DomainEvents` 是 `Runtime` 私有成员。
-   - **实现方案**：`quality-gate` 挂载 `ctx.on('tools/pre-execute', ...)`（waterfall）与 `ctx.tools.guard(...)`：当 `exec.agent?.id.startsWith('worker-')` 且（工具为 `bash`/`pwsh` 匹配 `gh pr create` / `git push`，或工具为 `orchestrator_report` 且 `pr_number != null || state === 'ready'`）时，执行确定性检查、正式架构 diff、重复代码检测与 K3/Reviewer 校验；不通过则在重试次数上限内返回 `{ kind: 'deny', reason }` 并透传原始命令与截断后 `stderr`，超限则升级为 `escalated`（转交人工/审阅者）。
+   - **实现方案**：`quality-gate` 挂载 `ctx.on('tools/pre-execute', ...)`（waterfall）与 `ctx.tools.guard(...)`：当 `exec.agent?.id.startsWith('worker-')` 且（工具为 `bash`/`pwsh` 匹配 `gh pr create` / `git push`，或工具为 `orchestrator_report` 且 `pr_number != null || state === 'ready'`）时，执行配置的命令与不变量检查，核对 K3 副作用，并按项目配置采集架构差异和重复候选。两项静态检查默认提供审阅证据，显式设为 `blocking` 的检查失败才直接阻断。必检项失败或审阅要求返工时，在重试次数上限内返回 `{ kind: 'deny', reason }` 并透传原始命令与截断后 `stderr`，超限则升级为 `escalated`（转交人工/审阅者）。
 3. **绕过 `tools.restrict()` 掩蔽**：
    - `Sessions.decorate`（`src/app/sessions.ts:263,293`）在 `ctx.on('agent/created')` 中对 `masterId`、`worker-<ticketId>` 及 Worker 子代理调用了 `agent.ctx.tools.restrict({ allow: ... })`，导致全局 `ctx.tools.register(...)` 工具不可见。
    - **实现方案**：面向会话的工具在 `ctx.on('agent/created', ({ agent }) => ...)` 中直接调用 `agent.ctx.tools.register(...)` 注册到当前 Agent 的 `own.candidates`，天然豁免 `restrict()` 白名单过滤。
@@ -272,8 +272,8 @@ flowchart TB
   WG -->|"SqlCodeIndexStore (第6张表 L2 写穿)"| CA
   WG -->|"getSqlStore() + 12 KiB ContextProvider + 图工具"| RE
   CA -->|"captureWorktreeTreeOid()"| RE
-  WG -->|"getSqlStore() + compareArchitecture() + 盲审屏蔽"| QG
-  CA -->|"duplicateCheck + 盲审 strict/exclude"| QG
+  WG -->|"共享门禁流水与正式架构差异"| QG
+  CA -->|"当前工作树的差异与重复候选"| QG
   QG -->|"GateRun verdict -> handleNodeOutcome()"| RE
   WG -->|"语义链 / verifyNote / traceDiff"| UI
   RE -->|"onEpicEvent -> SSE / WorkScope"| UI
@@ -302,22 +302,23 @@ flowchart TB
      - **读即预热**：成功调用 `read` / `read_file` / `view_file` / `cat` 后记录访问并在后台异步 `warmPathCache`，紧接着的 `code_symbols` 直接命中；
      - **写分级失效**：写普通源码只做单路径 `invalidatePath`；改到 `package.json`、`tsconfig.json`、`pyproject.toml`、`compile_commands.json`、`CMakeLists.txt` 自动升级为全工作区 `invalidateWorkspace`；
      - **Shell 夹心增量探脏**：`bash`/`pwsh` 执行前先在 `tools/pre-execute` 隔离拍 `preShellTrees`，执行后在 `tools/result` 跑 `probeDirtyPaths`（隔离 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + 只读 `GIT_ALTERNATE_OBJECT_DIRECTORIES`）算 `git diff-tree`，超 `BASH_PROBE_MAX_INCREMENTAL_PATHS = 200` 路径或异常则退回 `full_fallback`，**零污染真实 `.git/objects`**。
-   - **L1 有界 LRU + L2 SQLite 四路等价 & 防复活**：`WorkingSetCodeIndex` 与 `workbench_code_files` 每次命中必经 `PathBoundary` 实核 `blob_sha` 与元信息，做到 `cache-off` / `cold` / `LRU` / `SQLite` 四路等价；内部推进 `workspaceInvalidationGen` 与上限 `4096` 的 `pathInvalidationGen`，拒绝滞后异步解析写脏新缓存；对 Reviewer 闭包锁定 `strict + excludeKnowledgeDir`。
+   - **L1 有界 LRU + L2 SQLite 四路等价 & 防复活**：`WorkingSetCodeIndex` 与 `workbench_code_files` 每次命中必经 `PathBoundary` 实核 `blob_sha` 与元信息，做到 `cache-off` / `cold` / `LRU` / `SQLite` 四路等价；内部推进 `workspaceInvalidationGen` 与上限 `4096` 的 `pathInvalidationGen`，拒绝滞后异步解析写脏新缓存；Reviewer 的静态查询由工具闭包固定使用 `freshnessMode: 'strict'`，以当前工作树为审阅依据。
 
 2. **M2 Git 明文真源、受控探针、混合检索与体检阈值（`workbench-graph`）**：
    - **为什么 `.workbench/` 放 Git、SQLite 只做可重建索引**：规范 ASCII JSON 与“一笔记一文件”支持多人/多机分布式协作与未来 Git 原生三方合并（二进制 SQLite 不可合并）；支撑现行分支与 Worktree 并发版本管理（`line_ref`）；让知识改动与代码改动在 Commit / PR / Eval 轨迹中并排呈现归因。
    - **Git 状态探测与非 Git 指纹**（`git-probe.ts`）：通过 `git --no-optional-locks status --porcelain=v2 -z --branch --no-ahead-behind --untracked-files=all`（强制 `LC_ALL=C`/`GIT_OPTIONAL_LOCKS=0`）解析变更与重命名，并经 `probeGitIgnoredPaths`（`git check-ignore -z --stdin`）识别被 `.gitignore` 规则遮蔽的已注册 `basisFiles`；非 Git 仓库同步计算 `.workbench/` 元信息指纹与 `basisFingerprint`。
    - **单飞合并调度器**（`ReconcileScheduler`，`reconcile-scheduler.ts`）：按 `(repoKey, lineRef)` 维护 `requestedGen` / `appliedGen`、`baselineEpoch`、`observedRepairKeys`、唯一 `inFlight` 与串行 `probeInFlight`/`probePending`。`ensureFresh('hybrid')` 在无 pending 且无在途任务时 **0 磁盘 / 0 Git I/O**（为高频只读延迟主动放弃对绕过钩子改盘的瞬时强一致）；触发 `tools/result`（写入 `.workbench/` 或已注册 `basisFiles` / 目录前缀 / 工作区别名，Reviewer 入口最先跳过零读库并透传 `lineRef`）或 Worker `agent/status === 'idle'` 时探测合并，运行期间有新写入自动闭环补跑（连错上限 3 次），`close()` 同时等待 `inFlight` 与 `probeInFlight` 落定；`strict` 等在途结束后实盘重扫。`runLook(note)` 共用 `evaluateNoteBasisFreshness`（`computeBasisHashes(..., { onFileBytes })` 流式提取 `computeSymbolSignatureMapFromBytes`，且仅 `basisPolicy === 'export-contract'` 允许签名一致豁免纯实现改动），存在偏差时仅同步 `markDirtyForObservation` 做去重只读信号修复，且 `module:`/`doc`/`tree`/`trace`（`depth=1`）均保持 **0 次** `codeAnalysis` 调用（`Tree`/`Trace` 仅复用 `workbench_arch_snapshots` 的 `kind='file_graph'` 快照）。
    - **中英文混合召回与中文适配体检阈值**：`runFind` 对 `>= 3` 字符走 FTS5 `trigram` + 加权 `bm25(0, 0, anchor:4, topic:6, conclusion:2, body:1)`，对 `< 3` 字符短词走精确子串过滤，统一按 `matchTier > fieldTier > intraScore` 排序；P2 默认阈值已调优为**单条正文 `4096 B`（硬读取上限 `4 MiB`）、单模块 `12` 条 / `16384 B`、未复核 `observed` 草稿 `16` 条**（适配阶段收口 Scribe 批整理），且 `classifyFragmentedModule` 仅数归属于本模块的子目录（排除外部文档引用）防误拆。
-   - **Reviewer 隔离与停机顺序**（`workbench-graph/src/index.ts`）：对 Reviewer 既不注册图工具也不注入上下文（`RoleContextProvider` 先于读取返回 `restricted`）；停机先摘监听与定时器、等 `scheduler.close()` 收敛再关库。
+   - **Reviewer 的知识读取与停机顺序**（`workbench-graph/src/index.ts`）。Reviewer 从空切片启动，独立检查代码后可主动用 `graph_look`、`graph_find` 核对契约与人类决策。图谱写入由其他授权角色承担。停机时先摘除监听与定时器，等待 `scheduler.close()` 收敛后再关库。
 
 3. **M3a `12 KiB` 注水式上下文、并发占位与 Worktree 重启恢复（`roles-epic`）**：
    - **`12 KiB` 注水式动态上下文分配**（`roles-epic/src/index.ts` `MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288`）：两轮探测——返回 `unavailable` / `restricted` / empty 的切片退让出零预算；总和超 `12 KiB` 时保全短切片，剩余配额均分重投影，并按 Unicode 码点安全裁剪 UTF-8。
    - **首个 `await` 前占位 & 重启 Fail-Closed**：`dispatchRunnable` 在首个异步 I/O 前同步锁入 `claimedNodeKeys`；显式 `worktree` 建树失败绝不回退共享目录；`recordNodeAttemptStart` 将 `repoRoot`、`worktreeId`、`worktreePath` 持久化进 `attempts[]`；结算经 `resolveWorktreeBindingForSettlement` 三层恢复，遇冲突立即 `git merge --abort` 升级 `escalated`，目录失踪但 `isBranchMergedOrAbsent` 检出未合入提交则 Fail-Closed 标 `blocked`。
 
-4. **M3b 质量门禁 Fail-Closed 控制面（`quality-gate`）**：
-   - 正式架构比较强制 `{ persistSnapshot: false, freshnessMode: 'strict' }`；重复检测强制 `{ includeDuplicates: true, freshnessMode: 'strict' }`。
-   - 结构化判定 `GateCheckOutcome`（`disabled | not_applicable | passed | failed`）：依赖不可用、半初始化或 `HEAD` 曾提交 `architecture.json` 后被删一律判 `failed` 阻断；`tools/pre-execute` 遇中止返回 `{ kind: 'cancel' }`，不写入虚假失败记录。
+4. **三层门禁如何决定能否提交 PR**
+   - **物理与执行不变量。** `PathBoundary` 限定访问范围，Worktree 锁保护并发操作，结算时核实分支已合入。评测前还原指定的不可变文件，使评测使用既定基准。门禁保留 `commands[]` 的真实退出码与 stderr，执行自定义 `invariantCheckers`，并要求本轮 `k3Effects === 'none'`。Agent 的结论无法豁免这些条件。
+   - **项目规范与契约。** 仓库配置选择检查项，`.workbench/` 声明模块与接口契约，`.workbench/skills/` 记录项目规程。启用 `runFormalDiff` 或 `runDuplicateCheck` 后，两项检查均使用 `strict` 新鲜度。架构对比关闭快照写入，重复检测开启 `includeDuplicates`。`formalDiffMode` 和 `duplicateCheckMode` 各自默认 `'advisory'`，发现进入 `advisoryEvidence`，摘要标记为 `[ADVISORY]`。只有项目将对应模式显式设为 `'blocking'`，该项失败才直接阻断 Pre-PR。检查中止仍返回 `{ kind: 'cancel' }`。
+   - **Agent 语义裁决。** Reviewer 根据代码、验证结果与项目契约判断新增依赖是否越界、重复块是否需要重构。合入冲突时先保留工作树与分支，再由 Advisor 对照双方契约确定消解方案。返工触顶时由 Advisor 根据历次失败重拟计划，审阅中发现的陈旧知识交 Scribe 重验。
 
 5. **M4 + Tracks 1–4 增量投影、记忆闭环与诚实 UI（`workbench-graph` / `roles-epic` / `quality-gate` / `workbench-ui`）**：
    - **双轨增量导出与 Eval-to-Skill 闭环**（现统一收口于 `quality-gate/src/trace-exporter.ts` `exportEpicEvalBundle` 与 `quality-gate/src/skill-candidates.ts`，`workbench-ui` 保留兼容重导出）：汇集“项目侧”（`startTreeOid..endTreeOid` 经隔离 `getWorkspaceProbeGitEnv` 统计 diffstat + `compareArchitecture` 当前正式架构与观测架构差异）与“Agent 侧”（`RunStepStore` + `unknownReviews` + DSH `session.v4.jsonl`），抽取 `rework_pattern` / `unknown_side_effect` / `concurrency_overlap` 为 `skill_candidate` Decide 卡；审批通过后通过 `O_DIRECTORY | O_NOFOLLOW` + Linux `/proc/self/fd` 锚定写入 `.workbench/skills/<slug>.md`（`0o700` 目录 / `0o600` 原子替换），并在下一会话由 `registerWorkbenchSkillProvider` 自动发现（对 Reviewer 严格隔离）。
@@ -328,8 +329,8 @@ flowchart TB
 
 ### 4.4 M3–M4 角色边界、上下文接力与 IDE 双面板定位
 - **角色的四维职责拆分（对抗 Context 暴增与 Lost-in-the-middle）**：
-  - 拆角色不是拟人化排班机，而是为了做**上下文切面压缩 + 注意力防火墙 + 盲审隔离**。每个角色必须同时明确：**① 可见信息面（Context Slice）**、**② 通信层级（`Secretary / Advisor / Scribe` 负责向人聚合发“请你决定”，`Worker / Reviewer` 只出折叠的“请知悉”免打扰）**、**③ 行为契约（Scoped `SKILL.md` 承担约 90% 行为规范）**与 **④ 工具集与模型适配（6–10 个最小工具）**。
-  - **独立运行与解耦原则**：`roles-epic` **绝不维护任何知识库/记忆存储**，也不强制依赖 `dsh-superagent`；仅通过极薄的会话绑定只读投影端口 `RoleContextProvider`（宿主绑定 `{ role, repoKey, workspaceRoot, ticketId, sessionId }`，读取传入 `{ slice, maxBytes, cursor? }`，严格按 UTF-8 字节预算裁剪并带 `sourceVersion` / `availability` / `truncated`）消费上下文，Reviewer 在选源阶段即物理排除 `.workbench/` 并从干净上下文启动。
+  - 拆角色不是拟人化排班机，而是为了做**控制每个角色收到的信息量，给 Reviewer 留出独立检查代码的第一阶段**。每个角色必须同时明确：**① 可见信息面（Context Slice）**、**② 通信层级（`Secretary / Advisor / Scribe` 负责向人聚合发“请你决定”，`Worker / Reviewer` 只出折叠的“请知悉”免打扰）**、**③ 行为契约（Scoped `SKILL.md` 承担约 90% 行为规范）**与 **④ 工具集与模型适配（6–10 个最小工具）**。
+  - **独立运行与解耦原则**：`roles-epic` **绝不维护任何知识库/记忆存储**，也不强制依赖 `dsh-superagent`；仅通过极薄的会话绑定只读投影端口 `RoleContextProvider`（宿主绑定 `{ role, repoKey, workspaceRoot, ticketId, sessionId }`，读取传入 `{ slice, maxBytes, cursor? }`，严格按 UTF-8 字节预算裁剪并带 `sourceVersion` / `availability` / `truncated`）消费上下文，Reviewer 保持 `defaultContextSlices: []`，以免历史摘要影响第一阶段判断。`hideKnowledgeDir: false` 允许第二阶段主动查证正式知识。Secretary 的 9 个工具中含 `note_record`，可把与用户对齐的需求、取舍和约束记为 `observed`，源码与正式架构图保持只读。
 - **三层上下文接力（复用感知 vs. 长上下文衰减）**：
   - **同 Session 内热复用**：依赖 DSH 原生 `compaction-tool-result-pruner` + `compaction-basic` 修剪早期大工具输出，并把动态焦点的 `systemPrompt.context(...)` 投射在对话尾部，保护 KV Prefix Cache；
   - **跨 Session 换手接力**：不携带原始长对话日志，换手前先沉淀高密度「当前理解（current understanding）」与图锚定注记，新 Session 按预算只读召回，必要细节再通过 `ctx.sessionQuery` 按需回溯；
@@ -340,13 +341,16 @@ flowchart TB
   - **`Superagent`（`/orchestrator`）**：专注外部 GitHub/飞书接入、策略准入、异步 Trigger/Eval/Outbox 与后台工单；
   - **`Workbench`（`/workbench`）**：专注本地开发者主交互面（指令与裁决汇流）、可控多窗格与双图大窗格（对齐 `refs/coding-platform` `b297b2d0` 四区弹性布局）、角色协作与 PR 前门禁；二者需要联调外部工单时仅通过可选 `ticketId` 互链，不互相替代，也不在前端自造第二套工单队列或冲突状态词。
 
+接口级 Vitest 联调验证宿主响应。要验收用户能否在真实 `/workbench` 页面上完成操作，主控 Agent 可通过 DSH `dsh-browser-use` 使用 Playwright MCP、Chrome DevTools MCP 或 Stagehand，也可使用 `computer-use` 或 Antigravity 的 `browser` subagent。纯看屏验收仅根据截图定位可见控件，通过点击、输入、滚动与切页遍历全部页面，并以操作前后的画面核对结果。操作期间不读取 DOM、执行页面脚本或直调后端。各页入口与断言见 [UI E2E 测试矩阵](UI-E2E-TEST-MATRIX.md)。
+
 ### 4.5 双轴纯函数状态归约、Git 分支锚点与三层 Eval 契约
 
 ```mermaid
 flowchart LR
   GIT["Git 分支与工作树\n(main Base / wb/<id> Worktree)"] -->|"采集 Anchor (branch, headOid, dirty)"| FRESH{"Anchor 比对\ncurrent / stale / unknown"}
-  G1["1. 确定性 Grader\n(单测 / 构建 / formal_diff / Invariant)"] --> RED["reduceVerification\n(conclusion x freshness x coverage)"]
-  G2["2. 盲审 Model Judge\n(严格屏蔽 .workbench/)"] --> RED
+  G1["命令、不变量与项目显式阻断项"] --> RED["reduceVerification\n(conclusion x freshness x coverage)"]
+  PROJECT["项目契约与 advisoryEvidence"] --> G2["Reviewer 先验证代码，再核对契约"]
+  G2 --> RED
   K3["K3 运行窗追踪\n(unknownCallReview)"] --> GATE{"canRelease\n全部过关?"}
   FRESH --> GATE
   RED --> GATE
@@ -367,10 +371,10 @@ flowchart LR
     - 均脏且具备同范围小体积指纹（如 `.workbench/`）→ 相等为 `current`，不等为 `stale`；缺乏内容指纹的脏代码树标 **`unknown`**（防止同一文件连改两次产生假绿灯，且脏树绿灯绝不直接冒充该 `headOid` 的发布绿灯）。
 - **三层 Eval 薄契约（`GraderOutcome` / `CheckRun` / `canRelease`）**：
   - 将 `workbench_gate_runs.evidence_json` 抽象为统一读取视图 `CheckRun = { anchor, verdict, k3Effects, outcomes: readonly GraderOutcome[] }`（其中 `GraderOutcome = { key, status: 'disabled' | 'not_applicable' | 'passed' | 'failed', evidenceRef? }`），清晰划分为三层：
-    1. **确定性代码/基准 Grader**：构建测试、正式架构 diff、重复检测，以及**面向算子/HPC 等深技术域的可插拔 `InvariantChecker`**（数值精度 `atol/rtol`、性能基线回归等，参数变则升级 `key` 版本号）——**唯一可自动放行的层，严格 Fail-Closed**；
-    2. **独立 Model Judge（盲审 Reviewer）**：隔离 `.workbench/` 只读审查源码、过滤后 diff 与测试证据（以 `reviewer_session_id` 追溯）——只能发现语义隐患并打回或升级人工，**绝不能豁免确定性失败或补齐缺失基准**；
+    1. **确定性检查。** 构建、测试及项目注册的 `InvariantChecker` 提供可复验的结果。例如算子项目可校验数值精度 `atol/rtol` 或性能基线，参数变更时升级检查键版本。架构对比与重复检测按各自配置作为建议证据或阻断项参与判定。
+    2. **独立 Reviewer。** Pass 1 用 `read`、`glob`、`grep` 定位源码，用 `code_symbols`、`workspace_diff` 严格核实变更，结合 `advisoryEvidence` 形成初判。`bash` 经 `isSafeReviewerVerificationCommand` 放行只读探查、测试、构建与类型检查，拒绝写文件、修改 Git、外网和访问 `.workbench/local`、`.git/`、`.env`。Pass 2 用 `graph_look`、`graph_find` 核对正式契约和人类决策，发现陈旧条目时交 Scribe 修订。连同 `skill` 共 9 个工具，排除源码写工具、`note_record` 与 `graph_maintain`。审阅结论可通过 `reviewer_session_id` 追溯。
     3. **Human Gate（人工裁决）**：处理高影响决策，或初验失败后**最多 3 轮返工仍未通过进入 `escalated`**（触发两级 Rescue：一级由强只读模型给最小改法与伪代码、Worker 新 Session 落地；二级授权精准收尾且严禁自审）。人工批准同样绑定 `anchor`，代码改动即行失效。
-  - **唯一放行谓词 `canRelease`**：要求 `verdict === 'pass'`、所有适用确定性必检项均为 `passed + current + full`、`k3_effects` 已核清（`unknown` 必先核对），且触发的人工门禁在当前锚点下已获明确批准。
+  - **唯一放行谓词 `canRelease`**：要求 `verdict === 'pass'`、所有适用确定性必检项均为 `passed + current + full`、本轮 `k3_effects === 'none'` 且无未结副作用复核单，且触发的人工门禁在当前锚点下已获明确批准。
 
 ---
 

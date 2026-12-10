@@ -66,7 +66,10 @@ export interface GraphToolBindingOptions {
   readonly resolveLineRef?: (exec: DshToolRunContext) => string | undefined;
 }
 
+export const SECRETARY_ALLOWED_NOTE_KINDS: ReadonlySet<NoteKindV1> = new Set<NoteKindV1>(['decision', 'preference', 'open_question', 'tradeoff', 'convention']);
+
 const PRESET_TO_ACTOR_ROLE = new Map<string, string>([
+  ['dsh-workbench-reviewer', 'reviewer'],
   ['dsh-workbench-worker', 'worker'],
   ['dsh-workbench-scribe', 'scribe'],
   ['dsh-workbench-secretary', 'secretary'],
@@ -237,7 +240,7 @@ export function createWorkbenchGraphTools(
         kind: {
           type: 'string',
           enum: [...NOTE_KINDS],
-          description: 'Note classification (defaults to "understanding").',
+          description: 'Note classification. Defaults to "decision" for Secretary and "understanding" for other roles when creating a note.',
         },
         topic: {
           type: 'string',
@@ -306,6 +309,15 @@ export function createWorkbenchGraphTools(
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     execute: async (args, exec) => {
+      // 仅采信显式绑定 options.actorRole 或已知平台 preset 映射，绝不回退到任意 agent.id / 未知 preset。
+      const boundRole =
+        options.actorRole?.trim()
+        || (exec.agent?.preset ? PRESET_TO_ACTOR_ROLE.get(exec.agent.preset) : undefined);
+      const effectiveRole = boundRole ?? 'unknown';
+      if (effectiveRole === 'reviewer') {
+        return { status: 'rejected', reason: 'role "reviewer" is read-only and cannot invoke note_record' };
+      }
+
       const root = resolveWorkspaceRoot(exec);
       const rawKind = args['kind'];
       let kind: NoteKindV1 | undefined;
@@ -314,6 +326,15 @@ export function createWorkbenchGraphTools(
           return { status: 'rejected', reason: `invalid kind: ${String(rawKind)}` };
         }
         kind = rawKind as NoteKindV1;
+      }
+      if (effectiveRole === 'secretary') {
+        kind ??= 'decision';
+        if (!SECRETARY_ALLOWED_NOTE_KINDS.has(kind)) {
+          return {
+            status: 'rejected',
+            reason: 'role "secretary" may only record human-alignment note kinds (decision, preference, open_question, tradeoff, convention)',
+          };
+        }
       }
 
       // 严格区分“缺省未传”与“显式传 []”，避免局部修订误清空既有 basis_paths / extra_anchors。
@@ -337,13 +358,7 @@ export function createWorkbenchGraphTools(
       if (rawTrust !== undefined && rawTrust !== 'observed' && rawTrust !== 'verified') {
         return { status: 'rejected', reason: 'trust_state must be "observed" or "verified"' };
       }
-      const trustState: NoteTrustState | undefined = rawTrust;
-      // 仅采信显式绑定 options.actorRole 或已知平台 preset 映射，绝不回退到任意 agent.id / 未知 preset。
-      const boundRole =
-        options.actorRole?.trim()
-        || (exec.agent?.preset ? PRESET_TO_ACTOR_ROLE.get(exec.agent.preset) : undefined)
-        || undefined;
-      const effectiveRole = boundRole ?? 'unknown';
+      const trustState: NoteTrustState | undefined = rawTrust ?? (effectiveRole === 'secretary' ? 'observed' : undefined);
       const isTrustedRole = TRUSTED_VERIFIER_ROLES.has(effectiveRole);
       const noteId = typeof args['note_id'] === 'string' && args['note_id'].trim().length > 0 ? args['note_id'].trim() : undefined;
       const supersedes =

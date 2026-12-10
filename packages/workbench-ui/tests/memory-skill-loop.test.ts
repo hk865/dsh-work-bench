@@ -67,7 +67,7 @@ describe('Eval-to-Skill Decide 审批落盘 + DSH 历史归档会话源联调测
     await rm(dshHome, { recursive: true, force: true });
   });
 
-  it('从 Eval 候选生成 Decide 审批卡，采纳后写入 .workbench/skills/ 并在下一轮以 rank 180 仅向非 Reviewer 生效', async () => {
+  it('从 Eval 候选生成 Decide 审批卡，采纳后写入 .workbench/skills/ 并在下一轮供 Worker、Advisor 与 Reviewer 以 rank 180 发现', async () => {
     const epic = roles.createEpic({
       repoKey: repo,
       title: 'T4 Skill 闭环测试',
@@ -156,22 +156,15 @@ describe('Eval-to-Skill Decide 审批落盘 + DSH 历史归档会话源联调测
     expect(mdText).toContain('[REDACTED_TOKEN]');
     expect(mdText).not.toContain('another1234567890abcd');
 
-    // 端到端验证 `registerWorkbenchSkillProvider`：Worker 可在 rank 180 发现，Reviewer 严格隔离。
-    const workerProviders: Array<() => { list: (o?: { cwd?: string }) => Promise<Array<{ name: string; rank?: number }>> }> = [];
-    registerWorkbenchSkillProvider(
-      { get: k => (k === 'skills' ? { registerProvider: (f: (typeof workerProviders)[number]) => workerProviders.push(f) } : undefined) },
-      { defaultWorkspaceRoot: repo, roleKind: 'worker' },
-    );
-    const workerSkills = await workerProviders[0]!().list({ cwd: repo });
-    expect(workerSkills.find(s => s.name === committed.value.skillSlug)).toMatchObject({ rank: 180 });
-
-    const reviewerProviders: Array<() => { list: (o?: { cwd?: string }) => Promise<Array<{ name: string; rank?: number }>> }> = [];
-    registerWorkbenchSkillProvider(
-      { get: k => (k === 'skills' ? { registerProvider: (f: (typeof reviewerProviders)[number]) => reviewerProviders.push(f) } : undefined) },
-      { defaultWorkspaceRoot: repo, roleKind: 'reviewer' },
-    );
-    const reviewerSkills = await reviewerProviders[0]!().list({ cwd: repo });
-    expect(reviewerSkills.some(s => s.name === committed.value.skillSlug)).toBe(false);
+    for (const roleKind of ['worker', 'advisor', 'reviewer'] as const) {
+      const providers: Array<() => { list: (o?: { cwd?: string }) => Promise<Array<{ name: string; rank?: number }>> }> = [];
+      registerWorkbenchSkillProvider(
+        { get: k => (k === 'skills' ? { registerProvider: (f: (typeof providers)[number]) => providers.push(f) } : undefined) },
+        { defaultWorkspaceRoot: repo, roleKind },
+      );
+      const skills = await providers[0]!().list({ cwd: repo });
+      expect(skills.find(s => s.name === committed.value.skillSlug), roleKind).toMatchObject({ rank: 180 });
+    }
 
     // 拒绝符号链接越界写入与非法 slug 穿越。
     await expect(writeWorkspaceSkillOverrideSafe(repo, '../evil', '# bad')).rejects.toThrow(/slug/);

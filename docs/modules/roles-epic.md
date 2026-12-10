@@ -12,7 +12,7 @@
 
 `@dsh-workbench/roles-epic` 专门负责解决**多角色分工**与**任务图（Epic DAG）隔离调度**：
 
-1. **把模型职责拆成工具克制的 4 个结构化预设 + Worker 执行角色（共 5 套行动规程）**：Secretary（需求方案权衡）、Advisor（拆任务图与定契约）、Scribe（阶段收口整理笔记与模块边界）、Reviewer（独立盲审），四个预设固定绑定 **8 / 10 / 10 / 6** 项工具白名单（均含 `skill`）；Worker 由调度器经 `sessionController.create` 按节点隔离目录动态拉起，沿用宿主默认工具配置并挂载对应 Skill。
+1. **把模型职责拆成工具克制的 4 个结构化预设 + Worker 执行角色（共 5 套行动规程）**：Secretary 对齐需求并记录人类决定，Advisor 拆解任务图并拟定契约，Scribe 核验知识并维护模块边界，Reviewer 独立验证代码后核对契约。四个预设依次绑定 **9 / 10 / 10 / 9** 项工具（均含 `skill`）；Worker 由调度器经 `sessionController.create` 按节点隔离目录动态拉起，沿用宿主默认工具配置并挂载对应 Skill。
 2. **用有向无环图（Epic DAG）管理长程施工**：把目标拆成有序阶段（`Phase`）和可并行子节点，按需关联模块、路径范围与契约。
 3. **提供并发安全、进程重启也不丢代码的执行底座**：要么拦截路径重叠的并行任务等人类放行（`overlap_gate`），要么给每个并发节点配独立 `git worktree` 隔离目录与分支，并在结算时安全合并回主仓库当前检出分支。
 4. **提供只读追问与可控安全点干预**：允许人或上级在不破坏父会话前缀 KV Cache 的前提下发起只读追问（`askReadOnly`）或下发安全点纠偏（`interveneSafepoint`）。
@@ -47,7 +47,9 @@
 ### 3.1 面向模型预设、工具与动态上下文暴露的能力
 
 - **唯一计划工具 `epic_plan`**：通过 [createAdvisorEpicTools](../../packages/roles-epic/src/tools.ts#L285) 仅挂载给 Advisor，动作枚举为 **`propose` / `revise` / `inspect` / `steer_node`**（需要列表时传 `inspect` 且省略 `epic_id`，最多返回 10 条；`steer_node` 复用 `interveneSafepoint`，不增加第 11 个工具）。
-- **4 个结构化预设 + 按角色动态上下文注入**：对已有 Agent 及 `agent/created` 事件按可信 preset 绑定工具白名单（Secretary 8 / Advisor 10 / Scribe 10 / Reviewer 6，均含 `skill`）、对非 Reviewer 会话挂载 [registerWorkbenchSkillProvider](../../packages/roles-epic/src/role-skills.ts#L379)（Reviewer 排除工作区 `.workbench/skills/` 覆盖，仅保留自身内置盲审 Skill）；并通过 [buildRoleContextText](../../packages/roles-epic/src/index.ts#L255) 在 **`12 KiB`（`12,288` 字节）** 总预算内从 `workbench-graph` 注入尾部上下文（非 Reviewer 订阅非空时自动追加 `shared_contracts`）。
+- **4 个结构化预设 + 按角色动态上下文注入**：对已有 Agent 及 `agent/created` 事件按可信 preset 绑定工具白名单（Secretary 9 / Advisor 10 / Scribe 10 / Reviewer 9，均含 `skill`）、对非 Reviewer 会话挂载 [registerWorkbenchSkillProvider](../../packages/roles-epic/src/role-skills.ts#L379)（Reviewer 排除工作区 `.workbench/skills/` 覆盖，仅保留自身内置审阅 Skill）；并通过 [buildRoleContextText](../../packages/roles-epic/src/index.ts#L255) 在 **`12 KiB`（`12,288` 字节）** 总预算内从 `workbench-graph` 注入尾部上下文（非 Reviewer 订阅非空时自动追加 `shared_contracts`）。
+- **Secretary 保存人类对齐结果。** `note_record` 只接受决定 `decision`、偏好 `preference`、待定问题 `open_question`、取舍 `tradeoff` 和约定 `convention`。新建时缺省为 `decision`，以 `trust_state: 'observed'` 留存。不能写 `flow`、`link` 或 `reflection`，不能设 `verified` 或 `supersedes`。正式架构图和源码只读，`graph_maintain` 由 Scribe 使用。
+- **Reviewer 分两阶段工作。** 9 个工具为 `read`、`glob`、`grep`、`code_symbols`、`workspace_diff`、`graph_look`、`graph_find`、`bash`、`skill`。`defaultContextSlices: []` 保证 Pass 1 没有预注入摘要，静态工具使用 `freshnessMode: 'strict'`，结合 `advisoryEvidence` 形成初判。`isSafeReviewerVerificationCommand` 仅放行只读探查、测试、构建和类型检查，拒绝写文件、改 Git、外网及访问 `.workbench/local`、`.git/`、`.env`。Pass 2 以 `hideKnowledgeDir: false` 主动查询契约和人类决策，把陈旧条目交 Scribe。整个会话都没有源码写工具、`note_record` 或 `graph_maintain`。
 - **两轮注水式预算分配**：先探明各订阅切片实际大小，返回 `unavailable` 或无正文切片退出（`stale` 提示计入总预算）；总需求超 `12 KiB` 时先保全短切片，剩余预算均分重投影并用码点兜底截断，保证中文多字节字符不被切碎。
 
 ### 3.2 面向其他 4 个模块暴露的服务与联动
@@ -70,7 +72,7 @@ flowchart LR
 
 | 联动模块 | 怎么联动（源码入口） | 支撑了什么业务闭环 |
 | :--- | :--- | :--- |
-| **`@dsh-workbench/workbench-graph`** | 共享 `workbenchGraph.getSqlStore()`（[index.ts](../../packages/roles-epic/src/index.ts#L350-L352)）；消费 `createRoleContextProvider`（[L586-L596](../../packages/roles-epic/src/index.ts#L586-L596)）；并在 `workbenchGraph` 晚就绪时补挂 Overlay/Scribe 端口 | 两包事务共用同一 SQLite（上下文切片由 graph 侧 SQL 下推与增量快照分页承接）；Secretary/Advisor/Scribe 获取受控架构切片，Reviewer 被切片拦截与工作区 Skill 隔离屏蔽；触发 `projectWorktreeOverlay`、`detectOverlayCollisions`、`buildScribeInvalidationBatch` 与 `recordEpicReflection`。 |
+| **`@dsh-workbench/workbench-graph`** | 共享 `workbenchGraph.getSqlStore()`（[index.ts](../../packages/roles-epic/src/index.ts#L350-L352)）；消费 `createRoleContextProvider`（[L586-L596](../../packages/roles-epic/src/index.ts#L586-L596)）；并在 `workbenchGraph` 晚就绪时补挂 Overlay/Scribe 端口 | 两包事务共用同一 SQLite（上下文切片由 graph 侧 SQL 下推与增量快照分页承接）；Secretary/Advisor/Scribe 获取受控架构切片，Reviewer 保持空默认切片，第二阶段通过只读图工具核对契约；触发 `projectWorktreeOverlay`、`detectOverlayCollisions`、`buildScribeInvalidationBatch` 与 `recordEpicReflection`。 |
 | **`@dsh-workbench/code-analysis`** | `dispatcher.ts` 注入 [captureWorktreeTreeOid](../../packages/code-analysis/src/tree-probe.ts#L102) | 节点派发前拍可空的 `startTreeOid`、结算时拍 `endTreeOid`（实际变更路径/行数需另结合快照比较或 `diffWorktree` 计算），绝不污染宿主 `.git/objects`。 |
 | **`@dsh-workbench/quality-gate`** | Pre-PR 拦截返回后，door/gate 宿主调用 `rolesEpic.requestPrePrScribeBatch` 组装 `<= 16 KiB` Scribe 批（`scribe_batch_ready`）；[handleNodeOutcome](../../packages/roles-epic/src/dispatcher.ts#L1451) 接收调用方显式传入的 `passed / retry / failed / escalated / cancelled` | 当前已自动接线 **Pre-PR Scribe 批整理**；注意 `quality-gate` 目前尚**不**在生产代码里直接调用 `handleNodeOutcome` 驱动合入（合入由调用方在获得结果后显式传入 `outcome`）。 |
 | **`@dsh-workbench/workbench-ui`** | 订阅 `onEpicEvent`（含边界/契约/合入冲突、碰撞雷达与 `scribe_batch_ready`）推动 SSE；UI 查询 `listEpics`、叠加 `WorkScope` 与 `architecture/overlays` | 在 Tasks 与 Goals 视图展示各阶段 9×5 节点状态及冲突决策卡；注意后端 WorkScope/Overlay API 已接通，**Arch 画布上的 Overlay/碰撞前端渲染在 UI 矩阵中仍标记未完成**。 |
@@ -117,7 +119,7 @@ flowchart LR
 > **这一步沉淀出的不变量**
 > - **Worktree 目录缺失但 `wb/*` 仍有未合入提交时 Fail-Closed**：强制升级为 `escalated`（`blocked`），严禁虚报 `done` 丢掉 Worker 写的成果。
 > - **`askReadOnly` 无法绑定只读工具限制时立即销毁派生会话**：返回 `unrestricted`，绝不泄露可写分叉会话出去。
-> - **工作区 `.workbench/skills/` 覆盖绝不注入 Reviewer**：[registerWorkbenchSkillProvider](../../packages/roles-epic/src/role-skills.ts#L379) 及 [index.ts](../../packages/roles-epic/src/index.ts#L508-L512) 确保 Reviewer 仅看内置盲审规程且排除工作区知识切片（与 `quality-gate` 物理/工具守卫协同）。
+> - **工作区 `.workbench/skills/` 覆盖绝不注入 Reviewer**：[registerWorkbenchSkillProvider](../../packages/roles-epic/src/role-skills.ts#L379) 及 [index.ts](../../packages/roles-epic/src/index.ts#L508-L512) 使 Reviewer 使用内置审阅规程并从空默认切片启动。主动查询正式契约走只读图工具。
 
 ---
 
@@ -129,7 +131,7 @@ flowchart LR
 | [epic-service.ts](../../packages/roles-epic/src/epic-service.ts) | `workbench_epics` 读写、Kahn 验环、`detectClaimOverlaps`、`contracts_json`、`attempts[]` 持久化与 `baseCommitOid` WAL 条件写入 |
 | [dispatcher.ts](../../packages/roles-epic/src/dispatcher.ts) | `claimedNodeKeys` 原子占位、同进程 Worktree 锁、双模式调度、碰撞雷达、Scribe 触发、重启可恢复结算与启动失败清理 |
 | [worktree-manager.ts](../../packages/roles-epic/src/worktree-manager.ts) | 受管 Worktree 建树、暂存提交、`--no-ff` 合入当前检出分支、冲突回滚与分支未合入核验 |
-| [presets.ts](../../packages/roles-epic/src/presets.ts) & [role-skills.ts](../../packages/roles-epic/src/role-skills.ts) | 4 个结构化角色白名单（8/10/10/6 工具）、通讯策略与 5 角色中文行动/写作规程 |
+| [presets.ts](../../packages/roles-epic/src/presets.ts) & [role-skills.ts](../../packages/roles-epic/src/role-skills.ts) | 4 个结构化角色白名单（9/10/10/9 工具）、通讯策略与 5 角色中文行动/写作规程 |
 | [interaction.ts](../../packages/roles-epic/src/interaction.ts) | `askReadOnly` 只读追问与 `interveneSafepoint` 安全点干预原语 |
 | [tools.ts](../../packages/roles-epic/src/tools.ts) | Advisor 唯一聚合工具 `epic_plan`（`propose` / `revise` / `inspect` / `steer_node`） |
 

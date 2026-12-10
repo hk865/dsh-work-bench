@@ -75,6 +75,12 @@
 
 ## 1. 执行口径
 
+### 纯看屏浏览器验收（Screen-Only Browser Agent E2E）
+
+接口级 Vitest 联调验证请求、响应和状态变化。纯看屏验收回答另一个问题：用户能否在真实页面上找到入口、完成操作并看懂结果。主控 Agent 可通过 DSH `dsh-browser-use` 使用 Playwright MCP、Chrome DevTools MCP 或 Stagehand，也可使用 `computer-use` 或委托 Antigravity 的 `browser` subagent。无论选用哪个驱动，Agent 都只从截图观察界面，通过点击、输入、按键、滚动和切页操作，不读取 DOM、可访问性树或网络响应，不执行页面脚本，也不绕过前端直调后端。
+
+使用 §3 的既有夹具，按 E2E-08a/b 走完 `/workbench` 下的十个页面。按所见控件完成用例，例如从主页打开任务图并选择节点，或在设置页输入上限、保存并刷新。将动作前后截图与夹具的预期对象、文案和计数对应，逐项记录 `PASS`、`FAIL` 或 `BLOCKED`。控件被遮挡导致无法点击时记录失败，缺少必要入口时按用例记录阻塞。§1.1 的 DOM 尺寸、§1.3 的 HTTP/SSE 事实及 `【API】` 断言由独立联调采集，不能代替屏幕操作证据。
+
 ### 1.1 视口、布局与默认值（2560 × 1440）
 
 执行约定：DPR 1、缩放 100%、字号 13（`useUiScale=1`，1 rem = 16 px）、清空 `workbench.*` 偏好、右栏显示、窗格布局 `one`、不拖动分隔条。宽度为按源码公式的静态推导，执行时用 `getBoundingClientRect()` 与 `getComputedStyle()` 复核（**【未实跑】**）。

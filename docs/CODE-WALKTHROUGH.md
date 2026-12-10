@@ -10,7 +10,7 @@
 
 ## 1 分钟看清整条主线要做成什么
 
-这条主线负责把用户的一个工程目标，安全地拆成多条并行工作流跑完并合回主干：先让 Advisor 产出受人类审批保护的无环任务图（`plan_only`），人工确认后再在各自独立的 Worktree 中隔离派发 Worker 施工、顺手记下一线 `observed` 说明；提交 PR 前由三层门禁与盲审 Reviewer 把关，通过后再防丢合并回主干，并把实时状态与诚实的边界提示推给前端工作台。下面沿 **6 个真实执行阶段** 展开代码是如何接力的——每个阶段背后沉淀出的保护不变量也会顺着因果一并讲清。
+这条主线负责把用户的一个工程目标，安全地拆成多条并行工作流跑完并合回主干：先让 Advisor 产出受人类审批保护的无环任务图（`plan_only`），人工确认后再在各自独立的 Worktree 中隔离派发 Worker 施工、顺手记下一线 `observed` 说明；提交 PR 前由门禁核验硬性条件，Reviewer 先查代码再对照项目契约，通过后再防丢合并回主干，并把实时状态与诚实的边界提示推给前端工作台。下面沿 **6 个真实执行阶段** 展开代码是如何接力的——每个阶段背后沉淀出的保护不变量也会顺着因果一并讲清。
 
 ---
 
@@ -99,23 +99,16 @@ sequenceDiagram
 
 ---
 
-## 阶段 4：Pre-PR 门禁拦截与 Reviewer 四层盲审隔离
+## 阶段 4：Pre-PR 采集证据与 Reviewer 两阶段审阅
 
-- **这一步要守住什么**：Worker 试图提交代码、推流或开 PR 时，绝不能只在口头汇报后靠自觉检查；同时负责审查 diff 的独立 Reviewer 绝不允许读取 `.workbench/` 里的既定架构假设，以免带着滤镜放过真实违例。
+- **这一步要守住什么**。Worker 请求推送、建 PR 或结算时，平台先取得当轮真实执行结果。Reviewer 先根据代码形成初判，再查项目为何采用这项设计。这样既能发现越界耦合，也能识别已过期的契约。
 - **状态变化**：`workbench_gate_runs` 新增一条门禁流水，记录 `attempt`、`verdict`（`'pass' | 'retry' | 'escalated'`）、`k3_effects`（`'none' | 'changed' | 'unknown'`）以及完整证据快照 `evidence_json`。
 
 **关键调用链与“为什么这么写”：**
 
 1. **为什么拦截 `tools/pre-execute` 而不是调 `before_pr`**：实查上游仓库并不存在 `before_pr` 事件。[quality-gate/src/index.ts](../packages/quality-gate/src/index.ts#L254) 因此在 `ctx.on('tools/pre-execute', ...)` 拦截 Worker 的 `gh pr create`、`git push` 或提请结算动作，直接调用 [evaluatePrePrGate](../packages/quality-gate/src/gate-service.ts#L453)。每次执行完都会轮转（`rotateWindow`）该 Worker 的 K3 副作用观测窗口，避免上一轮的“干净信号”延续到新一轮返工。
-2. **三层 Grader 逐层把关**：
-   - `deterministic`：跑配置的构建/测试命令、跑 `workbench-graph` 的正式-观测架构比对（`arch:formal_diff`）以及重复代码检查；
-   - `invariants`：执行可插拔不变量校验器；
-   - `model_judge`：按需派发独立盲审 `ReviewerJudgePort`。
-3. **Reviewer 的四层隔离网（防单点绕过）**：
-   - **L1 Preset 层**：白名单剔除 `graph_look`/`graph_find`/`note_record`/`graph_lint`/`graph_maintain` 且 `defaultContextSlices = []`；
-   - **L2 上下文层**：`workbench-graph` 的 `RoleContextProvider` 先于读取拦截，直接回 `restricted`，`roles-epic` 不给挂载工作区 `.workbench/skills`；
-   - **L3 Guard 层**：[quality-gate tools.guard](../packages/quality-gate/src/index.ts#L365) 对 Reviewer 调用禁用工具、参数路径命中 `.workbench`、Shell 命令引用 `.workbench` 或试图通过 `skill` 读取禁区一律硬拒；
-   - **L4 输入净化层**：`code-analysis` 对 Reviewer 强制锁定 `strict + excludeKnowledgeDir`，`GateService` 递交 diff 前显式剔除 `.workbench/` 路径。
+2. **区分硬性失败与需要解释的发现。** `commands[]` 保留真实退出码与 stderr，自定义 `invariantCheckers` 必须通过，本轮 `k3Effects` 必须为 `'none'`。启用 `runFormalDiff` 或 `runDuplicateCheck` 后，`formalDiffMode` 和 `duplicateCheckMode` 分别决定结果用途。默认 `'advisory'` 将发现写入 `advisoryEvidence` 并输出 `[ADVISORY]` 摘要。显式 `'blocking'` 才使对应检查失败直接阻断提交。
+3. **按需调用独立 Reviewer。** Pass 1 以 `defaultContextSlices: []` 启动，用 `code_symbols` 和 `workspace_diff` 在 `freshnessMode: 'strict'` 下核实证据。`bash` 由 `isSafeReviewerVerificationCommand` 限于只读探查、测试、构建与类型检查，禁止写文件、改 Git、出网或访问 `.workbench/local`、`.git/`、`.env`。Pass 2 用 `graph_look` 和 `graph_find` 核对正式契约与人类决策，说明新增依赖是否合理、重复块是否应重构。需要修订的知识交 Scribe，Reviewer 没有知识或源码写工具。
 4. **双轴纯函数收敛放行决定**：[reduceVerification](../packages/quality-gate/src/status-reducer.ts#L118) 分开计算**结论轴**与**覆盖轴**（例如命令全过但某项静态检查没覆盖到，绝不会混成一个笼统的绿色）；最终 [canRelease](../packages/quality-gate/src/status-reducer.ts#L294) 核对工作区锚点未漂移、无确定性失败、未超连败返工上限（默认 3 轮）、且不存在未结 `unknownCallReview` 后，才允许放行 `next()`。
 
 > **延伸阅读**：K3 副作用追踪与双轴归约详情见 [quality-gate 模块手册](modules/quality-gate.md)。
@@ -160,6 +153,6 @@ sequenceDiagram
 | **DAG 存在环依赖或缺失前置** | `EpicDagService.validateDag` | 抛出异常，工具返回 `{ status: 'rejected' }` | 禁止非法拓扑落库执行 |
 | **Worktree 隔离模式下建树失败** | [dispatcher.ts](../packages/roles-epic/src/dispatcher.ts#L418-L423) | 跳过该节点，返回 `blocked_by_overlap` + 原因 | 严禁静默退化到共享主工作区写冲突 |
 | **Worktree 合入冲突或重启后目录失踪分支未并** | [dispatcher.ts](../packages/roles-epic/src/dispatcher.ts#L618-L635) | `git merge --abort` 并强制升级为 `escalated`（`blocked`） | 保留分支成果现场，严禁丢代码或假 `done` |
-| **PR 前检查失败 / 超 3 轮返工 / 未结 `unknownCallReview`** | [quality-gate/src/index.ts](../packages/quality-gate/src/index.ts#L254-L354) | 返回 `{ kind: 'deny' }` 并附截断 `stderr` 或 `auto_rework_cap_reached` | 阻止坏代码或未知副作用推流建 PR |
-| **Reviewer 试图读取 `.workbench/`** | `tools.guard` + `RoleContextProvider` + `code-analysis` | Guard 拒绝执行 / 切片返回 `restricted` | 消除确认偏见，保证盲审独立性 |
+| **PR 前阻断项失败 / 返工触顶 / 未结 `unknownCallReview`** | [quality-gate/src/index.ts](../packages/quality-gate/src/index.ts#L254-L354) | 返回 `{ kind: 'deny' }` 并附截断 `stderr` 或 `auto_rework_cap_reached` | 阻止坏代码或未知副作用推流建 PR |
+| **Reviewer 尝试写入、访问敏感路径或执行未获准的命令** | 角色工具白名单与 `tools.guard` | 拒绝该调用 | 保留验证代码和只读核对正式知识的能力 |
 | **`askReadOnly` 无法绑定只读工具限制** | [askReadOnly](../packages/roles-epic/src/interaction.ts#L136) | 立即关闭并删除派生会话，返回 `unrestricted` | Fail-Closed，绝不泄露可写分叉会话 |

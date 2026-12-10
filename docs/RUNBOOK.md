@@ -69,7 +69,7 @@ done
   git -C <repoRoot> log --oneline -n 10 HEAD..wb/<worktreeId>
   ```
 - **恢复动作**：
-  1. 在主仓人工或由解决节点 cherry-pick / merge `wb/<worktreeId>` 保留所需代码；
+  1. 由 Advisor 对照两个节点的契约和分支差异确定冲突消解方案，再由人工或获授权的执行节点合入所需代码。Reviewer 可复验消解结果，不能改 Git。
   2. 确认代码已合入 `HEAD` 后再手动回收工作树与临时分支，**严禁直接 `rm -rf` 跳过 `git worktree`**，以免破坏 Git 注册表：
      ```bash
      git -C <repoRoot> worktree remove --force <repoRoot>/.workbench/local/worktrees/<worktreeId>
@@ -94,12 +94,15 @@ done
 
 ---
 
-### 故障卡 4：Reviewer 调用知识工具被拒或看不到 `.workbench/` 文件
+### 故障卡 4：Reviewer 的验证命令被拒或第二阶段查不到契约
 
-- **现象**：在审阅者（`dsh-workbench-reviewer` / `reviewer-*`）会话中执行 `graph_look`、访问 `.workbench/` 路径或在 `bash` 中读取 `.workbench` 均报错拒绝。
-- **根因**：**这是预期安全行为**，由四层隔离机制（工具白名单、`tools.guard`、`RoleContextProvider` 阻断、`code-analysis` `excludeKnowledgeDir`）强制执行，防止先入为主的确认偏见。
-- **排查命令**：检查会话 `agent.preset` 是否误设成了 Reviewer，或普通查询误用了 `reviewer-` ID 前缀（角色解析见 `resolveWorkbenchRole`）。
-- **恢复动作**：若确实需要查阅 `.workbench/` 架构与笔记，请使用 `dsh-workbench-secretary`、`dsh-workbench-advisor`、`dsh-workbench-scribe` 或普通 `worker-*` 会话；Reviewer 应只依据源码、`workspace_diff` 与测试输出评审。
+- **核对会话。** 确认 `resolveWorkbenchRole` 将会话识别为 Reviewer。预设应有 9 个工具，`hideKnowledgeDir: false`。启动时没有知识摘要符合 `defaultContextSlices: []` 的预期。
+- **排查 Pass 1。** 用 `code_symbols` 和 `workspace_diff` 在 `strict` 模式下定位变更，再复验 `advisoryEvidence` 中的发现。若 `bash` 被拒，对照 `isSafeReviewerVerificationCommand` 检查操作。允许只读探查、测试、构建与类型检查，拒绝写文件、修改 Git、外网和访问 `.workbench/local`、`.git/`、`.env`。
+- **排查 Pass 2。** 在同一审阅会话用 `graph_find` 找人类决策，用 `graph_look` 查看正式契约。两工具缺失时核对角色预设及 `workbench-graph` 的会话注册。若契约已陈旧，将条目和代码依据交 Scribe。写源码、`note_record` 和 `graph_maintain` 均超出 Reviewer 权限。
+
+### 门禁摘要出现 `[ADVISORY]` 时如何定位阻断原因
+
+先看该轮 `advisoryEvidence` 中的路径与发现，再看 `verdict`。`formalDiffMode`、`duplicateCheckMode` 各自默认 `'advisory'`。只有对应项显式设为 `'blocking'` 时，该项失败才直接阻断。若提交被拒，核对命令真实退出码与 stderr、自定义不变量、K3 状态、未结复核单及 Reviewer 结论。返工触顶时，将连续失败记录交 Advisor 重拟计划。
 
 ---
 

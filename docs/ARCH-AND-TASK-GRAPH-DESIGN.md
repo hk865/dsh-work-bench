@@ -8,12 +8,13 @@
 
 ## 1. 全局定位与双图联动总览
 
-`dsh-workbench` 围绕“**确定性基础设施层** + **模型推理层（Agent）**”双层边界设计，避免把高噪音的状态探测塞进 LLM 上下文，也避免用脆弱的正则脚本替代模型做语义判断：
+双图通过三层门禁协作。底层记录工作树和执行结果，中层声明项目接受什么边界，上层据此判断一次改动是否符合设计意图。这样，同一条新增导入既能定位到真实文件，也能追溯到允许或拒绝它的理由。
 
 | 层次 | 承担主体 | 核心职责 | 设计红线 |
 | :--- | :--- | :--- | :--- |
-| **确定性基础设施层** | TypeScript 服务 + Git / SQLite / Tree Probe | 零 Token 工作树快照（`captureWorktreeTreeOid`）、多语言文件/符号/导入图捕获、6 表持久化索引、Worktree 与重叠门禁隔离、Pre-PR 验证链、Reviewer `.workbench/` 四层盲审隔离 | 严禁编写脆弱命令解析器判断文件变更；严禁不经模型裁定直接销毁或覆写知识语义 |
-| **模型推理层（Agent）** | Secretary / Advisor / Scribe / Reviewer / Worker | 需求方案权衡（Secretary）、目标拆解与契约建模（Advisor）、架构细化与知识漂移裁定（Scribe）、盲审质量把关（Reviewer）、按节点范围编码交付（Worker） | 严禁无节制全仓扫描与定时轮询；通过 KV-Cache 友好的注水式紧凑切片（`<= 12 KiB`）与事件按需驱动 |
+| **物理与执行不变量** | TypeScript 服务、Git、SQLite 与 Tree Probe | `PathBoundary` 限制访问范围，Worktree 锁和合入核验保护并发成果。评测前还原不可变文件，门禁保留命令退出码与 stderr，执行自定义不变量检查 | 自动通过要求本轮 `k3Effects === 'none'`，模型无法豁免硬失败 |
+| **项目规范与契约** | 仓库配置、`.workbench/` 与 `.workbench/skills/` | 声明模块依赖、接口与项目规程。架构对比和重复检测提供可定位的发现，供审阅时核查 | 两项检查分别选择模式，默认提供建议证据，显式 `blocking` 才硬阻断 |
+| **Agent 语义裁决** | Reviewer、Advisor、Scribe，结合 Secretary 记录的需求与 Worker 的交付 | Reviewer 判断依赖或重复是否需要返工，Advisor 处理冲突取舍和返工触顶后的重规划，Scribe 对照依据重验陈旧知识 | 结论须能追溯到当前代码、项目契约和本轮证据 |
 
 ### 1.1 双图职责与联动关系
 
@@ -297,7 +298,7 @@ sequenceDiagram
   end
   Dispatcher->>Worker: "capture startTreeOid + sessionController.create/prompt"
   Worker->>Gate: "尝试 bash(gh pr create / git push) 触发 tools/pre-execute"
-  Gate->>Gate: "执行 commands + formalDiff + invariants + Reviewer 盲审 + unknownCallReview"
+  Gate->>Gate: "核验命令、不变量和 K3，采集项目检查证据供 Reviewer 两阶段审阅"
   Gate-->>Dispatcher: "handleNodeOutcome(passed | retry | escalated)"
   opt "worktree 模式且 passed"
     Dispatcher->>WT: "mergeWorktree(--no-ff)；成功清理工作树 / 冲突则 abort 并 escalated"
@@ -308,9 +309,9 @@ sequenceDiagram
 #### 4. 质量门禁与双轴状态归约（`packages/quality-gate`）
 - **PR/Push 强制拦截**：`quality-gate/src/index.ts` 通过 `tools/pre-execute` waterfall 拦截匹配 `/\bgh\s+pr\s+create\b|\bgit\s+(?:-[^\s]+\s+)*push\b/i` 的 shell 调用，在放行前强制执行 `evaluatePrePrGate`。
 - **三层 Grader（`GraderTier`）与验证链**：
-  - `deterministic`（`cmd:checks`、`arch:formal_diff`、`code:duplicates`）
-  - `invariants`（可插拔 `InvariantChecker`）
-  - `model_judge`（独立盲审 `ReviewerJudgePort`——**其 `passed` 永远无法覆盖确定性检查或不变量失败**）
+  - `deterministic` 记录命令结果及启用的静态检查。`runFormalDiff` 和 `runDuplicateCheck` 的发现按 `formalDiffMode`、`duplicateCheckMode` 分别处理。默认 `'advisory'` 时写入 `advisoryEvidence` 并输出 `[ADVISORY]` 摘要，显式 `'blocking'` 时相应失败阻断提交。
+  - `invariants` 执行项目注册的 `InvariantChecker`。
+  - `model_judge` 通过独立 `ReviewerJudgePort` 接收语义结论。Reviewer 即使认可设计，也不能覆盖命令、不变量或显式阻断项的失败。
   - 持久化至 `workbench_gate_runs`，在 `evidence_json` 内维护 `ordinal`、`predecessorRunId`、`consecutiveFailures`、工作区 `anchor` 及 `unknownCallReview`（若调用中发现未知外部副作用且未完结复核，阻止 PR 放行）。
   - 达到 `maxRetries`（默认 3）或连续返工上限 `reworkCap` 时产生 `stopReason: 'auto_rework_cap_reached'` 并升级救援等级（`tier1_direction` 人工纠偏 / `tier2_handoff` 交接重置）。
 - **双轴状态归约与发布判定（`status-reducer.ts`）**：
@@ -328,10 +329,10 @@ sequenceDiagram
 
 | 角色（Preset / ID） | 工具数量 | `allowTools` 白名单 | `.workbench/` 可见与写入策略 | 动态上下文切片（`defaultContextSlices`） | 人机交互通道 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Workbench Secretary**<br>(`dsh-workbench-secretary`) | 8 | `read`, `glob`, `grep`, `code_symbols`, `workspace_diff`, `graph_look`, `graph_find`, `skill` | 只读（`workbench-graph` 明确**过滤掉 `note_record`**） | `architecture_summary`, `project_memory` | `canRequestHumanDecision: true` (`decide`) |
+| **Workbench Secretary** (`dsh-workbench-secretary`) | 9 | `read`, `glob`, `grep`, `code_symbols`, `workspace_diff`, `graph_look`, `graph_find`, `note_record`, `skill` | 源码与正式架构只读。仅可记录人类对齐类笔记，缺省为 `decision`，可信状态为 `observed` | | `architecture_summary`, `project_memory` | `canRequestHumanDecision: true` (`decide`) |
 | **Workbench Advisor**<br>(`dsh-workbench-advisor`) | 10 | `read`, `glob`, `grep`, `code_symbols`, `workspace_diff`, `graph_look`, `graph_find`, `note_record`, `epic_plan`, `skill` | 可写笔记；独占 `epic_plan` (`propose`/`revise`/`inspect`) | `architecture_summary`, `stale_knowledge`, `domain_knowledge`, `project_memory` | `canRequestHumanDecision: true` (`decide`) |
 | **Workbench Scribe**<br>(`dsh-workbench-scribe`) | 10 | `read`, `glob`, `grep`, `code_symbols`, `graph_look`, `graph_find`, `note_record`, `graph_lint`, `graph_maintain`, `skill` | 唯一持有 `graph_lint` 与 `graph_maintain` 全量图谱维护权 | `stale_knowledge`, `notes_digest`, `architecture_summary` | `canRequestHumanDecision: true` (`decide`) |
-| **Workbench Reviewer**<br>(`dsh-workbench-reviewer`) | 6 | `read`, `glob`, `grep`, `code_symbols`, `workspace_diff`, `skill` | `hideKnowledgeDir: true`（禁用 `bash` 等任意子进程，四层纵深屏蔽 `.workbench/`） | `[]`（空，禁止任何切片） | `canRequestHumanDecision: false` (`folded_notify`) |
+| **Workbench Reviewer** (`dsh-workbench-reviewer`) | 9 | `read`, `glob`, `grep`, `code_symbols`, `workspace_diff`, `graph_look`, `graph_find`, `bash`, `skill` | `hideKnowledgeDir: false`，允许验证命令和只读知识核对 | `[]`（第一阶段不预注入历史摘要） | `canRequestHumanDecision: false` (`folded_notify`) |
 | **Worker**<br>(`worker-*`) | 宿主基础 + 插件增量 | 不覆盖其基础编码工具；挂载 `code_symbols`, `workspace_diff`, `graph_look`, `graph_find`, `note_record` 与工作区 Skill | 写入笔记由可信闭包绑定 `actorRole: 'worker'`，默认 `trustState: 'observed'` | 通过 `dsh-workbench-stale-knowledge` 注入陈旧摘要（受角色规则约束） | 按目标向主通道收敛 |
 
 ### 5.2 自研扁平 Agent 工具清单
@@ -340,7 +341,7 @@ sequenceDiagram
 
 | 所属包 | 工具名 | 核心功能 |
 | :--- | :--- | :--- |
-| `code-analysis` | `code_symbols` | TS / Python / C++ 只读静态查询：`symbols` / `definitions` / `references` / `imports` / `calls`（Reviewer 自动强制 `strict + excludeKnowledgeDir`） |
+| `code-analysis` | `code_symbols` | TS / Python / C++ 只读静态查询：`symbols` / `definitions` / `references` / `imports` / `calls`（Reviewer 固定使用 `freshnessMode: 'strict'` 核实当前代码） |
 | `code-analysis` | `workspace_diff` | 对比 `HEAD` 或指定 commit 的文件改动、增删行数、重复声明与字面量候选检测 |
 | `workbench-graph` | `graph_look` | 按目标查看正式架构（`architecture`）、模块文档/树（`module:<id>`）、文件归属/符号/树（`file:<path>`）、单条笔记/轨迹（`note:<id>` / `trace:<flowId>`）；支持 `view`（`doc` / `tree` / `trace`）、`direction`（`downstream` / `upstream`）、`cursor` 分页与 `depth=2` 观测符号渲染（`depth=1` 零静态重分析） |
 | `workbench-graph` | `graph_find` | FTS5 `trigram` + 短词子串混合搜索笔记、模块与知识文件；按有效状态（`verified > observed > stale`）排序并自动折叠被 `supersedes` 替代条目，默认输出 Markdown 卡片（可选 `format='json'`） |
@@ -359,13 +360,12 @@ sequenceDiagram
    - `askReadOnly` 调用 `sessions.fork` 分叉只读子会话，绑死 `tools.restrict({ allow: READONLY_ASK_TOOLS })`（`read, glob, grep, code_symbols, graph_look, graph_find`）。遵循 **Fail-Closed**：若未能确认限制生效，立即关闭并删除分叉句柄、返回 `unrestricted`。
    - `interveneSafepoint` 发送 `agent.cancel('user_intervene', { keepInbox: true })` 并以 `mode: 'steer'` 注入引导指令；异步派发当拍诚实返回 `safepointReached: false, k3Status: 'pending', requiresK3Check: true`，再异步通知上级（失败不回滚或重发干预）。
 
-### 5.4 Reviewer `.workbench/` 四层纵深隔离
+### 5.4 Reviewer 先验证代码，再核对项目契约
 
-为消除“先看架构假设文档再审查源码”的确认偏见（Confirmation Bias），独立审阅者处于 4 重独立防线之下：
-1. **工具注册与策略层**：`workbench-graph` 对 Reviewer 不注册任何知识工具且不注入 `stale-knowledge`；`roles-epic` 不挂载 `dsh-workbench-role-context` 与 `.workbench/skills/` 覆盖；`code-analysis` 在闭包内对其强制开启 `freshnessMode: 'strict'` 与 `excludeKnowledgeDir: true`。
-2. **运行时守卫层**：`quality-gate` 在 `tools.guard` 注册钩子，直接拒绝 Reviewer 调用 5 个图谱工具（`graph_look`/`graph_find`/`note_record`/`graph_lint`/`graph_maintain`）、路径参数含 `.workbench` 或 shell 命令命中 `WORKBENCH_SHELL_REF_RE`。
-3. **上下文投影层**：`createWorkbenchContextProvider` 首步门禁直接返回 `restricted`（隐藏总条数、版本号与异常摘要）；外部 `KnowledgeMemorySource` 必须显式满足 `containsKnowledgeAssumptions === false && allowedRoles.includes('reviewer')` 双重白名单。
-4. **门禁裁判输入层**：`QualityGateService` 向 `ReviewerJudgePort` 递交 `changedPaths` 前自动剔除所有 `withinKnowledgeDirectory`（`.workbench/`）路径。
+1. **Pass 1 独立初审。** `defaultContextSlices: []` 使会话启动时没有陈旧摘要。Reviewer 用 `code_symbols` 和 `workspace_diff` 严格读取当前工作树，结合 `advisoryEvidence` 定位依赖或重复块，再用受控 `bash` 复验具体疑点。`isSafeReviewerVerificationCommand` 放行只读探查、测试、构建与类型检查，拒绝写文件、修改 Git、访问外网或读取 `.workbench/local`、`.git/`、`.env`。
+2. **Pass 2 核对契约。** 有了独立初判后，Reviewer 用 `graph_find` 查找对应的人类决策，用 `graph_look` 核对正式模块和接口。若代码违反当前契约，可要求返工。若证据支持合理演进，则说明依据并指出应由 Scribe 重验的条目。Reviewer 全程没有 `note_record`、`graph_maintain` 或源码写工具。
+
+Secretary 可用 `note_record` 保存供后续核对的人类决定、偏好、待定问题、取舍与约定，对应 `decision`、`preference`、`open_question`、`tradeoff`、`convention`。新笔记省略类型时取 `decision`，写入 `trust_state: 'observed'`。该角色不能写 `flow`、`link`、`reflection`，不能设 `verified`、声明 `supersedes` 或调用 `graph_maintain`。
 
 ---
 

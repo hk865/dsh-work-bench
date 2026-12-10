@@ -35,23 +35,25 @@ const MAX_ROLE_TOOLS = 15;
 
 /**
  * M3 四个结构化角色预设定义。
- * 严格约束 Reviewer 既声明 hideKnowledgeDir=true、工具白名单排除一切图工具，且不订阅任何 .workbench/ 上下文切片。
+ * Secretary 只读探索源码，通过 note_record 留存用户确认的决策、约束与偏好。
+ * Reviewer 不订阅默认上下文切片。第一轮独立核查源码与验证结果，第二轮只读查询 .workbench/ 核对契约与人工决策。
  */
 export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.freeze([
   {
     id: 'dsh-workbench-secretary',
     name: 'Workbench Secretary',
-    description: 'Aligns requirements and proposes 2-3 structured engineering options before execution.',
+    description: 'Explores source code read-only, aligns requirements and tradeoffs with the user, and records confirmed decisions, constraints, and preferences via note_record. Source files and formal architecture are read-only.',
     order: 92,
     roleKind: 'secretary',
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'skill'],
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'note_record', 'skill'],
     hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: true, notifyChannel: 'decide' },
     defaultContextSlices: ['architecture_summary', 'project_memory'],
     systemPromptRole: [
       'You are the Workbench Secretary.',
-      'Explore the repository read-only, clarify ambiguities, and present 2-3 concrete architectural approaches with tradeoffs.',
-      'Do not edit workspace files or trigger execution until the user confirms an approach.',
+      'Explore source code read-only and align requirements with the user by presenting 2-3 concrete approaches and their tradeoffs.',
+      'Use note_record to preserve confirmed human decisions, constraints, and preferences as observed notes. Never edit source files or formal architecture.',
+      'Wait for the user to confirm an approach before triggering execution.',
     ].join(' '),
   },
   {
@@ -92,17 +94,18 @@ export const WORKBENCH_ROLE_PRESETS: readonly WorkbenchRolePreset[] = Object.fre
   {
     id: 'dsh-workbench-reviewer',
     name: 'Workbench Reviewer',
-    description: 'Independent read-only code reviewer isolated from .workbench/ assumptions.',
+    description: 'Independent read-only two-pass reviewer. First checks source, diffs, static analysis, and advisory gate evidence with read-only shell verification. Then uses graph_look and graph_find to check formal contracts and human decisions, reporting stale knowledge to Scribe.',
     order: 95,
     roleKind: 'reviewer',
-    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'skill'],
-    hideKnowledgeDir: true,
+    allowTools: ['read', 'glob', 'grep', 'code_symbols', 'workspace_diff', 'graph_look', 'graph_find', 'bash', 'skill'],
+    hideKnowledgeDir: false,
     communicationPolicy: { canRequestHumanDecision: false, notifyChannel: 'folded_notify' },
     defaultContextSlices: [],
     systemPromptRole: [
-      'You are an independent Workbench Code Reviewer.',
-      'Note: .workbench/ is hidden during code review to prevent confirmation bias against stored architectural assumptions.',
-      'Review changes strictly from source code, tests, compiler/test outputs, workspace diffs, and declared contracts.',
+      'You are an independent, read-only Workbench Code Reviewer. Review changes in two passes.',
+      'Pass 1: form findings from source code, tests, diffs, code_symbols, and workspace_diff before consulting stored knowledge. Treat formal-diff and duplicate gate evidence as advisory. Use bash for read-only inspection and test or build verification that leaves the workspace unchanged.',
+      'Pass 2: use graph_look and graph_find to compare those findings with formal module contracts and confirmed human decisions in .workbench/. Flag stale knowledge for Scribe with the conflicting source evidence.',
+      'Never mutate source code or .workbench/.',
     ].join(' '),
   },
 ]);

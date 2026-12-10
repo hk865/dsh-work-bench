@@ -189,7 +189,7 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
     }
   }, 20_000);
 
-  it('Reviewer 角色隔离生效，事件重复触发不重复注册工具', async () => {
+  it('registers read-only graph tools once for preset and legacy Reviewers without injecting stale knowledge', async () => {
     const reviewerTools: DshToolDefinition[] = [];
     const reviewerContexts: Array<{ name: string }> = [];
     const reviewerAgent = {
@@ -254,20 +254,18 @@ describe('dsh-workbench-graph Cordis plugin & flat DSH tools', () => {
     emit('agent/created', { agent: mockWorker });
     emit('agent/created', { agent: mockWorker });
 
-    expect(reviewerTools.map(t => t.name)).toEqual(
-      expect.arrayContaining(['code_symbols', 'workspace_diff']),
-    );
-    expect(reviewerTools).toHaveLength(2);
-    expect(reviewerContexts).toHaveLength(0);
+    for (const tools of [reviewerTools, legacyReviewerTools]) {
+      expect(tools.map(t => t.name).sort()).toEqual(['code_symbols', 'graph_find', 'graph_look', 'workspace_diff']);
+    }
 
-    expect(legacyReviewerTools.map(t => t.name)).toEqual(
-      expect.arrayContaining(['code_symbols', 'workspace_diff']),
-    );
-    expect(legacyReviewerTools).toHaveLength(2);
-    expect(legacyReviewerContexts).toHaveLength(0);
-
-    const m2Count = workerTools.filter(t => ['graph_look', 'graph_find', 'note_record'].includes(t.name)).length;
-    expect(m2Count).toBe(3);
+    emit('agent/created', { agent: reviewerAgent });
+    emit('agent/created', { agent: legacyReviewerAgent });
+    const graphTools = (tools: DshToolDefinition[]) => tools.map(t => t.name).filter(name => name !== 'code_symbols' && name !== 'workspace_diff');
+    expect(graphTools(reviewerTools)).toEqual(['graph_look', 'graph_find']);
+    expect(graphTools(legacyReviewerTools)).toEqual(['graph_look', 'graph_find']);
+    expect(reviewerContexts).toEqual([]);
+    expect(legacyReviewerContexts).toEqual([]);
+    expect(graphTools(workerTools)).toEqual(['graph_look', 'graph_find', 'note_record']);
   });
 
   it('tools/result 与 worker idle 事件按策略合并触发对账，忽略 master 与 reviewer', async () => {
