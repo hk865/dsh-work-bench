@@ -19,9 +19,13 @@ import {
   type AdapterResponse,
   type CachedFileGraph,
   type DistributiveOmit,
+  type NodeCommitReceipt,
   type UiCommandRun,
+  type UiControlRecord,
+  type UiQueryJobRecord,
   type UiRequestThread,
   type UiRuleRecord,
+  type UiWorkflowDriverRecord,
   type WorkspaceRegistration,
 } from './adapter/shared.js';
 import type { AdapterRouteContext, SettingsState } from './adapter/route-context.js';
@@ -88,7 +92,12 @@ export class WorkbenchHostAdapter {
   private readonly goalAutonomy = new Map<string, 'every_step' | 'after_plan_confirmation'>();
   private readonly pinnedSessions = new Set<string>();
   private readonly commands = new Map<string, UiCommandRun>();
+  private readonly queryJobs = new Map<string, UiQueryJobRecord>();
+  private readonly workflowDrivers = new Map<string, UiWorkflowDriverRecord>();
+  private readonly controlRecords = new Map<string, UiControlRecord>();
   private readonly messageBodies = new Map<string, string>();
+  private readonly nodeCommitReceipts = new Map<string, NodeCommitReceipt>();
+  private readonly nodeCommitLocks = new Map<string, Promise<void>>();
   private readonly roleLimits = { revision: 1, ...buildDefaultRoleLimits() };
   private readonly rules: UiRuleRecord[] = [];
   private readonly settingsState: SettingsState = {
@@ -181,8 +190,12 @@ export class WorkbenchHostAdapter {
       writeAllowed: true,
       commandsAllowed: true,
       knowledgeLocalOnly: ws.knowledgeLocalOnly === true,
-      checks: [{ checkId: 'chk-test', command: 'pnpm test', taskIds: 'all' }],
-      checkApprovals: [{ checkId: 'chk-test' }],
+      checks: ws.checks && ws.checks.length > 0
+        ? ws.checks.map((c) => ({ checkId: c.checkId, command: c.command, taskIds: c.taskIds ?? ('all' as const) }))
+        : [{ checkId: 'chk-test', command: 'pnpm test', taskIds: 'all' }],
+      checkApprovals: (ws.checks && ws.checks.length > 0 ? ws.checks : [{ checkId: 'chk-test' }]).map((c) => ({
+        checkId: c.checkId,
+      })),
       withdrawnChecks: [],
     };
     this.workspaces.push(created);
@@ -481,7 +494,12 @@ export class WorkbenchHostAdapter {
       goalAutonomy: this.goalAutonomy,
       pinnedSessions: this.pinnedSessions,
       commands: this.commands,
+      queryJobs: this.queryJobs,
+      workflowDrivers: this.workflowDrivers,
+      controlRecords: this.controlRecords,
       messageBodies: this.messageBodies,
+      nodeCommitReceipts: this.nodeCommitReceipts,
+      nodeCommitLocks: this.nodeCommitLocks,
       roleLimits: this.roleLimits,
       rules: this.rules,
       settingsState: this.settingsState,
@@ -531,6 +549,7 @@ export class WorkbenchHostAdapter {
     const hasRequestEnvelope = rec.request !== undefined && rec.request !== null && typeof rec.request === 'object';
     const requestEnvelope = hasRequestEnvelope ? asRec(rec.request) : null;
     const input = requestEnvelope ? asRec(requestEnvelope.input) : asRec(rec.input);
+    const meta = requestEnvelope ? asRec(requestEnvelope.meta) : asRec(rec.meta);
 
     const ctx = this.asRouteContext();
     const handlers = [
@@ -540,7 +559,7 @@ export class WorkbenchHostAdapter {
       handleExecutionsRoute,
     ];
     for (const handler of handlers) {
-      const res = await handler(ctx, scope, ws, route, input);
+      const res = await handler(ctx, scope, ws, route, input, meta);
       if (res !== null) return res;
     }
     return reject(404, 'not_found', `未实现的核心路由 ${route}`);

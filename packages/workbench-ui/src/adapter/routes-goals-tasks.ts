@@ -24,10 +24,51 @@ import {
   okCommitted,
   okReady,
   presetSessionId,
+  realCommitOid,
   reject,
+  scopedRecordKey,
   type AdapterResponse,
+  type NodeCommitReceipt,
   type WorkspaceRegistration,
 } from './shared.js';
+
+/** 从请求 `meta.expected` 中读取某个 ref 的预期版本；缺失返回 null。 */
+function expectedRevisionOf(
+  meta: Record<string, unknown>,
+  match: (ref: Record<string, unknown>) => boolean,
+): number | null {
+  const expected = Array.isArray(meta.expected) ? meta.expected : [];
+  for (const entry of expected) {
+    const ref = asRec(asRec(entry).ref);
+    const revision = asRec(entry).revision;
+    if (match(ref) && typeof revision === 'number' && Number.isSafeInteger(revision)) {
+      return revision;
+    }
+  }
+  return null;
+}
+
+/** 合入失败时把节点退回“待审”，绝不标 done。 */
+function markAwaitingReview(rolesEpic: Exclude<AdapterRouteContext['rolesEpic'], undefined>, epicId: string, nodeId: string): void {
+  rolesEpic.updateNodeStatus(epicId, nodeId, 'awaiting_decision');
+}
+
+/** 同一 `(epicId, nodeId)` 串行化提交/返工，防止并发覆盖。 */
+async function withNodeCommitLock<T>(
+  ctx: AdapterRouteContext,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = ctx.nodeCommitLocks.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(fn);
+  const settled = run.then(() => undefined, () => undefined);
+  ctx.nodeCommitLocks.set(key, settled);
+  try {
+    return await run;
+  } finally {
+    if (ctx.nodeCommitLocks.get(key) === settled) ctx.nodeCommitLocks.delete(key);
+  }
+}
 
 export async function handleGoalsTasksRoute(
   ctx: AdapterRouteContext,
@@ -35,6 +76,7 @@ export async function handleGoalsTasksRoute(
   ws: WorkspaceRegistration,
   route: string,
   input: Record<string, unknown>,
+  meta: Record<string, unknown> = {},
 ): Promise<AdapterResponse | null> {
   switch (route) {
       // Goals & Epics
@@ -664,13 +706,162 @@ export async function handleGoalsTasksRoute(
 
       case 'nodes/commit':
       case 'nodes/rework': {
+        if (!ctx.rolesEpic) {
+          return reject(503, 'unavailable', 'rolesEpic 服务不可用');
+        }
         const gid = asStr(asRec(input.goalRef ?? asRec(input.taskRef)).goalId);
         const tid = asStr(asRec(input.taskRef).taskId);
-        if (ctx.rolesEpic && gid && tid) {
-          ctx.rolesEpic.updateNodeStatus(gid, tid, route === 'nodes/commit' ? 'done' : 'pending');
-          ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+        if (!gid || !tid) {
+          return reject(400, 'invalid', '缺少 goalId 或 taskId');
         }
-        return okCommitted({ updated: true });
+
+        const decision = asStr(input.decision) === 'acknowledge' ? 'acknowledge' : 'commit';
+        // 统一以目标 + 节点作为串行锁键，并在锁内校验当前工作区归属，防止跨 scope 与并发返工竞态。
+        const lockKey = JSON.stringify(['node-review', gid, tid]);
+        const receiptKey = scopedRecordKey(scope.projectId, scope.workspaceId, `${gid}:${tid}`);
+        return withNodeCommitLock(ctx, lockKey, async (): Promise<AdapterResponse> => {
+          const rolesEpic = ctx.rolesEpic!;
+          // 锁内按当前工作区重读 Epic，严禁绕过工作区归属校验。
+          const latestEpic = ctx.getEpicAndGates(ws, gid).epic;
+          if (!latestEpic) return reject(404, 'not_found', `未找到目标 ${gid}`);
+          const latestNode = latestEpic.nodes.find((n) => n.id === tid);
+          if (!latestNode) return reject(404, 'not_found', `未找到节点 ${tid}`);
+
+          // 校验前端传入的预期版本（来自 request.meta.expected）。
+          const expectedGoalRev = expectedRevisionOf(meta, (ref) => asStr(ref.aggregateType) === 'Goal' && asStr(ref.goalId) === gid);
+          const currentGoalRev = Math.max(1, latestEpic.revision ?? 1);
+          if (expectedGoalRev !== null && expectedGoalRev !== currentGoalRev) {
+            return reject(409, 'revision_conflict', `目标 ${gid} 版本已变（期望 ${expectedGoalRev}，当前 ${currentGoalRev}）`);
+          }
+
+          if (route === 'nodes/rework') {
+            // 返工在锁内执行：解除旧回执与当前审核的关联，切回 pending 并保留工作树现场。
+            ctx.nodeCommitReceipts.delete(receiptKey);
+            rolesEpic.updateNodeStatus(gid, tid, 'pending');
+            ctx.emitChange(scope.projectId, ['tasks', 'goals', 'messages']);
+            return okCommitted({ updated: true, taskId: tid, status: 'pending' });
+          }
+
+          const expectedReductionRev = expectedRevisionOf(meta, (ref) =>
+            asStr(ref.aggregateType) === 'TaskReduction' && asStr(ref.goalId) === gid && asStr(ref.taskId) === tid);
+          const currentReductionRev = latestNode.status === 'done' ? 1 : null;
+          if (expectedReductionRev !== null && expectedReductionRev !== currentReductionRev) {
+            return reject(409, 'revision_conflict', `节点 ${tid} 的待审版本已变（期望 ${expectedReductionRev}，当前 ${currentReductionRev ?? '无'}）`);
+          }
+
+          const attempts = latestNode.attempts ?? [];
+          const latestAttempt = attempts.at(-1) ?? null;
+          // 仅允许审核最新 attempt；显式传入历史 runId 时拒绝覆盖当前节点状态。
+          const explicitRunId = asStr(input.runId) || asStr(asRec(input.attemptRef).runId);
+          const target = explicitRunId
+            ? attempts.find((a) => a.runId === explicitRunId) ?? null
+            : latestAttempt;
+          if (explicitRunId && target === null) {
+            return reject(404, 'not_found', `未找到节点 ${tid} 的运行 ${explicitRunId}`);
+          }
+          if (target !== null && latestAttempt !== null && target.runId !== latestAttempt.runId) {
+            return reject(409, 'revision_conflict', `运行 ${target.runId} 已不是节点 ${tid} 的最新 attempt，不能覆盖当前审核`);
+          }
+          if (target === null || target.isLaunchFailureAudit === true) {
+            return reject(409, 'revision_conflict', `节点 ${tid} 没有可审核的最新 attempt`);
+          }
+          if (target.status !== 'passed') {
+            return reject(409, 'revision_conflict', `节点 ${tid} 最新 attempt 尚未通过，不能审核`);
+          }
+
+          const keepBranch =
+            (target.mergePolicy ?? latestNode.mergePolicy) === 'keep_branch'
+            && target.worktreeMerged !== true;
+          const files = (latestNode.claimPaths ?? []).length;
+
+          if (decision === 'acknowledge') {
+            if (keepBranch) {
+              // 存在未合入的隔离分支时，认可不能跳过合入直接标 done。
+              markAwaitingReview(rolesEpic, gid, tid);
+              ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+              return reject(409, 'conflict', `节点 ${tid} 存在未合入的隔离分支，须先提交合入`);
+            }
+            rolesEpic.updateNodeStatus(gid, tid, 'done');
+            const receipt: NodeCommitReceipt = {
+              projectId: scope.projectId,
+              workspaceId: scope.workspaceId,
+              goalId: gid,
+              taskId: tid,
+              title: latestNode.title,
+              decision: 'acknowledged',
+              commitOid: null,
+              decisionAt: new Date().toISOString(),
+              files,
+            };
+            ctx.nodeCommitReceipts.set(receiptKey, receipt);
+            ctx.emitChange(scope.projectId, ['tasks', 'goals', 'messages']);
+            return okCommitted({ updated: true, taskId: tid, decision: 'acknowledged', commitOid: null });
+          }
+
+          let commitOid: string | null = null;
+          if (keepBranch) {
+            const dispatcher = rolesEpic.dispatcher;
+            if (!dispatcher || typeof dispatcher.promoteNodeWorktree !== 'function') {
+              // 严禁在缺少合入能力时跳过合并直接标 done。
+              markAwaitingReview(rolesEpic, gid, tid);
+              ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+              return reject(503, 'unavailable', `节点 ${tid} 存在未合入的 keep_branch 分支，但工作树合入服务不可用`);
+            }
+            try {
+              const promoted = await dispatcher.promoteNodeWorktree(gid, tid, {
+                workspaceRoot: ws.root,
+                runId: target.runId,
+                ...(asStr(input.message) ? { commitMessage: asStr(input.message) } : {}),
+              });
+              if (promoted.status === 'conflict') {
+                // 保持工作树与节点原待审状态，绝不静默改脏或标 done。
+                markAwaitingReview(rolesEpic, gid, tid);
+                ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+                return reject(409, 'conflict', promoted.reason ?? '工作树合入冲突，节点保持未完成', {
+                  conflictingPaths: promoted.conflictingPaths ?? [],
+                });
+              }
+              if (promoted.status === 'error') {
+                markAwaitingReview(rolesEpic, gid, tid);
+                ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+                return reject(500, 'worktree_error', promoted.reason ?? '工作树合入失败，节点保持未完成');
+              }
+              const promotedOid = realCommitOid(promoted.commitOid);
+              if (!promotedOid) {
+                markAwaitingReview(rolesEpic, gid, tid);
+                ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+                return reject(500, 'worktree_error', '工作树合入未返回真实 commit OID，节点保持未完成');
+              }
+              commitOid = promotedOid;
+            } catch (err) {
+              markAwaitingReview(rolesEpic, gid, tid);
+              ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+              return reject(500, 'worktree_error', err instanceof Error ? err.message : String(err));
+            }
+          } else {
+            // 非 keep_branch 或已合入：只接受最新 attempt 的真实 commit OID。
+            commitOid = realCommitOid(target.commitOid);
+            if (!commitOid) {
+              return reject(409, 'revision_conflict', `节点 ${tid} 最新 attempt 没有真实 commit OID，不能结算为已提交`);
+            }
+          }
+
+          rolesEpic.updateNodeStatus(gid, tid, 'done');
+          const receipt: NodeCommitReceipt = {
+            projectId: scope.projectId,
+            workspaceId: scope.workspaceId,
+            goalId: gid,
+            taskId: tid,
+            title: latestNode.title,
+            decision: 'committed',
+            commitOid,
+            decisionAt: new Date().toISOString(),
+            files,
+          };
+          ctx.nodeCommitReceipts.set(receiptKey, receipt);
+          ctx.emitChange(scope.projectId, ['tasks', 'goals', 'messages']);
+          return okCommitted({ updated: true, taskId: tid, decision: 'committed', commitOid });
+        });
       }
 
       // -------------------------------------------------------------------

@@ -82,7 +82,7 @@ export function usePlanWrites() {
       return 'adopted';
     } catch (error) {
       if (error instanceof RouteError && error.code === 'busy' && error.reason === 'stopping_affected_work') {
-        reread();
+        /* 成功值会走 `useCheckedWrite` 的单次重读；这里不再额外调用，避免双重失效。 */
         return 'stopping';
       }
       if (error instanceof RouteError && error.code === 'revision_conflict') reread();

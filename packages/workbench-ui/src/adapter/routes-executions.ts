@@ -1,9 +1,10 @@
 /**
  * `@dsh-workbench/workbench-ui` Lines / Sessions / Executions / Reviews / Verification / Files / Traces / Commands 路由处理器。
  */
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { exportEpicEvalBundle, formatEvalBundleJsonl } from '@dsh-workbench/quality-gate';
+import type { EpicRecord } from '@dsh-workbench/roles-epic';
 import type { CoreScope } from '../contracts/host-http.js';
 import { ROLE_LINE_DUTIES } from '../contracts/role-line-duties.js';
 import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
@@ -22,9 +23,14 @@ import {
   okReady,
   presetSessionId,
   reject,
+  resolveReverifyTarget,
+  reverifyGateInput,
+  scopedRecordKey,
   sha256Hex,
   type AdapterResponse,
   type UiCommandRun,
+  type UiControlRecord,
+  type UiWorkflowDriverRecord,
   type WorkspaceRegistration,
 } from './shared.js';
 import {
@@ -41,6 +47,7 @@ export async function handleExecutionsRoute(
   ws: WorkspaceRegistration,
   route: string,
   input: Record<string, unknown>,
+  _meta: Record<string, unknown> = {},
 ): Promise<AdapterResponse | null> {
   switch (route) {
       // Work Lines / Members / Sessions / Controls / Messages
@@ -257,34 +264,95 @@ export async function handleExecutionsRoute(
       case 'secretaries/handoff':
         return okCommitted({ handedOff: true });
 
-      case 'controls/read':
-        return okReady({ state: 'settled' });
+      case 'controls/read': {
+        const intentId =
+          asStr(input.intentId)
+          || asStr(asRec(input.intentRef).intentId)
+          || asStr(asRec(input.ref).intentId);
+        const runId = asStr(input.runId) || asStr(asRec(input.runRef).runId);
+        const goalId = asStr(input.goalId) || asStr(asRec(input.runRef).goalId);
+        const taskId = asStr(input.taskId) || asStr(asRec(input.runRef).taskId);
+        let record = intentId ? lookupControlRecord(ctx, scope, intentId) : undefined;
+        if (!record && !intentId && runId) {
+          record = latestControlForRun(ctx, scope, runId, goalId || undefined, taskId || undefined);
+        }
+        if (!record && !intentId && !runId) record = latestControlInScope(ctx, scope);
+        if (!record) {
+          if (intentId || runId) return reject(404, 'not_found', '未找到对应的执行控制记录');
+          return okReady({ state: 'settled' });
+        }
+        return okReady(controlSnapshotOf(record));
+      }
 
       case 'controls/submit': {
-        const runRef = asRec(input.runRef);
+        const runRef = Object.keys(asRec(input.runRef)).length > 0 ? asRec(input.runRef) : asRec(input);
         const kind = asStr(input.kind);
         const gid = asStr(runRef.goalId);
         const runId = asStr(runRef.runId);
-        const epic = ctx.rolesEpic && gid ? ctx.rolesEpic.getEpic(gid) : null;
-        if (epic && ctx.rolesEpic) {
-          const matchedNode = epic.nodes.find(
-            (n) => runId.includes(n.id) || (n.attempts ?? []).some((a) => a.runId === runId),
-          );
-          if (matchedNode) {
-            if (kind === 'cancel' || kind === 'pause') {
-              ctx.rolesEpic.updateNodeStatus(epic.id, matchedNode.id, 'blocked');
-            } else if (kind === 'resume') {
-              ctx.rolesEpic.updateNodeStatus(epic.id, matchedNode.id, 'active');
-            }
-            if (matchedNode.sessionId) {
-              await ctx.rolesEpic
-                .interveneSafepoint({ agentId: matchedNode.sessionId, instruction: `用户触发控制动作：${kind}` })
-                .catch(() => undefined);
-            }
-            ctx.emitChange(scope.projectId, ['executions', 'sessions', 'tasks']);
-          }
+        const taskId = asStr(runRef.taskId);
+        if (!ctx.rolesEpic) return reject(503, 'unavailable', 'rolesEpic 服务不可用');
+        if (!gid) return reject(400, 'invalid', '缺少 goalId');
+        if (kind !== 'pause' && kind !== 'resume' && kind !== 'cancel' && kind !== 'steer') {
+          return reject(400, 'invalid', `不支持的控制动作 ${kind}`);
         }
-        return okCommitted({ accepted: true });
+        const epic = ctx.getEpicAndGates(ws, gid).epic;
+        if (!epic) return reject(404, 'not_found', `未找到目标 ${gid}`);
+        // 严格一致匹配：若显式给出 taskId 且不存在，绝不回退到 runId；两者同给时必须指向同一节点的同一 attempt。
+        let matchedNode = taskId !== '' ? epic.nodes.find((n) => n.id === taskId) : undefined;
+        if (taskId !== '' && !matchedNode) {
+          return reject(404, 'not_found', `未找到目标 ${gid} 中的节点 ${taskId}`);
+        }
+        if (!matchedNode && runId !== '') {
+          matchedNode = epic.nodes.find((n) => (n.attempts ?? []).some((a) => a.runId === runId));
+        }
+        if (!matchedNode) {
+          return reject(404, 'not_found', `未找到目标 ${gid} 中与运行 ${runId || taskId} 精确匹配的节点`);
+        }
+        if (runId !== '' && !(matchedNode.attempts ?? []).some((a) => a.runId === runId)) {
+          return reject(404, 'not_found', `节点 ${matchedNode.id} 未找到精确运行 ${runId}`);
+        }
+        const instruction =
+          kind === 'steer'
+            ? asStr(input.reason) || asStr(input.instruction) || '人工 steer'
+            : `用户触发控制动作：${kind}`;
+        try {
+          if (matchedNode.sessionId) {
+            const delivered = await ctx.rolesEpic.interveneSafepoint({
+              agentId: matchedNode.sessionId,
+              instruction,
+            });
+            if (delivered.status === 'unavailable') {
+              return reject(503, 'unavailable', delivered.supervisorNotifyError ?? '控制干预不可用');
+            }
+          }
+        } catch (err) {
+          return reject(
+            500,
+            'intervention_error',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        // 按 action 正确派发：resume 恢复，不先取消；steer 保持执行；pause/cancel 阻止执行。
+        if (kind === 'pause' || kind === 'cancel') {
+          ctx.rolesEpic.updateNodeStatus(epic.id, matchedNode.id, 'blocked');
+        } else {
+          ctx.rolesEpic.updateNodeStatus(epic.id, matchedNode.id, 'active');
+        }
+        const record: UiControlRecord = {
+          intentId: `intent-${randomUUID().slice(0, 8)}`,
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
+          goalId: gid,
+          taskId: matchedNode.id,
+          runId: runId || null,
+          kind,
+          status: 'queued',
+          requestedAt: new Date().toISOString(),
+          reason: asStr(input.reason) || null,
+        };
+        ctx.controlRecords.set(scopedRecordKey(scope.projectId, scope.workspaceId, record.intentId), record);
+        ctx.emitChange(scope.projectId, ['executions', 'sessions', 'tasks']);
+        return okCommitted({ accepted: true, intent: controlSnapshotOf(record), runRevision: 1 });
       }
 
       case 'messages/read':
@@ -314,14 +382,123 @@ export async function handleExecutionsRoute(
         };
       }
 
-      case 'workflow/driver-read':
-        return reject(404, 'not_found', '当前目标未挂接自动驱动器');
+      case 'workflow/driver-read': {
+        const driverId = asStr(input.driverId);
+        const goalId = asStr(asRec(input.goalRef).goalId);
+        const record =
+          (driverId ? lookupWorkflowDriver(ctx, scope, driverId) : undefined)
+          ?? (driverId === '' && goalId ? latestDriverForGoal(ctx, scope, goalId) : undefined);
+        if (!record) {
+          return reject(404, 'not_found', '当前目标未挂接自动驱动器');
+        }
+        // 从当前实时 Epic 刷新驱动状态与等待项，避免返回冻结的启动期快照。
+        const liveEpic = record.goalId ? ctx.getEpicAndGates(ws, record.goalId).epic : null;
+        if (liveEpic) {
+          const live = deriveDriverWaits(liveEpic);
+          const completed = liveEpic.status === 'done';
+          const waiting = live.waits.length > 0;
+          record.status = completed ? 'completed' : 'running';
+          record.state = completed ? 'completed' : waiting ? 'waiting_for_reply' : 'running';
+          record.waits = live.waits;
+          record.last = {
+            status: 'ready',
+            value: {
+              state: completed ? 'done' : waiting ? 'waiting' : 'running',
+              waitBasis: { reasons: live.waits.map((w) => asStr(asRec(w).reason)).filter((r) => r !== '') },
+            },
+          };
+          record.goalBlocked = live.goalBlocked;
+        }
+        return okReady(record);
+      }
 
-      case 'workflow/driver-start':
-        return okReady({ started: true });
+      case 'workflow/driver-start': {
+        const advance = asRec(input.advance);
+        const goalId =
+          asStr(asRec(advance.goalRef).goalId)
+          || asStr(asRec(input.goalRef).goalId)
+          || null;
+        if (!ctx.rolesEpic) {
+          return reject(503, 'unavailable', 'rolesEpic 调度服务不可用，无法启动自动驱动');
+        }
+        if (!goalId) {
+          return reject(400, 'invalid', '缺少 goalId，无法启动自动驱动');
+        }
+        const nowIso = new Date().toISOString();
 
-      case 'workflow/waits':
-        return okReady({ waits: [] });
+        // 仅允许驱动当前工作区归属的 Epic；调度抛错时诚实返回失败，绝不假称 started: true。
+        let epic = ctx.getEpicAndGates(ws, goalId).epic;
+        if (!epic) {
+          return reject(404, 'not_found', `当前工作区未找到目标 ${goalId}`);
+        }
+        let advanced = false;
+        try {
+          if (epic.status === 'draft' || epic.status === 'awaiting_confirm') {
+            await ctx.rolesEpic.confirmAndDispatch(goalId, { workspaceRoot: ws.root });
+            advanced = true;
+          } else if (epic.status === 'active') {
+            await ctx.rolesEpic.dispatcher.dispatchRunnable(goalId, { workspaceRoot: ws.root });
+            advanced = true;
+          }
+          epic = ctx.getEpicAndGates(ws, goalId).epic ?? epic;
+        } catch (err) {
+          return reject(500, 'driver_error', err instanceof Error ? err.message : String(err));
+        }
+
+        const derived = deriveDriverWaits(epic);
+        const waits = derived.waits;
+        const goalBlocked = derived.goalBlocked;
+        const completed = epic.status === 'done';
+        const waiting = waits.length > 0;
+        const state: NonNullable<UiWorkflowDriverRecord['state']> = completed
+          ? 'completed'
+          : waiting
+            ? 'waiting_for_reply'
+            : 'running';
+
+        const existing = latestDriverForGoal(ctx, scope, goalId);
+        const record: UiWorkflowDriverRecord = {
+          driverId: existing?.driverId ?? `driver-${randomUUID().slice(0, 8)}`,
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
+          goalId,
+          status: completed ? 'completed' : 'running',
+          state,
+          last: {
+            status: 'ready',
+            value: {
+              state: completed ? 'done' : waiting ? 'waiting' : 'running',
+              waitBasis: { reasons: waits.map((w) => asStr(asRec(w).reason)).filter((r) => r !== '') },
+            },
+          },
+          startedAt: existing?.startedAt ?? nowIso,
+          updatedAt: nowIso,
+          waits,
+          goalBlocked,
+        };
+        ctx.workflowDrivers.set(scopedRecordKey(scope.projectId, scope.workspaceId, record.driverId), record);
+        ctx.emitChange(scope.projectId, ['driver', 'goals']);
+        return okReady({ started: true, advanced, driverId: record.driverId, driver: record });
+      }
+
+      case 'workflow/waits': {
+        const driverId = asStr(input.driverId);
+        const goalId = asStr(asRec(input.goalRef).goalId);
+        const record =
+          (driverId ? lookupWorkflowDriver(ctx, scope, driverId) : undefined)
+          ?? (driverId === '' && goalId ? latestDriverForGoal(ctx, scope, goalId) : undefined);
+        const targetGoalId = record?.goalId ?? (goalId || null);
+        const liveEpic = targetGoalId ? ctx.getEpicAndGates(ws, targetGoalId).epic : null;
+        if (liveEpic) {
+          const live = deriveDriverWaits(liveEpic);
+          if (record) {
+            record.waits = live.waits;
+            record.goalBlocked = live.goalBlocked;
+          }
+          return okReady({ waits: live.waits, goalBlocked: live.goalBlocked });
+        }
+        return okReady({ waits: record?.waits ?? [], goalBlocked: record?.goalBlocked ?? {} });
+      }
 
       case 'host/reconcile-report':
         return okReady({
@@ -368,14 +545,30 @@ export async function handleExecutionsRoute(
       }
 
       case 'executions/read': {
-        const runRef = asRec(input);
+        const runRef = Object.keys(asRec(input.runRef)).length > 0 ? asRec(input.runRef) : asRec(input);
         const gid = asStr(runRef.goalId);
         const runId = asStr(runRef.runId);
+        const taskId = asStr(runRef.taskId);
         const { epic } = ctx.getEpicAndGates(ws, gid);
-        const node = epic?.nodes.find((n) => n.attempts?.some((a) => a.runId === runId))
-          ?? epic?.nodes.find((n) => runId.includes(n.id));
-        const attempts = node?.attempts ?? [];
-        const attempt = attempts.find((a) => a.runId === runId) ?? attempts.at(-1);
+        // 精确匹配：只按 runId 全等或 taskId 全等定位节点，禁止子串/宽松匹配。
+        // 旧引用 `run-<goalId>-<taskId>-<attempt>` 仅按完整结构精确解析（不是任意子串匹配）。
+        const legacy = runId !== '' && epic ? legacyRunReference(epic, gid, runId) : null;
+        const node =
+          (runId !== '' ? epic?.nodes.find((n) => (n.attempts ?? []).some((a) => a.runId === runId)) : undefined)
+          ?? (taskId !== '' ? epic?.nodes.find((n) => n.id === taskId) : undefined)
+          ?? legacy?.node;
+        if (!node) {
+          return reject(404, 'not_found', `未找到目标 ${gid} 中运行 ${runId || taskId} 对应的节点`);
+        }
+        const attempts = node.attempts ?? [];
+        const attempt = runId !== ''
+          ? attempts.find((a) => a.runId === runId)
+            ?? (legacy?.attempt !== undefined ? attempts.find((a) => a.attempt === legacy.attempt) : undefined)
+            ?? (legacy ? attempts.at(-1) : undefined)
+          : attempts.at(-1);
+        if (runId !== '' && !attempt) {
+          return reject(404, 'not_found', `未找到节点 ${node.id} 的精确运行 ${runId}`);
+        }
         const attemptOutcomes = {
           running: null,
           passed: 'completed',
@@ -385,19 +578,30 @@ export async function handleExecutionsRoute(
           cancelled: 'cancelled',
         } as const;
         const outcome = attempt ? attemptOutcomes[attempt.status]
-          : node?.status === 'done' ? 'completed' : node?.status === 'failed' ? 'failed' : null;
+          : node.status === 'done' ? 'completed' : node.status === 'failed' ? 'failed' : null;
         const startedAt = attempt?.startedAt ?? epic?.createdAt ?? new Date().toISOString();
         const endedAt = attempt?.finishedAt ?? null;
         const plan = { planId: `plan-${gid || 'default'}`, planRevision: Math.max(1, epic?.revision ?? 1) };
+        const control = runId !== '' ? latestControlForRun(ctx, scope, runId, gid, node.id) : undefined;
         return okReady({
           attempt: { startedAt, endedAt },
           plan,
           run: {
-            ref: runRef,
-            task: { projectId: scope.projectId, goalId: gid, taskId: node?.id ?? 'task-1' },
+            ref: { ...runRef, aggregateType: 'Run' },
+            task: { projectId: scope.projectId, goalId: gid, taskId: node.id },
             workspaceSnapshot: { workspaceId: scope.workspaceId },
             plan,
-            controlState: null,
+            controlState: control
+              ? {
+                  intentRef: {
+                    aggregateType: 'ControlIntent',
+                    projectId: control.projectId,
+                    workspaceId: control.workspaceId,
+                    intentId: control.intentId,
+                  },
+                  desiredState: desiredStateOf(control.kind),
+                }
+              : null,
             roleBinding: {
               schemaVersion: 1,
               bindingId: 'bind-worker',
@@ -408,7 +612,7 @@ export async function handleExecutionsRoute(
             },
             startedAt,
             endedAt,
-            status: (attempt ? attempt.status === 'running' : node?.status === 'active') ? 'running' : 'ended',
+            status: (attempt ? attempt.status === 'running' : node.status === 'active') ? 'running' : 'ended',
             outcome,
           },
         });
@@ -532,7 +736,10 @@ export async function handleExecutionsRoute(
 
       case 'executions/running-commands': {
         const running = [...ctx.commands.values()]
-          .filter((c) => c.state === 'running' || c.state === 'stopping')
+          .filter((c) =>
+            c.projectId === scope.projectId
+            && c.workspaceId === scope.workspaceId
+            && (c.state === 'running' || c.state === 'stopping'))
           .map((c) => ({
             commandId: c.commandId,
             commandPreview: c.command,
@@ -797,19 +1004,26 @@ export async function handleExecutionsRoute(
       }
 
       case 'verification/reverify': {
-        const gid = asStr(asRec(input.goalRef ?? input.taskRef).goalId);
-        if (ctx.qualityGate && gid) {
-          await ctx.qualityGate
-            .evaluatePrePrGate({
-              ticketId: gid,
-              workspaceRoot: ws.root,
-              runFormalDiff: false,
-              runDuplicateCheck: false,
-            })
-            .catch(() => undefined);
-          ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+        // 支持前端真实 `predecessorRoundRef`，并向后兼容 `goalRef` / `taskRef`。
+        const resolution = resolveReverifyTarget(ctx.qualityGate, ws, input);
+        if (!resolution.target) {
+          return resolution.error ?? reject(400, 'invalid', '无法定位原验证轮次');
         }
-        return okCommitted({ reverified: true });
+        try {
+          await ctx.qualityGate!.evaluatePrePrGate(reverifyGateInput(resolution.target));
+        } catch (err) {
+          return reject(
+            500,
+            'gate_error',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        ctx.emitChange(scope.projectId, ['tasks', 'goals']);
+        return okCommitted({
+          reverified: true,
+          ticketId: resolution.target.ticketId,
+          predecessorRunId: resolution.target.predecessorRunId,
+        });
       }
 
       case 'activity/track': {
@@ -1012,7 +1226,7 @@ export async function handleExecutionsRoute(
 
       case 'commands/read': {
         const cmdId = asStr(input.commandId);
-        const found = cmdId ? ctx.commands.get(cmdId) : [...ctx.commands.values()].at(-1);
+        const found = cmdId ? lookupCommand(ctx, scope, cmdId) : latestCommandInScope(ctx, scope);
         if (!found) {
           return okReady({
             state: 'settled',
@@ -1033,10 +1247,10 @@ export async function handleExecutionsRoute(
           stderr: found.stderr,
           outputTruncated: false,
           exitCode: found.exitCode,
-          signal: null,
-          timedOut: false,
-          cancelled: false,
-          error: null,
+          signal: found.signal ?? null,
+          timedOut: found.timedOut === true,
+          cancelled: found.cancelled ?? false,
+          error: found.error ?? null,
           executionMs: found.executionMs,
         });
       }
@@ -1052,9 +1266,10 @@ export async function handleExecutionsRoute(
         }
         const commandId = `cmd-${randomUUID().slice(0, 8)}`;
         const startedAt = new Date().toISOString();
-        const startMs = Date.now();
         const entry: UiCommandRun = {
           commandId,
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
           checkId,
           command: spec.command,
           cwd: '.',
@@ -1064,37 +1279,71 @@ export async function handleExecutionsRoute(
           exitCode: null,
           startedAt,
           executionMs: null,
+          cancelled: false,
+          timedOut: false,
+          signal: null,
+          error: null,
         };
-        ctx.commands.set(commandId, entry);
+        ctx.commands.set(scopedRecordKey(scope.projectId, scope.workspaceId, commandId), entry);
         ctx.emitChange(scope.projectId, ['command']);
 
-        execFile(
-          '/bin/sh',
-          ['-c', spec.command],
-          { cwd: ws.root, timeout: 60_000, maxBuffer: 1024 * 1024 },
-          (err, stdout, stderr) => {
-            entry.state = 'settled';
-            entry.stdout = typeof stdout === 'string' ? stdout : String(stdout ?? '');
-            entry.stderr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
-            entry.exitCode = err && typeof (err as { code?: unknown }).code === 'number'
-              ? ((err as { code: number }).code)
-              : err
-                ? 1
-                : 0;
-            entry.executionMs = Date.now() - startMs;
-            ctx.emitChange(scope.projectId, ['command']);
-          },
-        );
-        return okReady({ commandId, handle: { commandId } });
+        // detached 让 `sh` 成为独立进程组组长，stop 时可整组终止后台子进程。
+        const child = spawn('/bin/sh', ['-c', spec.command], {
+          cwd: ws.root,
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const maxBytes = 1024 * 1024;
+        child.stdout?.on('data', (chunk: Buffer) => {
+          entry.stdout = (entry.stdout + chunk.toString('utf8')).slice(0, maxBytes);
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          entry.stderr = (entry.stderr + chunk.toString('utf8')).slice(0, maxBytes);
+        });
+        child.on('error', (err: Error) => {
+          // 启动/执行错误必须记录真实 error 与非零退出，不能误记为 exitCode: 0。
+          entry.error = err.message;
+          entry.stderr = (entry.stderr + err.message).slice(0, maxBytes);
+          entry.exitCode = entry.exitCode === null ? 1 : entry.exitCode;
+          finalizeCommand(ctx, scope, entry);
+        });
+        const timeoutTimer = setTimeout(() => {
+          if (entry.state !== 'running') return;
+          void terminateCommandGroup(ctx, scope, entry, 'timeout');
+        }, 60_000);
+        child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+          clearTimeout(timeoutTimer);
+          entry.exitCode = typeof code === 'number' ? code : signal ? 1 : (entry.error ? 1 : entry.exitCode);
+          entry.signal = signal ?? entry.signal ?? null;
+          // 若正在进行进程组终止，留给 terminateCommandGroup 在确认整组退出后统一结算。
+          if (!entry.termination) {
+            finalizeCommand(ctx, scope, entry);
+          }
+        });
+        entry.child = child;
+        entry.pid = child.pid ?? undefined;
+        return okReady({ commandId, handle: { commandId }, pid: child.pid ?? null });
       }
 
       case 'commands/stop': {
         const cmdId = asStr(input.commandId);
-        const entry = ctx.commands.get(cmdId);
-        if (entry && entry.state === 'running') {
-          entry.state = 'settled';
+        if (!cmdId) return reject(400, 'invalid', '缺少 commandId');
+        const entry = lookupCommand(ctx, scope, cmdId);
+        if (!entry) return reject(404, 'not_found', `未找到命令 ${cmdId}`);
+        if (entry.state === 'settled') {
+          return okReady({
+            stopped: false,
+            alreadySettled: true,
+            cancelled: entry.cancelled ?? false,
+            signal: entry.signal ?? null,
+          });
         }
-        return okReady({ stopped: true });
+        // 与超时共用同一个可重入的进程组终止 promise，保证只结算一次；整组未退出时诚实报错。
+        await terminateCommandGroup(ctx, scope, entry, 'stop');
+        if (commandGroupAlive(entry.pid ?? entry.child?.pid)) {
+          return reject(500, 'stop_failed', `命令 ${cmdId} 的进程组在超时后仍未完全退出`);
+        }
+        return okReady({ stopped: true, cancelled: entry.cancelled === true, signal: entry.signal ?? null });
       }
 
       case 'materials/open':
@@ -1106,4 +1355,241 @@ export async function handleExecutionsRoute(
     default:
       return null;
   }
+}
+
+/** 精确解析旧引用 `run-<goalId>-<taskId>-<attempt>`（完整结构，非任意子串）。 */
+function legacyRunReference(
+  epic: EpicRecord,
+  goalId: string,
+  runId: string,
+): { node: EpicRecord['nodes'][number]; attempt?: number } | null {
+  const prefix = `run-${goalId}-`;
+  if (!runId.startsWith(prefix)) return null;
+  const match = /^(.*)-(\d+)$/.exec(runId.slice(prefix.length));
+  if (!match) return null;
+  const taskId = match[1]!;
+  const attempt = Number.parseInt(match[2]!, 10);
+  const node = epic.nodes.find((n) => n.id === taskId);
+  return node ? { node, ...(Number.isSafeInteger(attempt) ? { attempt } : {}) } : null;
+}
+
+function desiredStateOf(kind: string): 'paused' | 'running' | 'cancelled' | 'steered' {
+  return kind === 'pause' ? 'paused' : kind === 'resume' ? 'running' : kind === 'steer' ? 'steered' : 'cancelled';
+}
+
+function lookupControlRecord(ctx: AdapterRouteContext, scope: CoreScope, intentId: string): UiControlRecord | undefined {
+  const record = ctx.controlRecords.get(scopedRecordKey(scope.projectId, scope.workspaceId, intentId));
+  return record && record.projectId === scope.projectId && record.workspaceId === scope.workspaceId
+    ? record
+    : undefined;
+}
+
+function latestControlForRun(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  runId: string,
+  goalId?: string,
+  taskId?: string,
+): UiControlRecord | undefined {
+  return [...ctx.controlRecords.values()]
+    .filter((r) =>
+      r.projectId === scope.projectId
+      && r.workspaceId === scope.workspaceId
+      && r.runId === runId
+      && (goalId === undefined || r.goalId === goalId)
+      && (taskId === undefined || r.taskId === taskId))
+    .at(-1);
+}
+
+function latestControlInScope(ctx: AdapterRouteContext, scope: CoreScope): UiControlRecord | undefined {
+  return [...ctx.controlRecords.values()]
+    .filter((r) => r.projectId === scope.projectId && r.workspaceId === scope.workspaceId)
+    .at(-1);
+}
+
+function lookupWorkflowDriver(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  driverId: string,
+): UiWorkflowDriverRecord | undefined {
+  const record = ctx.workflowDrivers.get(scopedRecordKey(scope.projectId, scope.workspaceId, driverId));
+  return record && record.projectId === scope.projectId && record.workspaceId === scope.workspaceId
+    ? record
+    : undefined;
+}
+
+function latestDriverForGoal(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  goalId: string,
+): UiWorkflowDriverRecord | undefined {
+  return [...ctx.workflowDrivers.values()]
+    .filter((d) => d.projectId === scope.projectId && d.workspaceId === scope.workspaceId && d.goalId === goalId)
+    .at(-1);
+}
+
+/** 从真实 Epic/节点与未决等待派生驱动器状态与等待列表。 */
+function deriveDriverWaits(epic: EpicRecord | null): {
+  waits: Array<Record<string, unknown>>;
+  goalBlocked: Record<string, string>;
+} {
+  const waits: Array<Record<string, unknown>> = [];
+  const goalBlocked: Record<string, string> = {};
+  for (const node of epic?.nodes ?? []) {
+    const latest = (node.attempts ?? []).at(-1);
+    const unmergedKeep =
+      latest?.status === 'passed'
+      && (latest.mergePolicy ?? node.mergePolicy) === 'keep_branch'
+      && latest.worktreeMerged !== true;
+    let reason = '';
+    if (node.status === 'awaiting_decision' || unmergedKeep) reason = `node_review_pending:${node.id}`;
+    else if (node.status === 'blocked') reason = node.statusReason?.trim() || 'dispatch';
+    else if (node.status === 'paused') reason = 'human_continue';
+    else if (node.status === 'failed') reason = 'rework_blocked';
+    if (reason !== '') {
+      waits.push({ taskId: node.id, reason });
+      goalBlocked[node.id] = reason.split(':')[0]!;
+    }
+  }
+  return { waits, goalBlocked };
+}
+
+function lookupCommand(ctx: AdapterRouteContext, scope: CoreScope, commandId: string): UiCommandRun | undefined {
+  const entry = ctx.commands.get(scopedRecordKey(scope.projectId, scope.workspaceId, commandId));
+  return entry && entry.projectId === scope.projectId && entry.workspaceId === scope.workspaceId
+    ? entry
+    : undefined;
+}
+
+function latestCommandInScope(ctx: AdapterRouteContext, scope: CoreScope): UiCommandRun | undefined {
+  return [...ctx.commands.values()]
+    .filter((c) => c.projectId === scope.projectId && c.workspaceId === scope.workspaceId)
+    .at(-1);
+}
+
+function commandGroupAlive(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killCommandGroup(pid: number | undefined, signal: NodeJS.Signals): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function waitForCommandGroupExit(
+  child: UiCommandRun['child'],
+  pid: number | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const started = Date.now();
+    let closed = child === undefined || child.exitCode !== null || child.signalCode !== null;
+    const onClose = (): void => {
+      closed = true;
+    };
+    child?.once('close', onClose);
+    const cleanup = (): void => {
+      child?.off('close', onClose);
+    };
+    const tick = (): void => {
+      if (closed && !commandGroupAlive(pid)) {
+        cleanup();
+        resolve();
+        return;
+      }
+      if (Date.now() - started >= timeoutMs) {
+        cleanup();
+        resolve();
+        return;
+      }
+      setTimeout(tick, 25);
+    };
+    tick();
+  });
+}
+
+function finalizeCommand(ctx: AdapterRouteContext, scope: CoreScope, entry: UiCommandRun): void {
+  if (entry.state === 'settled') return;
+  entry.state = 'settled';
+  entry.executionMs = entry.executionMs ?? Math.max(0, Date.now() - Date.parse(entry.startedAt));
+  ctx.emitChange(scope.projectId, ['command']);
+}
+
+/** 超时与手动 stop 共用同一个可重入的进程组终止 promise，只结算一次。 */
+function terminateCommandGroup(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  entry: UiCommandRun,
+  reason: 'timeout' | 'stop',
+): Promise<void> {
+  if (entry.termination) return entry.termination;
+  const child = entry.child;
+  const pid = entry.pid ?? child?.pid ?? undefined;
+  const promise = (async (): Promise<void> => {
+    if (entry.state === 'settled') return;
+    entry.state = 'stopping';
+    if (reason === 'stop') entry.cancelled = true;
+    else entry.timedOut = true;
+
+    if (!killCommandGroup(pid, 'SIGTERM')) {
+      try {
+        child?.kill('SIGTERM');
+      } catch {
+        // 进程已退出时忽略。
+      }
+    }
+    await waitForCommandGroupExit(child, pid, 2000);
+
+    if (commandGroupAlive(pid) || (child !== undefined && child.exitCode === null && child.signalCode === null)) {
+      if (!killCommandGroup(pid, 'SIGKILL')) {
+        try {
+          child?.kill('SIGKILL');
+        } catch {
+          // 进程已退出时忽略。
+        }
+      }
+      await waitForCommandGroupExit(child, pid, 2000);
+    }
+    finalizeCommand(ctx, scope, entry);
+  })();
+  entry.termination = promise;
+  return promise;
+}
+
+/** 将控制记录投影为 `ControlIntentSnapshotV1` 兼容的回读结构。 */
+function controlSnapshotOf(record: UiControlRecord): Record<string, unknown> {
+  return {
+    schemaVersion: 1,
+    ref: {
+      aggregateType: 'ControlIntent',
+      projectId: record.projectId,
+      workspaceId: record.workspaceId,
+      intentId: record.intentId,
+    },
+    runRef: {
+      aggregateType: 'Run',
+      projectId: record.projectId,
+      goalId: record.goalId,
+      taskId: record.taskId,
+      runId: record.runId,
+    },
+    kind: record.kind,
+    desiredState: desiredStateOf(record.kind),
+    reason: record.reason,
+    requestedAt: record.requestedAt,
+    requestedBy: { kind: 'human' },
+    revision: 1,
+    status: record.status,
+  };
 }

@@ -1,9 +1,10 @@
 /**
  * `@dsh-workbench/workbench-ui` 宿主适配器共享接口、常量与基础工具函数。
  */
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import type { GateRunRecord } from '@dsh-workbench/quality-gate';
+import type { EvaluatePrePrGateInput, GateCheckEnforcementMode, GateRunRecord, QualityGateService } from '@dsh-workbench/quality-gate';
 import type { EpicDagNode, EpicNodeStatus, EpicRecord } from '@dsh-workbench/roles-epic';
 import type { Phase } from '../contracts/plan.js';
 import type { PlatformDutyV1 } from '../contracts/platform-duty.js';
@@ -115,6 +116,8 @@ export interface UiRuleRecord {
 
 export interface UiCommandRun {
   commandId: string;
+  projectId: string;
+  workspaceId: string;
   checkId: string;
   command: string;
   cwd: string;
@@ -124,6 +127,246 @@ export interface UiCommandRun {
   exitCode: number | null;
   startedAt: string;
   executionMs: number | null;
+  /** 是否被 `commands/stop` 主动终止（自然结束保持 false）。 */
+  cancelled: boolean;
+  /** 超时终止标记（`commands/read.timedOut`）。 */
+  timedOut?: boolean;
+  /** 子进程退出信号（真实 `close` 事件的 signal）。 */
+  signal?: string | null;
+  /** 启动或执行期的真实错误信息（`commands/read.error`）。 */
+  error?: string | null;
+  /** 共用、可重入、可重复等待的进程组终止 promise（超时与手动 stop 只结算一次）。 */
+  termination?: Promise<void>;
+  /** 保存真实子进程句柄，供 `commands/stop` 终止进程组（不参与序列化）。 */
+  child?: ChildProcess;
+  /** 子进程 PID，便于终止独立进程组。 */
+  pid?: number;
+}
+
+/** 一次 `queries/ask` 创建的真实查询任务记录。 */
+export interface UiQueryJobRecord {
+  queryId: string;
+  projectId: string;
+  workspaceId: string;
+  runId: string;
+  sessionRef: Record<string, unknown> | null;
+  question: string;
+  status: 'queued' | 'answered' | 'cancelled' | 'resolved';
+  createdAt: string;
+  updatedAt: string;
+  answer: string | null;
+  answerId?: string;
+  result?: unknown;
+}
+
+/** 工作区内自动驱动器的真实运行状态。 */
+export interface UiWorkflowDriverRecord {
+  driverId: string;
+  projectId: string;
+  workspaceId: string;
+  goalId: string | null;
+  status: 'running' | 'stopped' | 'completed';
+  /** 与前端 `driverWaitOf` 对齐的真实调度状态。 */
+  state?: 'running' | 'waiting_for_reply' | 'completed' | 'stopped';
+  last?: {
+    status: 'ready';
+    value: { state: 'waiting' | 'running' | 'done'; waitBasis: { reasons: string[] } };
+  };
+  startedAt: string;
+  updatedAt: string;
+  waits: Array<Record<string, unknown>>;
+  goalBlocked?: Record<string, string>;
+}
+
+/** 人工节点审核结算的真实提交回执（仅由 `nodes/commit` 成功时写入）。 */
+export interface NodeCommitReceipt {
+  projectId: string;
+  workspaceId: string;
+  goalId: string;
+  taskId: string;
+  title: string;
+  decision: 'committed' | 'acknowledged';
+  commitOid: string | null;
+  decisionAt: string;
+  files: number;
+}
+
+/** 按 `(projectId, workspaceId, id)` 隔离内存状态的组合键。 */
+export function scopedRecordKey(projectId: string, workspaceId: string, id: string): string {
+  return `${projectId}\u0000${workspaceId}\u0000${id}`;
+}
+
+/** 真实 Git commit OID（SHA-1 40 位或 SHA-256 64 位），拒绝任何伪造/占位值。 */
+export function realCommitOid(value: unknown): string | null {
+  return typeof value === 'string' && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(value.trim())
+    ? value.trim()
+    : null;
+}
+
+/** `verification/reverify` / `decisions/answer(reverify_gate)` 共用解析结果。 */
+export interface ResolvedReverifyTarget {
+  ticketId: string;
+  workspaceRoot: string;
+  commands: string[];
+  runFormalDiff: boolean;
+  runDuplicateCheck: boolean;
+  formalDiffMode?: GateCheckEnforcementMode;
+  duplicateCheckMode?: GateCheckEnforcementMode;
+  repoKey?: string;
+  epicId?: string;
+  nodeId?: string;
+  predecessorRunId: string | null;
+}
+
+export interface ReverifyResolution {
+  target?: ResolvedReverifyTarget;
+  error?: AdapterResponse;
+  hint?: { epicId: string; nodeId?: string };
+}
+
+function enforcementMode(value: unknown): GateCheckEnforcementMode | undefined {
+  return value === 'advisory' || value === 'blocking' ? value : undefined;
+}
+
+/**
+ * 解析前端真实请求（`predecessorRoundRef`，兼容旧 `goalRef` / `taskRef`），
+ * 按当前工作区从 `QualityGateService` 找回原验证轮次，并沿用其 ticketId、检查命令与配置。
+ */
+export function resolveReverifyTarget(
+  qualityGate: QualityGateService | undefined,
+  ws: WorkspaceRegistration,
+  input: Record<string, unknown>,
+): ReverifyResolution {
+  if (!qualityGate) {
+    return { error: reject(503, 'unavailable', '质量门禁服务不可用，无法复验') };
+  }
+  const predecessor = asRec(input.predecessorRoundRef ?? input.roundRef);
+  const goalRef = asRec(input.goalRef);
+  const taskRef = asRec(input.taskRef);
+  const epicId =
+    asStr(predecessor.goalId)
+    || asStr(predecessor.epicId)
+    || asStr(goalRef.goalId)
+    || asStr(taskRef.goalId);
+  const rawNodeId = asStr(predecessor.taskId) || asStr(taskRef.taskId);
+  const nodeId = rawNodeId && rawNodeId !== '__epic_gate__' ? rawNodeId : undefined;
+  const predecessorRunId = asStr(predecessor.runId) || asStr(asRec(input.roundRef).runId) || null;
+  let ticketId = asStr(predecessor.ticketId);
+  if (!epicId && !ticketId) {
+    return { error: reject(400, 'invalid', '缺少 goalId 或 ticketId，无法定位原验证轮次') };
+  }
+
+  let resolvedTicketId = ticketId || epicId;
+  let matchedExplicit = predecessorRunId === null;
+  const gate = qualityGate;
+  if (typeof gate.listVerificationChain === 'function') {
+    const filter = {
+      ...(ticketId ? { ticketId } : {}),
+      ...(epicId ? { epicId } : {}),
+      ...(nodeId ? { nodeId } : {}),
+      workspaceRoot: ws.root,
+    };
+    const rounds = gate.listVerificationChain(filter).rounds;
+    const matched = predecessorRunId
+      ? rounds.find((r) => r.runId === predecessorRunId)
+      : rounds.at(-1);
+    if (matched) {
+      resolvedTicketId = matched.ticketId;
+      matchedExplicit = true;
+    }
+  }
+
+  let evidence: Record<string, unknown> = {};
+  if (typeof gate.listGateRuns === 'function') {
+    // 仅在当前工作区归属的门禁记录里定位原轮次，禁止跨工作区命中。
+    const runs = gate.listGateRuns(resolvedTicketId).filter((r) => {
+      const evRoot = asStr(asRec(r.evidence).workspaceRoot);
+      return evRoot === '' || evRoot === ws.root;
+    });
+    const record = predecessorRunId
+      ? runs.find((r) => r.id === predecessorRunId)
+      : runs.at(-1);
+    if (record) {
+      evidence = record.evidence ?? {};
+      matchedExplicit = true;
+    }
+  }
+
+  // 若显式传入了 predecessorRunId 且有可查询的链/历史记录却完全未命中，拒绝静默回退到无关轮次。
+  if (
+    predecessorRunId !== null
+    && !matchedExplicit
+    && (typeof gate.listVerificationChain === 'function' || typeof gate.listGateRuns === 'function')
+  ) {
+    return { error: reject(404, 'not_found', `当前工作区未找到原验证轮次 ${predecessorRunId}`) };
+  }
+
+  const hasExplicitCommands = Array.isArray(evidence.commands);
+  const explicitCommands = hasExplicitCommands
+    ? (evidence.commands as unknown[]).filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+    : [];
+  const scopedCommands = ws.checks
+    .filter((c) => c.taskIds === 'all' || (nodeId !== undefined && Array.isArray(c.taskIds) && c.taskIds.includes(nodeId)))
+    .map((c) => c.command);
+  // 若原轮次已显式记录 commands（包括空数组），原样复用该轮配置；仅在无记录时回退工作区检查列表。
+  const commands = hasExplicitCommands
+    ? explicitCommands
+    : scopedCommands.length > 0
+      ? scopedCommands
+      : ws.checks.map((c) => c.command);
+
+  const formalDiffCheck = asRec(evidence.formalDiffCheck);
+  const duplicateCheck = asRec(evidence.duplicateCheck);
+  const repoKey = asStr(evidence.repoKey) || undefined;
+  const evidenceEpicId = asStr(evidence.epicId) || epicId || undefined;
+  const evidenceNodeId = asStr(evidence.nodeId) || nodeId;
+
+  return {
+    target: {
+      ticketId: resolvedTicketId,
+      workspaceRoot: ws.root,
+      commands,
+      runFormalDiff: typeof formalDiffCheck.status === 'string' && formalDiffCheck.status !== 'disabled',
+      runDuplicateCheck: typeof duplicateCheck.status === 'string' && duplicateCheck.status !== 'disabled',
+      ...(enforcementMode(evidence.formalDiffMode) ? { formalDiffMode: enforcementMode(evidence.formalDiffMode)! } : {}),
+      ...(enforcementMode(evidence.duplicateCheckMode) ? { duplicateCheckMode: enforcementMode(evidence.duplicateCheckMode)! } : {}),
+      ...(repoKey ? { repoKey } : {}),
+      ...(evidenceEpicId ? { epicId: evidenceEpicId } : {}),
+      ...(evidenceNodeId ? { nodeId: evidenceNodeId } : {}),
+      predecessorRunId,
+    },
+    hint: { epicId: evidenceEpicId || epicId, ...(evidenceNodeId ? { nodeId: evidenceNodeId } : {}) },
+  };
+}
+
+/** 把解析结果投影为 `evaluatePrePrGate` 的完整入参。 */
+export function reverifyGateInput(target: ResolvedReverifyTarget): EvaluatePrePrGateInput {
+  return {
+    ticketId: target.ticketId,
+    workspaceRoot: target.workspaceRoot,
+    commands: target.commands,
+    runFormalDiff: target.runFormalDiff,
+    runDuplicateCheck: target.runDuplicateCheck,
+    ...(target.formalDiffMode ? { formalDiffMode: target.formalDiffMode } : {}),
+    ...(target.duplicateCheckMode ? { duplicateCheckMode: target.duplicateCheckMode } : {}),
+    ...(target.repoKey ? { repoKey: target.repoKey } : {}),
+    ...(target.epicId ? { epicId: target.epicId } : {}),
+    ...(target.nodeId ? { nodeId: target.nodeId } : {}),
+  };
+}
+
+/** 一次已提交的执行控制记录，供 `controls/read` 回读。 */
+export interface UiControlRecord {
+  intentId: string;
+  projectId: string;
+  workspaceId: string;
+  goalId: string | null;
+  taskId: string | null;
+  runId: string | null;
+  kind: string;
+  status: 'queued' | 'applied';
+  requestedAt: string;
+  reason: string | null;
 }
 
 /** 生成稳定短 SHA-256 哈希串。 */

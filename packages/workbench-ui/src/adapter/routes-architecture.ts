@@ -31,6 +31,7 @@ export async function handleArchitectureRoute(
   ws: WorkspaceRegistration,
   route: string,
   input: Record<string, unknown>,
+  _meta: Record<string, unknown> = {},
 ): Promise<AdapterResponse | null> {
   switch (route) {
       // Architecture & Knowledge

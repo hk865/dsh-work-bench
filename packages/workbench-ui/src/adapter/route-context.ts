@@ -14,8 +14,11 @@ import type {
   buildDefaultRoleLimits,
   CachedFileGraph,
   UiCommandRun,
+  UiControlRecord,
+  UiQueryJobRecord,
   UiRequestThread,
   UiRuleRecord,
+  UiWorkflowDriverRecord,
   WorkspaceRegistration,
 } from './shared.js';
 
@@ -36,7 +39,14 @@ export interface AdapterRouteContext {
   readonly goalAutonomy: Map<string, 'every_step' | 'after_plan_confirmation'>;
   readonly pinnedSessions: Set<string>;
   readonly commands: Map<string, UiCommandRun>;
+  readonly queryJobs: Map<string, UiQueryJobRecord>;
+  readonly workflowDrivers: Map<string, UiWorkflowDriverRecord>;
+  readonly controlRecords: Map<string, UiControlRecord>;
   readonly messageBodies: Map<string, string>;
+  /** `nodes/commit` 成功结算后记录的真实提交/认可回执，按 (projectId, workspaceId, goalId, taskId) 隔离。 */
+  readonly nodeCommitReceipts: Map<string, import('./shared.js').NodeCommitReceipt>;
+  /** 同一 `(epicId, nodeId)` 的提交串行化锁，防止并发覆盖。 */
+  readonly nodeCommitLocks: Map<string, Promise<void>>;
   readonly roleLimits: { revision: number } & ReturnType<typeof buildDefaultRoleLimits>;
   readonly rules: UiRuleRecord[];
   readonly settingsState: SettingsState;

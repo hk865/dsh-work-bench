@@ -1,5 +1,6 @@
 import './decision-card.css';
 
+export { answerOutcomeOf, type AnswerOutcome, type AnswerWriteResult } from './answer-result.js';
 export { AnnotationBox, AnswerBox, type AnnotationBoxProps, type AnswerBoxProps } from './AnswerBox.js';
 export { DecisionCard, type DecisionCardProps } from './DecisionCard.js';
 export { DecisionCardHead, type DecisionCardHeadProps } from './DecisionCardHead.js';

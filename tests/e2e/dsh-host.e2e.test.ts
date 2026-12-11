@@ -280,11 +280,47 @@ describe('DSH Host CLI + cordis.patch.yml 端到端集成测试', () => {
     expect(archRes.status).toBe(200);
     const archJson = (await archRes.json()) as {
       status?: string;
-      value?: { nodes?: unknown[]; edges?: unknown[] };
+      value?: {
+        nodes?: Array<{ nodeId?: string; path?: string }>;
+        edges?: Array<{ fromNode?: string; toNode?: string }>;
+      };
     };
     expect(archJson.status).toBe('ready');
-    expect(Array.isArray(archJson.value?.nodes)).toBe(true);
-    expect(Array.isArray(archJson.value?.edges)).toBe(true);
+    expect((archJson.value?.nodes ?? []).some((n) => n.path === 'src/index.ts')).toBe(true);
+    expect((archJson.value?.nodes ?? []).some((n) => n.path === 'src/helper.ts')).toBe(true);
+    expect(
+      (archJson.value?.edges ?? []).some(
+        (e) => e.fromNode === 'file:src/index.ts' && e.toNode === 'file:src/helper.ts',
+      ),
+    ).toBe(true);
+
+    // 3b) 校验真实 P0 路由契约：queries/ask -> queries/read 共享真实对象，未知命令停止返回 404。
+    const askRes = await fetch(`${baseUrl}/workbench/api/real/core/queries/ask`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-platform-token': platformToken },
+      body: JSON.stringify({ scope, input: { sessionRef: { projectId: scope.projectId, sessionId: 'role-secretary-head' }, question: 'E2E 巡检' } }),
+    });
+    expect(askRes.status).toBe(200);
+    const askJson = (await askRes.json()) as { status?: string; value?: { queryJobId?: string } };
+    expect(askJson.status).toBe('queued');
+    expect(typeof askJson.value?.queryJobId).toBe('string');
+
+    const qReadRes = await fetch(`${baseUrl}/workbench/api/real/core/queries/read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-platform-token': platformToken },
+      body: JSON.stringify({ scope, input: { queryJobId: askJson.value!.queryJobId } }),
+    });
+    expect(qReadRes.status).toBe(200);
+    const qReadJson = (await qReadRes.json()) as { status?: string; value?: { job?: { job?: { answerRefs?: unknown[] } } } };
+    expect(qReadJson.status).toBe('ready');
+    expect(Array.isArray(qReadJson.value?.job?.job?.answerRefs)).toBe(true);
+
+    const stopMissingRes = await fetch(`${baseUrl}/workbench/api/real/core/commands/stop`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-platform-token': platformToken },
+      body: JSON.stringify({ scope, input: { commandId: 'cmd-nonexistent' } }),
+    });
+    expect(stopMissingRes.status).toBe(404);
 
     // 4) SSE `/workbench/api/real/core/changes` 必须在截止时间内收到真实的 `ready` 事件数据块后再干净断开。
     const sseAbort = new AbortController();

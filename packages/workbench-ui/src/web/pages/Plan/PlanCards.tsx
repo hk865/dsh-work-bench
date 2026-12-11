@@ -11,6 +11,7 @@ import { Markdown } from '../../components/Text/index.js';
 import { goalQuoteOf } from '../../view-model/text.js';
 import type { DecideRow } from '../../view-model/decide.js';
 import type { PlanDoc, PlanGoalCard } from '../../view-model/plan.js';
+import { adoptEnabled, type AdoptStatus } from './readopt.js';
 
 /** The change row's mark, as the frozen plan board draws it (Plan:1502): one symbol, never the contract's word. */
 const DELTA_MARK = { changed: '~', cancelled: '−', superseded: '→' } as const;
@@ -29,13 +30,17 @@ export type ConflictCardProps = {
   onAsk(): void;
   onLocate(): void;
   onGo(): void;
+  /** 这张卡最近一次写失败的句子（卡内可见），以及已答待落实的提示与在途态。 */
+  error?: string | null;
+  application?: string | null;
+  busy?: boolean;
 };
 
 /** §2.6: the conflict card from the Goal's own `goal_conflict` queue row. */
-export function ConflictCard({ row, picked, onPick, onAsk, onLocate, onGo }: ConflictCardProps) {
+export function ConflictCard({ row, picked, onPick, onAsk, onLocate, onGo, error = null, application = null, busy = false }: ConflictCardProps) {
   const card = row.card;
   const files = (card?.objects ?? []).filter((object) => (object as { kind?: string }).kind === 'file');
-  const off = picked === null;
+  const off = picked === null || busy || application !== null;
   /* the tip is the card's own (decide.ts:974-976), never a second wording */
   const tip = row.view?.acts.find((act) => act.key === 'locate')?.tip ?? '';
   return (
@@ -60,6 +65,8 @@ export function ConflictCard({ row, picked, onPick, onAsk, onLocate, onGo }: Con
         <button className="btn" type="button" onClick={onLocate} title={tip} aria-disabled="false">在架构图里看</button>
         <button className={'btn btn-primary' + (off ? ' is-off' : '')} type="button" onClick={onGo} aria-disabled={off}>确定</button>
       </div>
+      {application !== null ? <p className="dc-line">{application}</p> : null}
+      {error !== null ? <p className="dc-line"><span className="tx-failed">{error}</span></p> : null}
     </section>
   );
 }
@@ -134,6 +141,8 @@ export type PlanCardProps = {
   mapTaskIds: readonly string[];
   /** "采用中…" while a stopping adoption waits; the person's click must not send another `plans/apply`. */
   adoptNote: string;
+  /** 结构化等待状态：只有 `waiting` / `readopting` 禁用按钮，`manual_retry` 重新开放。 */
+  adoptStatus: AdoptStatus;
   onPick(index: number, key: string): void;
   onIterate(key: string): void;
   onAdopt(): void;
@@ -142,7 +151,7 @@ export type PlanCardProps = {
 };
 
 /** §2.8: the round's ideas as options; the body, status and checks are the candidate's. */
-export function PlanCard({ doc, pick, sections, onSection, mapTaskIds, adoptNote, onPick, onIterate, onAdopt, onTask, onHover }: PlanCardProps) {
+export function PlanCard({ doc, pick, sections, onSection, mapTaskIds, adoptNote, adoptStatus, onPick, onIterate, onAdopt, onTask, onHover }: PlanCardProps) {
   const keys = doc.ideas.map((_, index) => String.fromCharCode(65 + index));
   const selected = doc.selectedIndex;
   const preview = pick !== null && keys.includes(pick) ? pick : keys[0] ?? 'A';
@@ -150,8 +159,9 @@ export function PlanCard({ doc, pick, sections, onSection, mapTaskIds, adoptNote
   const previewAt = selected === null ? keys.indexOf(preview) : -1;
   const proposal = doc.proposal;
   const issues = proposal === null ? 0 : proposal.issues.length;
-  const adopting = adoptNote !== '';
-  const adoptable = doc.live && proposal !== null && issues === 0 && !adopting;
+  const waiting = !adoptEnabled(adoptStatus);
+  const adoptable = doc.live && proposal !== null && issues === 0 && !waiting;
+  const retry = adoptStatus === 'manual_retry';
   const taskCount = doc.tasks.reduce((sum, group) => sum + group.items.length, 0);
   const onMap = (id: string) => id !== '' && mapTaskIds.includes(id);
   const hover = (id: string) => ({ onMouseEnter: () => onHover(id), onMouseLeave: () => onHover(null), onFocus: () => onHover(id), onBlur: () => onHover(null) });
@@ -243,9 +253,9 @@ export function PlanCard({ doc, pick, sections, onSection, mapTaskIds, adoptNote
             <Icon name="talk" size="sm" />在对话里修改
           </button>
           <button className={'btn btn-primary' + (adoptable ? '' : ' is-off')} type="button" onClick={adoptable ? onAdopt : undefined}
-            title={doc.stale ? doc.staleText : adopting ? '采用中，停下后自动再采用' : adoptable || (proposal !== null && issues > 0) ? '' : '还没接通'}
+            title={doc.stale ? doc.staleText : retry ? '自动再采用已试过，可以手动再试一次' : waiting ? '采用中，停下后自动再采用' : adoptable || (proposal !== null && issues > 0) ? '' : '还没接通'}
             aria-disabled={!adoptable}>
-            {'采用方案 ' + shownKey}
+            {retry ? '手动重试采用 ' + shownKey : '采用方案 ' + shownKey}
           </button>
         </div>
       ) : null}

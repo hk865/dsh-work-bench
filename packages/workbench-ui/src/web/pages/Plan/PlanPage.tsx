@@ -19,7 +19,7 @@ import { InlineText } from '../../components/Text/index.js';
 import { goalNameOf } from '../../view-model/text.js';
 import { Composer } from '../../components/Composer/index.js';
 import { ConvTabs, convMoreGroup, type ConvView } from '../../components/ConvTabs/index.js';
-import { DecisionCard, useAnswerCard, useAskCard } from '../../components/DecisionCard/index.js';
+import { DecisionCard, answerOutcomeOf, useAnswerCard, useAskCard, useDecisionQueue, type AnswerOutcome, type AnswerReplay } from '../../components/DecisionCard/index.js';
 import { DensityMenu, densityMoreGroup } from '../../components/DensityMenu/index.js';
 import { Dock } from '../../components/Dock/index.js';
 import { GoalBarContainer } from '../../components/GoalBar/index.js';
@@ -29,12 +29,16 @@ import { RailContainer } from '../../components/Rail/index.js';
 import type { Density } from '../../components/RunBlock/index.js';
 import { ConnectionNote } from '../../components/status/ConnectionNote.js';
 import { PageLoading } from '../../components/status/PageStates.js';
-import type { DecideRow } from '../../view-model/decide.js';
+import { adaptDecide, type DecideRow } from '../../view-model/decide.js';
 import { AUTONOMY_TEXT } from '../../view-model/goals.js';
 import type { NavData, NavLine } from '../../view-model/nav.js';
 import { adoptedPlanDoc, type PlanData, type PlanDoc, type PlanProposalShape } from '../../view-model/plan.js';
 import { PlanWriteError, usePlanWrites, type SentBubble } from './actions.js';
 import { ConflictCard, GoalDraftCard, PlanCard } from './PlanCards.js';
+import { adoptStateOf, autoReadoptFingerprintOf, createAdoptLock, evaluateAutoReadopt, type AdoptState } from './readopt.js';
+import {
+  cardRuntimeOf, EMPTY_CARD_RUNTIME, mergeQueueRows, patchCardRuntime, rowOfKey, type CardRuntime,
+} from './selection.js';
 import {
   ArchDetail, ArchMapPane, MAP_START, PlanMapTools, TaskDetail, TaskMapPane, useArchTree, useTaskTree, type MapPick,
 } from './PlanMap.js';
@@ -50,13 +54,16 @@ type Ui = {
   menu: boolean; pick: string | null; cfPick: string | null;
   draft: string; iterKey: string | null; ask: Ask | null; quotes: Quote[]; held: string[]; sending: boolean;
   err: string; errKeep: boolean; pending: SentBubble[];
-  dc: boolean; dcAt: number; picked: string | null; facts: boolean; confirmOpen: boolean;
+  /** 当前打开的答卡：按稳定 `cardKey` 选，重读移动卡片也不漂移。 */
+  selectedCardKey: string | null; picked: string | null; facts: boolean; confirmOpen: boolean;
+  /** 每张答卡的失败 / 在途 / 待落实态，按 `cardKey` 绑定，直接画在卡内。 */
+  cards: Record<string, CardRuntime>;
   stopFail: Record<string, string>; map: MapPick;
 };
 const START: Ui = {
   pane: 'chat', dens: '标准', runs: {}, accOpen: false, sec: {}, menu: false, pick: null, cfPick: null,
   draft: '', iterKey: null, ask: null, quotes: [], held: [], sending: false, err: '', errKeep: false, pending: [],
-  dc: false, dcAt: 0, picked: null, facts: false, confirmOpen: false, stopFail: {}, map: MAP_START,
+  selectedCardKey: null, picked: null, facts: false, confirmOpen: false, cards: {}, stopFail: {}, map: MAP_START,
 };
 
 const quoteLines = (q: FileQuote) => (q.a === null ? '整个文件' : q.a === q.b ? '第 ' + String(q.a) + ' 行' : '第 ' + String(q.a) + '–' + String(q.b) + ' 行');
@@ -69,14 +76,7 @@ function placeholderOf(iterKey: string | null, phase: string): string {
       : phase === 'plan' ? '问秘书。要改方案，选中它点“在对话里修改”' : '问秘书，或说出你要做的事';
 }
 
-/** boot `adoptNoteOf` (P2): the plan card's one “采用中…” sentence while the re-adoption waits. */
-function adoptNoteOf(data: PlanData): string {
-  const running = (data.plan?.delta ?? []).filter((row) =>
-    data.tasks?.tasks.find((task) => task.definition.taskId === row.ref)?.effectivePhase === 'running');
-  if (running.length === 0) return '采用中：受影响的执行已经停下，正在再采用一次。';
-  return '采用中：等' + running.map((row) => '「' + row.text + '」').join('') + '停下，停下后自动再采用一次。';
-}
-
+/** boot `adoptNoteOf` (P2) now lives in `readopt.ts`; the page only wires it. */
 const sameProposal = (doc: PlanDoc | null, wait: PlanProposalShape) =>
   doc?.proposal?.ref.proposalId === wait.ref.proposalId && doc.proposal.revision === wait.revision;
 
@@ -100,17 +100,49 @@ export function PlanPage() {
   const answer = useAnswerCard();
   const askCard = useAskCard();
   const { hub } = useApi();
+  /* 已答复、待落实的卡不在 Plan 自己的“要决定”段里；共用队列读进来，按本 Goal 过滤后并入卡片槽。 */
+  const doneQueue = useDecisionQueue(read.nav, scope, { tab: 'done', goalFilter: goal, revision: 'notices' });
 
   /* Ruling 4: what the page shows is in the address; a Goal the read chose goes there too (replace). */
   useEffect(() => {
     if (goalParam === null && goal !== null) setSearch((was) => { const next = new URLSearchParams(was); next.set('goal', goal); return next; }, { replace: true });
   }, [goalParam, goal, setSearch]);
 
-  /* P2 (DPS-1): a stopping adoption waits per Goal in this page's state; leaving the page drops it (spec Q7). */
-  const [waits, setWaits] = useState<Record<string, PlanProposalShape>>({});
+  /* P2 (DPS-1): a stopping adoption waits per Goal in this page's state; leaving the page drops it (spec Q7). Each
+     `(Goal, proposal, revision, task-state)` fingerprint is stored in a Set and auto-tried at most once, so a state
+     swing `A → B → A` never auto-fires A again. The manual retry shares the same in-flight lock. */
+  const [waits, setWaits] = useState<Record<string, { proposal: PlanProposalShape; attempted: Set<string> }>>({});
+  const [adoptBusy, setAdoptBusy] = useState(false);
+  const [adoptLock] = useState(createAdoptLock);
   const adopted = useRef({ pending: new Map<string, PlanProposalShape>(), cards: new Map<string, { revision: number; doc: PlanDoc }>() });
-  const readopting = useRef(false);
   const errHold = useRef(0);
+  const beginAdopt = useCallback(() => {
+    if (!adoptLock.tryBegin()) return false;
+    setAdoptBusy(true);
+    return true;
+  }, [adoptLock]);
+  const endAdopt = useCallback(() => { adoptLock.end(); setAdoptBusy(false); }, [adoptLock]);
+  const markStopping = useCallback((g: string, proposal: PlanProposalShape, fingerprint: string | null) => {
+    setWaits((was) => {
+      const previous = was[g];
+      const attempted = new Set(previous?.attempted ?? []);
+      if (fingerprint !== null && fingerprint !== '') attempted.add(fingerprint);
+      return { ...was, [g]: { proposal, attempted } };
+    });
+  }, []);
+
+  /* What the plan card's foot says and whether its button may be pressed: a Set of tried fingerprints plus the shared
+     in-flight flag, never "any non-empty note disables". */
+  const adoptState = useMemo<AdoptState>(() => {
+    const d = read.data;
+    if (d === null || goal === null) return { status: 'idle', note: '' };
+    const wait = waits[goal];
+    if (wait !== undefined && sameProposal(d.plan, wait.proposal)) {
+      return adoptStateOf({ goalId: goal, proposal: wait.proposal, delta: d.plan?.delta ?? [], tasks: d.tasks, attempted: wait.attempted, inFlight: adoptBusy });
+    }
+    /* 没有等待、但普通“采用”在途时也禁用按钮，避免重复发 `plans/apply`。 */
+    return adoptBusy ? { status: 'readopting', note: '采用中：正在提交采用。' } : { status: 'idle', note: '' };
+  }, [read.data, goal, waits, adoptBusy]);
 
   /* The adopted card (Plan:4506): after 采用 the candidate closes, so the adopted proposal is drawn read-only. */
   const data = useMemo<PlanData | null>(() => {
@@ -131,9 +163,8 @@ export function PlanPage() {
       if (card !== undefined && newest === card.revision && plan !== null && plan.proposal === null) plan = card.doc;
       else if (card !== undefined) store.cards.delete(goal);
     }
-    const wait = waits[goal];
-    return { ...d, plan, adoptNote: wait !== undefined && sameProposal(plan, wait) ? adoptNoteOf(d) : '' };
-  }, [read.data, goal, waits]);
+    return { ...d, plan, adoptNote: adoptState.note };
+  }, [read.data, goal, waits, adoptState]);
 
   /* A successful reread is the new state: an action's words go (a busy adoption's stay), local bubbles the read now
      carries are not drawn twice (Plan:1543-1548). */
@@ -148,23 +179,36 @@ export function PlanPage() {
     });
   }, [data, set]);
 
-  /* The automatic re-adoption (boot `reapplyAdoption`): once no affected Task runs, adopt again with a new request. */
+  /* The automatic re-adoption (boot `reapplyAdoption`): once the task list is loaded and no affected Task runs, adopt
+     again with a new request; each fingerprint in the Set is auto-tried at most once. `A → B → A` stays blocked because
+     A's fingerprint is still in the Set. */
   useEffect(() => {
     if (data === null || goal === null || scope === null) return;
     const wait = waits[goal];
-    if (wait === undefined || readopting.current) return;
+    if (wait === undefined) return;
     const drop = () => setWaits((was) => { const next = { ...was }; delete next[goal]; return next; });
-    if (!sameProposal(data.plan, wait)) { drop(); return; }
-    if (data.adoptNote !== '采用中：受影响的执行已经停下，正在再采用一次。' || data.selectedGoalRevision === null) return;
-    readopting.current = true;
-    void writes.adopt.run({ scope, goalId: goal, goalRevision: data.selectedGoalRevision, proposal: wait }).then((result) => {
-      readopting.current = false;
-      if (result.ok && result.value === 'stopping') return;
+    if (!sameProposal(data.plan, wait.proposal)) { drop(); return; }
+    if (data.selectedGoalRevision === null) return;
+    const decision = evaluateAutoReadopt({
+      goalId: goal, proposal: wait.proposal, affected: data.plan?.delta ?? [], tasks: data.tasks,
+      attempted: wait.attempted, inFlight: adoptLock.busy,
+    });
+    if (decision.kind !== 'readopt') return;
+    if (!adoptLock.tryBegin()) return;
+    setAdoptBusy(true);
+    void writes.adopt.run({ scope, goalId: goal, goalRevision: data.selectedGoalRevision, proposal: wait.proposal }).then((result) => {
+      adoptLock.end();
+      setAdoptBusy(false);
+      if (result.ok && result.value === 'stopping') {
+        /* 同一任务状态指纹只自动试一次：记进集合，下一次判定直接 skip 并展示手动提示。 */
+        markStopping(goal, wait.proposal, decision.fingerprint);
+        return;
+      }
       drop();
-      if (result.ok) adopted.current.pending.set(goal, wait);
+      if (result.ok) adopted.current.pending.set(goal, wait.proposal);
       else set({ err: result.error.message, errKeep: result.error instanceof PlanWriteError && result.error.keep });
     });
-  }, [data, goal, scope, waits, writes.adopt, set]);
+  }, [data, goal, scope, waits, writes.adopt, set, adoptLock, markStopping]);
 
   const lines = nav?.lines ?? [];
   const openLine: NavLine | null = lineProject !== null && lineSession !== null
@@ -175,21 +219,42 @@ export function PlanPage() {
     else { next.set('lineProject', line.key.projectId); next.set('lineSession', line.key.sessionId); }
     return next;
   }, { replace: true }), [setSearch]);
-  const decideRows: DecideRow[] = data?.decisions?.sections.flatMap((section) => section.rows)
-    .filter((row) => row.level === 'decide' && row.goalId === goal) ?? [];
-  const openFirst = () => { if (decideRows.length > 0) set({ dc: true, dcAt: 0, picked: null, facts: false }); };
+  const decideRows = useMemo<DecideRow[]>(() => data?.decisions?.sections.flatMap((section) => section.rows)
+    .filter((row) => row.level === 'decide' && row.goalId === goal) ?? [], [data, goal]);
+  /* 合并共享队列读到的 `pendingApplication` 段：答完的卡从等待段移到这里，key 不变，选中的卡不会跳到下一张。 */
+  const pendingRows = useMemo<DecideRow[]>(() => {
+    const source = doneQueue.source;
+    const pending = doneQueue.pendingApplication;
+    if (source === null || read.nav === null || scope === null || goal === null || pending.length === 0) return [];
+    const pendingKeys = new Set(pending.map((card) => card.cardKey));
+    const decided = adaptDecide({ ...source, nav: read.nav, scope, selectedGoalId: goal },
+      { tab: 'done', goalFilter: goal, selectedCardKey: null, factsOpen: false, step: null, form: {}, lineKey: null });
+    return decided.history.filter((row) => pendingKeys.has(row.key) && row.goalId === goal);
+  }, [doneQueue.source, doneQueue.pendingApplication, read.nav, scope, goal]);
+  const queueRows = useMemo(() => mergeQueueRows(decideRows, pendingRows), [decideRows, pendingRows]);
+  const openFirst = () => {
+    const first = queueRows.find((row) => row.level === 'decide') ?? queueRows[0];
+    if (first !== undefined) set({ selectedCardKey: first.key, picked: null, facts: false });
+  };
 
   return (
     <AppShell page="plan" panelLabel="辅助区" panes={{ recent: aux.panes.recent }}
         rail={<RailContainer page="plan" goalId={goalParam ?? goal} currentLineId={openLine?.id ?? null}
-          pickLine={(line) => { if (line.synth) setLine(null); else { set({ dc: false }); setLine(line); } }}
+          pickLine={(line) => { if (line.synth) setLine(null); else { set({ selectedCardKey: null }); setLine(line); } }}
           openInbox={data?.inbox.local ? { decide: openFirst } : undefined}
           decideCount={data === null ? undefined : { n: data.inbox.decideN, text: data.inbox.decideText }}
           ownGoal={{ onBack: openLine !== null ? () => setLine(null) : null }} />}
         centre={<PlanCentre ui={ui} set={set} read={read} data={data} nav={nav} scope={scope} goal={goal} aux={aux} openLine={openLine}
-          closeLine={() => setLine(null)} decideRows={decideRows} openFirst={openFirst} writes={writes} answer={answer} askCard={askCard}
-          onAdopted={(wait) => adopted.current.pending.set(goal ?? '', wait)}
-          onStopping={(wait) => { if (goal !== null) setWaits((was) => ({ ...was, [goal]: wait })); }}
+          closeLine={() => setLine(null)} queueRows={queueRows} openFirst={openFirst} writes={writes} answer={answer} askCard={askCard}
+          adoptStatus={adoptState.status} beginAdopt={beginAdopt} endAdopt={endAdopt}
+          onAdopted={(wait) => {
+            adopted.current.pending.set(goal ?? '', wait);
+            if (goal !== null) setWaits((was) => { const next = { ...was }; delete next[goal]; return next; });
+          }}
+          onStopping={(wait) => {
+            /* 首次手动采用返回 stopping 时只登记等待对象，不提前消耗自动重试配额。 */
+            if (goal !== null) markStopping(goal, wait, null);
+          }}
           holdErr={() => { errHold.current = 1; }} reread={() => { if (scope !== null) hub.refetchProject(scope.projectId); }} />}
         panel={<PlanPanel ui={ui} set={set} nav={nav} scope={scope} aux={aux} data={data} readText={read.state === 'error' ? pageTextOf(read.error) : ''} />} />
   );
@@ -198,8 +263,9 @@ export function PlanPage() {
 type CentreProps = {
   ui: Ui; set(patch: Partial<Ui> | ((was: Ui) => Partial<Ui>)): void;
   read: ReturnType<typeof usePlanRead>; data: PlanData | null; nav: NavData | null; scope: CoreScope | null; goal: string | null;
-  aux: AuxState; openLine: NavLine | null; closeLine(): void; decideRows: DecideRow[]; openFirst(): void;
+  aux: AuxState; openLine: NavLine | null; closeLine(): void; queueRows: DecideRow[]; openFirst(): void;
   writes: ReturnType<typeof usePlanWrites>; answer: ReturnType<typeof useAnswerCard>; askCard: ReturnType<typeof useAskCard>;
+  adoptStatus: AdoptState['status']; beginAdopt(): boolean; endAdopt(): void;
   onAdopted(wait: PlanProposalShape): void; onStopping(wait: PlanProposalShape): void; holdErr(): void; reread(): void;
 };
 
@@ -212,13 +278,17 @@ function PlanCentre(p: CentreProps) {
       <>
         <ConnectionNote />
         <LineViewContainer scope={scope} nav={nav} lineKey={p.openLine.key} back={{ kind: 'button', onBack: p.closeLine }}
-          backLabel="回到主对话" backTip="回到 秘书（主对话）" task={{ kind: 'plain', tip: '' }} density={ui.dens}
+          backLabel="回到计划" backTip="回到计划" task={{ kind: 'plain', tip: '' }} density={ui.dens}
           onTogglePanel={panel.toggle} onOpenPath={openPath} />
       </>
     );
   }
   const shown = nav?.goals.find((entry) => entry.goalId === goal) ?? null;
-  const cfRow = p.decideRows.find((row) => row.card !== null && row.card.source.kind === 'goal_conflict') ?? null;
+  const decideRows = p.queueRows.filter((row) => row.level === 'decide');
+  const cfRow = decideRows.find((row) => row.card !== null && row.card.source.kind === 'goal_conflict') ?? null;
+  const cfRuntime = cfRow === null ? EMPTY_CARD_RUNTIME : cardRuntimeOf(ui.cards, cfRow.key);
+  const cfApplication = cfRuntime.application
+    ?? (cfRow?.card?.state === 'answered_pending_application' ? '已答复，等待系统落实。' : null);
   const gc = data?.goalCard ?? { draft: null, confirmed: [] };
   const doc = data?.plan ?? null;
   const phase = cfRow !== null ? 'conflict' : gc.draft !== null ? 'goal' : doc !== null && doc.ideas.length > 0 ? 'plan' : '';
@@ -230,17 +300,40 @@ function PlanCentre(p: CentreProps) {
     aux.pick('arch');
     panel.show();
   };
-  const askAbout = (row: DecideRow, ref: string) => set({ ask: { key: row.key, ref, sq: 'sq z8 s-decide' }, dc: false, picked: null, facts: false,
+  const askAbout = (row: DecideRow, ref: string) => set({ ask: { key: row.key, ref, sq: 'sq z8 s-decide' }, selectedCardKey: null, picked: null, facts: false,
     pane: 'chat', iterKey: null });
   const goals = nav?.goals.map((entry) => ({ goalId: entry.goalId, order: entry.order })) ?? [];
+  /* 失败 / 在途 / 待落实都绑到 `cardKey` 上，画在卡内，并允许用 `replay` 重试落实。 */
+  const patchCard = (key: string, patch: Partial<CardRuntime>) =>
+    set((was) => ({ cards: patchCardRuntime(was.cards, key, patch) }));
+  const applyOutcome = (key: string, outcome: AnswerOutcome) => {
+    if (outcome.kind === 'failed') {
+      patchCard(key, { busy: false, error: outcome.message });
+      return;
+    }
+    if (outcome.kind === 'pending') {
+      patchCard(key, { busy: false, error: null, application: outcome.message, replay: outcome.replay });
+      return;
+    }
+    patchCard(key, { busy: false, error: null, application: null, replay: null });
+    if (outcome.close) {
+      set((was) => (was.selectedCardKey === key ? { selectedCardKey: null, picked: null, facts: false } : {}));
+    }
+  };
   const answerRow = async (row: DecideRow, optionId: string, closeCard: boolean) => {
     if (scope === null || row.card === null) return;
+    patchCard(row.key, { busy: true, error: null });
     const result = await p.answer.run({ scope, card: row.card, optionId, goals });
-    if (closeCard) set({ dc: false, picked: null, facts: false });
-    if (!result.ok) set({ err: result.error.message, errKeep: false });
+    applyOutcome(row.key, answerOutcomeOf(result, { closeCard }));
+  };
+  const replayRow = async (row: DecideRow, replay: AnswerReplay) => {
+    if (scope === null || row.card === null) return;
+    patchCard(row.key, { busy: true, error: null });
+    const result = await p.answer.run(replay);
+    applyOutcome(row.key, answerOutcomeOf(result, { closeCard: true }));
   };
   const askCheck = (draft: string) => {
-    set((was) => ({ dc: false, picked: null, facts: false, pane: 'chat', iterKey: null, ask: null, draft: was.draft.trim() === '' ? draft : was.draft }));
+    set((was) => ({ selectedCardKey: null, picked: null, facts: false, pane: 'chat', iterKey: null, ask: null, draft: was.draft.trim() === '' ? draft : was.draft }));
     setTimeout(() => document.getElementById('plan-input')?.focus(), 0);
   };
   const send = async () => {
@@ -259,7 +352,7 @@ function PlanCentre(p: CentreProps) {
       result = await writes.askPlanChange.run({ scope, text, round: change.askRound, requestRoot: change.requestRoot,
         proposalRef: change.proposal.ref, revision: change.proposal.revision });
     } else {
-      const row = p.decideRows.find((entry) => entry.key === sent.ask?.key)
+      const row = p.queueRows.find((entry) => entry.key === sent.ask?.key)
         ?? data.decisions?.sections.flatMap((section) => section.rows).find((entry) => entry.key === sent.ask?.key);
       result = row?.card ? await p.askCard.run({ scope, card: row.card, text, goalId: goal }) : { ok: false as const, error: new Error('写入失败。') };
       if (result.ok) p.reread();
@@ -276,13 +369,19 @@ function PlanCentre(p: CentreProps) {
   };
   const adopt = async () => {
     if (doc === null || doc.proposal === null || scope === null || goal === null || data?.selectedGoalRevision == null) return;
+    /* 手动重试与自动重试共用同一把在途锁：自动在途时手动不发，反之亦然。 */
+    if (!p.beginAdopt()) return;
     const proposal = doc.proposal;
     set({ err: '', errKeep: false });
-    const result = await writes.adopt.run({ scope, goalId: goal, goalRevision: data.selectedGoalRevision, proposal });
-    if (result.ok) { if (result.value === 'stopping') p.onStopping(proposal); else p.onAdopted(proposal); return; }
-    const keep = result.error instanceof PlanWriteError && result.error.keep;
-    if (!keep) p.holdErr();
-    set({ err: result.error.message, errKeep: keep });
+    try {
+      const result = await writes.adopt.run({ scope, goalId: goal, goalRevision: data.selectedGoalRevision, proposal });
+      if (result.ok) { if (result.value === 'stopping') p.onStopping(proposal); else p.onAdopted(proposal); return; }
+      const keep = result.error instanceof PlanWriteError && result.error.keep;
+      if (!keep) p.holdErr();
+      set({ err: result.error.message, errKeep: keep });
+    } finally {
+      p.endAdopt();
+    }
   };
   const fail = (result: { ok: boolean; error?: Error }) => { if (!result.ok && result.error) set({ err: result.error.message }); };
   const rows: ThreadRow[] = [];
@@ -302,14 +401,20 @@ function PlanCentre(p: CentreProps) {
     rows.push({ kind: 'user', key: 'pending:' + String(index), text: bubble.input });
     if (bubble.answer !== null) rows.push({ kind: 'agent', key: 'pending-a:' + String(index), text: bubble.answer });
   }
-  const row = ui.dc && !ui.confirmOpen && p.decideRows.length > 0 ? p.decideRows[ui.dcAt % p.decideRows.length]! : null;
+  const row = ui.confirmOpen ? null : rowOfKey(p.queueRows, ui.selectedCardKey);
   const view = row?.view ?? null;
+  const runtime = row === null ? EMPTY_CARD_RUNTIME : cardRuntimeOf(ui.cards, row.key);
+  /* 已答、待落实的卡：保留在槽里；刷新后没有 replay 时也给一句明确提示，绝不静默隐藏。 */
+  const application = runtime.application
+    ?? (row?.card?.state === 'answered_pending_application' ? '已答复，等待系统落实。' : null);
+  const position = row === null ? 0 : p.queueRows.findIndex((entry) => entry.key === row.key);
+  const next = row === null || p.queueRows.length <= 1 ? null : p.queueRows[(position + 1) % p.queueRows.length] ?? null;
   const armed = ui.iterKey !== null && (ui.iterKey === 'G' ? gc.draft !== null : doc !== null && doc.ideas.some((_, i) => String.fromCharCode(65 + i) === ui.iterKey));
   const armText = armed ? (ui.iterKey === 'G' ? '改目标卡：发出后交给秘书处理' : '改方案 ' + String(ui.iterKey) + '：发出后交给秘书处理') : '';
   const heldNote = ui.quotes.some((q) => ui.held.includes(q.id)) ? '引用没有随这次发出（这一种发送不带引用），还在草稿里。' : '已引用到草稿，还没有发送';
   const note = ui.err !== '' ? ui.err : ui.quotes.length > 0 ? heldNote : '';
   const readError = p.read.state === 'error' ? { text: pageTextOf(p.read.error), onRetry: p.read.retry } : null;
-  const iterate = (key: string) => set({ iterKey: key, draft: '', ask: null, menu: false, pane: 'chat', dc: false });
+  const iterate = (key: string) => set({ iterKey: key, draft: '', ask: null, menu: false, pane: 'chat', selectedCardKey: null });
   const toPane = (pane: ConvView) => set({ pane });
   const toDensity = (dens: Density) => set({ dens, runs: {}, accOpen: false, sec: {} });
 
@@ -338,7 +443,9 @@ function PlanCentre(p: CentreProps) {
           {p.read.state === 'loading' ? <PageLoading /> : null}
           {cfRow !== null ? (
             <ConflictCard row={cfRow} picked={ui.cfPick} onPick={(id) => set({ cfPick: id })} onAsk={() => askAbout(cfRow, cfRow.label)}
-              onLocate={() => locateConflict(cfRow)} onGo={() => { if (ui.cfPick !== null) void answerRow(cfRow, ui.cfPick, false); }} />
+              onLocate={() => locateConflict(cfRow)}
+              onGo={() => { if (ui.cfPick !== null && cfApplication === null && !cfRuntime.busy) void answerRow(cfRow, ui.cfPick, false); }}
+              error={cfRuntime.error} application={cfApplication} busy={cfRuntime.busy} />
           ) : null}
           {gc.confirmed.map((line, index) => <PlanLine key={'gc' + String(index)} text={line.text} />)}
           {gc.draft !== null ? (
@@ -348,6 +455,7 @@ function PlanCentre(p: CentreProps) {
           ) : null}
           {doc !== null && doc.ideas.length > 0 ? (
             <PlanCard doc={doc} pick={ui.pick} sections={ui.sec} mapTaskIds={data?.mapTaskIds ?? []} adoptNote={data?.adoptNote ?? ''}
+              adoptStatus={p.adoptStatus}
               onSection={(key) => set((was) => ({ sec: { ...was.sec, ['p:' + key]: was.sec['p:' + key] !== true } }))}
               onPick={(index, key) => { set({ pick: key }); if (scope) void writes.selectIdea.run({ scope, round: doc.round, index }).then(fail); }}
               onIterate={iterate} onAdopt={() => { void adopt(); }} onTask={toTask} onHover={hoverTask} />
@@ -361,8 +469,12 @@ function PlanCentre(p: CentreProps) {
         <GoalBarContainer page="plan" goalId={goal} onReport={() => {}} onCardChange={(open) => set({ confirmOpen: open })}
           decide={data?.inbox.local ? { count: data.inbox.decideText, target: { onOpen: p.openFirst } } : null} />
         {row !== null && view !== null ? (
-          <DecisionDock row={row} view={view} count={p.decideRows.length} ui={ui} set={set} busy={p.answer.busy}
+          <DecisionDock row={row} view={view} count={p.queueRows.length} pos={position} ui={ui} set={set}
+            busy={runtime.busy || p.answer.busy} application={application} replay={runtime.replay} failed={runtime.error}
             onAsk={() => askAbout(row, row.label)} onAnswer={(id) => { void answerRow(row, id, true); }}
+            onReplay={runtime.replay === null ? null : () => { const payload = runtime.replay; if (payload !== null) void replayRow(row, payload); }}
+            onNext={() => { if (next !== null) set({ selectedCardKey: next.key, picked: null, facts: false }); }}
+            onClose={() => set({ selectedCardKey: null, picked: null, facts: false })}
             onAskCheck={askCheck} onTask={toTask} onConflict={() => locateConflict(row)} mapTaskIds={data?.mapTaskIds ?? []} />
         ) : null}
         {row === null && !ui.confirmOpen ? (
@@ -380,35 +492,45 @@ function PlanCentre(p: CentreProps) {
 }
 
 type DockProps = {
-  row: DecideRow; view: NonNullable<DecideRow['view']>; count: number; ui: Ui; set(patch: Partial<Ui> | ((was: Ui) => Partial<Ui>)): void;
-  busy: boolean; mapTaskIds: readonly string[];
-  onAsk(): void; onAnswer(optionId: string): void; onAskCheck(draft: string): void; onTask(id: string): void; onConflict(): void;
+  row: DecideRow; view: NonNullable<DecideRow['view']>; count: number; pos: number; ui: Ui;
+  set(patch: Partial<Ui> | ((was: Ui) => Partial<Ui>)): void;
+  busy: boolean; mapTaskIds: readonly string[]; application: string | null; replay: AnswerReplay | null; failed: string | null;
+  onAsk(): void; onAnswer(optionId: string): void; onReplay: (() => void) | null; onNext(): void; onClose(): void;
+  onAskCheck(draft: string): void; onTask(id: string): void; onConflict(): void;
 };
 
 /** §2.10: the Goal's first queue card above the composer; only 确定 (answer) and 让秘书补检查 (speak) are wired (ruling 9). */
-function DecisionDock({ row, view, count, ui, set, busy, mapTaskIds, onAsk, onAnswer, onAskCheck, onTask, onConflict }: DockProps) {
+function DecisionDock({ row, view, count, pos, ui, set, busy, mapTaskIds, application, replay, failed, onAsk, onAnswer, onReplay, onNext, onClose, onAskCheck, onTask, onConflict }: DockProps) {
   const speak = view.primary !== null && view.primary.key === 'speak';
   const step = view.primary !== null && view.primary.key !== 'answer' && !speak;
   const choice = view.options.length > 0;
   const taskId = view.taskRef?.taskId ?? null;
   const onMap = taskId !== null && mapTaskIds.includes(taskId);
   const conflict = view.source.kind === 'goal_conflict';
+  const pending = application !== null;
   const locateTip = onMap ? '在任务图里看' : conflict ? view.acts.find((act) => act.key === 'locate')?.tip ?? '' : '这一条在图上没有对应的任务';
+  const primary = speak ? { label: '让秘书补检查', tip: ASK_CHECK_TIP, onClick: () => onAskCheck(view.primary?.draft ?? '') }
+    : step || (view.primary === null && !choice) ? null
+      : pending
+        ? onReplay !== null
+          ? { label: '重试落实', tip: '把这次答案再提交一次，等待系统落实', off: busy, onClick: onReplay }
+          : { label: '等待落实', tip: '答案已经提交，等系统落实；重读后会更新状态', off: true, onClick: () => undefined }
+        : { label: view.primary !== null ? view.primary.label : '确定', off: busy || (choice && ui.picked === null),
+          onClick: () => { if (!busy && ui.picked !== null) onAnswer(ui.picked); } };
   return (
     <DecisionCard placement="dock"
-      head={{ square: 'decide', level: '要决定', path: view.path, pos: count > 1 ? String(ui.dcAt % count + 1) + ' / ' + String(count) : '',
+      head={{ square: 'decide', level: '要决定', path: view.path, pos: count > 1 ? String(pos + 1) + ' / ' + String(count) : '',
         locate: { tip: locateTip, off: !onMap && !conflict, onLocate: () => { if (onMap && taskId !== null) onTask(taskId); else if (conflict) onConflict(); } },
-        hasNext: count > 1, onNext: () => set((was) => ({ dcAt: (was.dcAt + 1) % count, picked: null, facts: false })),
-        onClose: () => set({ dc: false, picked: null, facts: false }), busy }}
+        hasNext: count > 1, onNext,
+        onClose, busy }}
       title={row.label} line={view.line}
+      application={application}
+      failed={failed}
       options={choice ? { items: view.options.map((o) => ({ id: o.id, title: o.label, how: '' })), picked: ui.picked, onPick: (id) => set({ picked: id }), conflict } : null}
       facts={{ rows: view.facts, open: ui.facts && view.facts.length > 0, onToggle: () => set((was) => ({ facts: !was.facts })) }}
       foot={{
         ask: { onAsk },
-        primary: speak ? { label: '让秘书补检查', tip: ASK_CHECK_TIP, onClick: () => onAskCheck(view.primary?.draft ?? '') }
-          : step || (view.primary === null && !choice) ? null
-            : { label: view.primary !== null ? view.primary.label : '确定', off: choice && ui.picked === null,
-              onClick: () => { if (ui.picked !== null) onAnswer(ui.picked); } },
+        primary,
       }} />
   );
 }

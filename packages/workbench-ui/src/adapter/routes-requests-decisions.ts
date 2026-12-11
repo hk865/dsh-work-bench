@@ -20,10 +20,17 @@ import {
   okCommitted,
   okReady,
   presetSessionId,
+  realCommitOid,
   reject,
+  resolveReverifyTarget,
+  reverifyGateInput,
+  scopedRecordKey,
+  sha256Hex,
   type AdapterResponse,
+  type UiQueryJobRecord,
   type UiRequestRound,
   type UiRequestThread,
+  type UiWorkflowDriverRecord,
   type WorkspaceRegistration,
 } from './shared.js';
 
@@ -33,6 +40,7 @@ export async function handleRequestsDecisionsRoute(
   ws: WorkspaceRegistration,
   route: string,
   input: Record<string, unknown>,
+  _meta: Record<string, unknown> = {},
 ): Promise<AdapterResponse | null> {
   switch (route) {
       // Main / Requests / Plans / Queries
@@ -117,18 +125,37 @@ export async function handleRequestsDecisionsRoute(
         for (const e of epics) {
           if (goalIdFilter && e.id !== goalIdFilter) continue;
           for (const n of e.nodes) {
-            if (n.status === 'done') {
-              const lastAttempt = (n.attempts ?? []).at(-1);
-              nodeReceipts.push({
-                taskRef: { taskId: n.id, title: n.title },
-                decision: 'committed',
-                sha: n.archSnapshotId ? n.archSnapshotId.slice(0, 7) : null,
-                reviewedAt: lastAttempt?.finishedAt ?? e.updatedAt,
-                files: (n.claimPaths ?? []).length,
-              });
+            if (n.status !== 'done') continue;
+            const saved = ctx.nodeCommitReceipts.get(scopedRecordKey(scope.projectId, scope.workspaceId, `${e.id}:${n.id}`));
+            if (saved) {
+              // `main/read` 仅投影已确认合入的真实 committed 回执，绝不把 acknowledged 当成提交回执。
+              if (saved.decision === 'committed' && saved.commitOid) {
+                nodeReceipts.push({
+                  taskRef: { taskId: n.id, title: saved.title || n.title },
+                  decision: 'committed',
+                  sha: saved.commitOid.slice(0, 7),
+                  reviewedAt: saved.decisionAt,
+                  files: saved.files,
+                });
+              }
+              continue;
             }
+            // 只认最新一次 attempt 的真实回执：必须已合入且带真实 commit OID。
+            const latest = (n.attempts ?? []).at(-1);
+            if (!latest || latest.status !== 'passed') continue;
+            if (latest.worktreeMerged !== true) continue;
+            const commitOid = realCommitOid(latest.commitOid);
+            if (!commitOid) continue;
+            nodeReceipts.push({
+              taskRef: { taskId: n.id, title: n.title },
+              decision: 'committed',
+              sha: commitOid.slice(0, 7),
+              reviewedAt: latest.finishedAt ?? e.updatedAt,
+              files: (n.claimPaths ?? []).length,
+            });
           }
         }
+        nodeReceipts.sort((a, b) => asStr(a.reviewedAt).localeCompare(asStr(b.reviewedAt)));
 
         return okReady({
           notices: q.notices,
@@ -373,16 +400,86 @@ export async function handleRequestsDecisionsRoute(
       case 'plans/abandon':
         return okCommitted({ abandoned: true });
 
-      case 'queries/ask':
-        return { httpStatus: 200, body: { status: 'queued', value: { queryJobId: `q-${Date.now()}` } } };
+      case 'queries/ask': {
+        const nowIso = new Date().toISOString();
+        const queryId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const runId = `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const sessionRef = asRec(input.sessionRef);
+        const record: UiQueryJobRecord = {
+          queryId,
+          projectId: scope.projectId,
+          workspaceId: scope.workspaceId,
+          runId,
+          sessionRef: Object.keys(sessionRef).length > 0 ? sessionRef : null,
+          question: asStr(input.question) || asStr(input.text),
+          status: 'queued',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          answer: null,
+        };
+        ctx.queryJobs.set(scopedRecordKey(scope.projectId, scope.workspaceId, queryId), record);
+        ctx.emitChange(scope.projectId, ['queries']);
+        return {
+          httpStatus: 200,
+          body: { status: 'queued', value: { queryJobId: queryId, ...record } },
+        };
+      }
 
-      case 'queries/read':
-        return reject(404, 'not_found', '暂无额外 Query 运行详情');
+      case 'queries/read': {
+        const queryId = queryIdFromInput(input);
+        if (!queryId) return reject(400, 'invalid', '缺少 queryId');
+        const record = lookupQueryJob(ctx, scope, queryId);
+        if (!record) return reject(404, 'not_found', `未找到查询 ${queryId}`);
+        return okReady(queryExecutionValue(record));
+      }
 
-      case 'queries/answer':
-      case 'queries/cancel':
-      case 'queries/resolve-unknown':
-        return okReady({ settled: true });
+      case 'queries/answer': {
+        // 只读答案快照：完整解析 ref.queryJobId / ref.answerId，带 scope 校验，绝不写入状态。
+        const refObj = asRec(input.ref);
+        const queryId = queryIdFromInput(input) || asStr(refObj.queryJobId);
+        if (!queryId) return reject(400, 'invalid', '缺少 queryId');
+        const record = lookupQueryJob(ctx, scope, queryId);
+        if (!record) return reject(404, 'not_found', `未找到查询 ${queryId}`);
+        const snapshot = record.answer !== null ? queryAnswerSnapshotOf(record) : null;
+        const requestedAnswerId = asStr(input.answerId) || asStr(refObj.answerId);
+        if (!snapshot || (requestedAnswerId !== '' && snapshot.ref.answerId !== requestedAnswerId)) {
+          return reject(404, 'not_found', `查询 ${queryId} 暂无答案快照`);
+        }
+        return okReady(snapshot);
+      }
+
+      case 'queries/cancel': {
+        const queryId = queryIdFromInput(input);
+        if (!queryId) return reject(400, 'invalid', '缺少 queryId');
+        const record = lookupQueryJob(ctx, scope, queryId);
+        if (!record) return reject(404, 'not_found', `未找到查询 ${queryId}`);
+        if (record.status === 'resolved') {
+          return reject(409, 'conflict', `查询 ${queryId} 已结算，不能再取消`);
+        }
+        record.status = 'cancelled';
+        record.result = input;
+        record.updatedAt = new Date().toISOString();
+        ctx.emitChange(scope.projectId, ['queries']);
+        return okReady(record);
+      }
+
+      case 'queries/resolve-unknown': {
+        const queryId = queryIdFromInput(input);
+        if (!queryId) return reject(400, 'invalid', '缺少 queryId');
+        const record = lookupQueryJob(ctx, scope, queryId);
+        if (!record) return reject(404, 'not_found', `未找到查询 ${queryId}`);
+        if (record.status === 'resolved') {
+          return reject(409, 'conflict', `查询 ${queryId} 已结算，不能重复认定`);
+        }
+        if (record.status === 'cancelled') {
+          return reject(409, 'conflict', `查询 ${queryId} 已取消，不能认定`);
+        }
+        record.status = 'resolved';
+        record.result = input;
+        record.updatedAt = new Date().toISOString();
+        ctx.emitChange(scope.projectId, ['queries']);
+        return okReady(record);
+      }
 
       // -------------------------------------------------------------------
       // Decisions & Autonomy
@@ -626,17 +723,31 @@ export async function handleRequestsDecisionsRoute(
           return okCommitted({ state: 'applied', ...extraResult });
         } else if (kind === 'goal_cause' && key.startsWith('goal-cause:')) {
           const [, epicId] = key.split(':');
-          if (optionId === 'reverify_gate' && ctx.qualityGate && epicId) {
-            await ctx.qualityGate
-              .evaluatePrePrGate({
-                ticketId: epicId,
-                workspaceRoot: ws.root,
-                runFormalDiff: false,
-                runDuplicateCheck: false,
-              })
-              .catch(() => undefined);
+          const sourcePins = Array.isArray(src.pins) ? src.pins : [];
+          if (optionId === 'reverify_gate') {
+            if (!epicId) return reject(400, 'invalid', '缺少目标标识');
+            const runPin = sourcePins
+              .map((pin) => asRec(asRec(pin).ref))
+              .find((ref) => asStr(ref.aggregateType) === 'Run');
+            const resolution = resolveReverifyTarget(ctx.qualityGate, ws, {
+              goalRef: { aggregateType: 'Goal', projectId: scope.projectId, goalId: epicId },
+              ...(runPin ? { predecessorRoundRef: { ...runPin, goalId: epicId } } : {}),
+            });
+            if (!resolution.target) {
+              return resolution.error ?? reject(400, 'invalid', '无法定位原验证轮次');
+            }
+            try {
+              await ctx.qualityGate!.evaluatePrePrGate(reverifyGateInput(resolution.target));
+            } catch (err) {
+              // 复验失败必须让待处理卡保留，不能记录为已答。
+              return reject(
+                500,
+                'gate_error',
+                err instanceof Error ? err.message : String(err),
+              );
+            }
           }
-          for (const pin of Array.isArray(src.pins) ? src.pins : []) {
+          for (const pin of sourcePins) {
             const p = asRec(asRec(pin).ref);
             if (asStr(p.aggregateType) === 'Run' && epicId) {
               ctx.answeredCards.set(`gate-fail:${epicId}:${asStr(p.runId)}`, {
@@ -682,4 +793,206 @@ export async function handleRequestsDecisionsRoute(
     default:
       return null;
   }
+}
+
+/** 按当前工作区读取查询记录，禁止跨工作区越权。 */
+function lookupQueryJob(
+  ctx: AdapterRouteContext,
+  scope: CoreScope,
+  queryId: string,
+): UiQueryJobRecord | undefined {
+  const record = ctx.queryJobs.get(scopedRecordKey(scope.projectId, scope.workspaceId, queryId));
+  return record && record.projectId === scope.projectId && record.workspaceId === scope.workspaceId
+    ? record
+    : undefined;
+}
+
+/** `queries/read` 需要的嵌套 `QueryExecutionRecord` 形状（前端读 `job.job` / `run.run` / `answer`）。 */
+function queryExecutionValue(record: UiQueryJobRecord): Record<string, unknown> {
+  const queryJobRef = {
+    aggregateType: 'QueryJob' as const,
+    projectId: record.projectId,
+    workspaceId: record.workspaceId,
+    queryJobId: record.queryId,
+  };
+  const queryRunRef = {
+    aggregateType: 'QueryRun' as const,
+    projectId: record.projectId,
+    workspaceId: record.workspaceId,
+    queryJobId: record.queryId,
+    runId: record.runId,
+  };
+  const answer = record.answer !== null ? queryAnswerSnapshotOf(record) : null;
+  const status =
+    record.status === 'queued'
+      ? 'pending'
+      : record.status === 'answered'
+        ? 'answered'
+        : 'closed';
+  return {
+    job: {
+      ref: queryJobRef,
+      revision: 1,
+      schemaVersion: 1,
+      job: {
+        schemaVersion: 1,
+        queryJobId: record.queryId,
+        projectId: record.projectId,
+        workspaceId: record.workspaceId,
+        goalId: null,
+        intent: {
+          schemaVersion: 1,
+          intentId: `intent-${record.queryId}`,
+          projectId: record.projectId,
+          workspaceId: record.workspaceId,
+          goalId: null,
+          question: record.question,
+          focusTaskRefs: [],
+          budget: { maxTokens: null, deadline: null },
+          multiTurn: { maxRounds: 1 },
+          correlationId: record.queryId,
+          execution: {
+            kind: 'semantic_query',
+            roleBinding: {
+              schemaVersion: 1,
+              bindingId: 'bind-adviser',
+              templateId: 'adviser',
+              templateRevision: '1',
+              bindingVersion: 1,
+              policyRevision: '1',
+            },
+            runtimeBudget: { maxSteps: 16, maxTokens: null },
+          },
+        },
+        status,
+        runRef: queryRunRef,
+        answerRefs: answer ? [answer.ref] : [],
+        closeReason: null,
+        submittedAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        requestRoot: null,
+        roundKind: null,
+        requestGoalId: null,
+        assignedSession: record.sessionRef,
+        routing: null,
+        relatedMessageRef: null,
+        absorbedInto: null,
+        absorbedRounds: [],
+        selectedIdea: null,
+        goalAttribution: null,
+        relatedCardRefs: [],
+        enteredSession: null,
+        intakeSession: null,
+        receipt: null,
+        understanding: null,
+      },
+      submission: {
+        schemaVersion: 1,
+        identityKey: `id-${record.queryId}`,
+        fingerprint: `fp-${record.queryId}`,
+        eventId: `evt-${record.queryId}`,
+      },
+      since: { kind: 'timestamp', value: record.createdAt },
+    },
+    run: {
+      ref: queryRunRef,
+      revision: 1,
+      schemaVersion: 1,
+      run: {
+        schemaVersion: 1,
+        queryJobRef,
+        runId: record.runId,
+        status,
+        startedAt: record.createdAt,
+        endedAt: record.status === 'queued' ? null : record.updatedAt,
+        outcome:
+          record.status === 'answered'
+            ? 'answered'
+            : record.status === 'cancelled'
+              ? 'cancelled'
+              : null,
+      },
+    },
+    session: {
+      ref: record.sessionRef ?? { projectId: record.projectId, sessionId: presetSessionId('adviser') },
+      revision: 1,
+      schemaVersion: 1,
+      lifecycle: 'active',
+      health: 'available',
+      workspaceId: record.workspaceId,
+      createdAt: record.createdAt,
+    },
+    answer,
+  };
+}
+
+/** 只读答案快照 `QueryJobAnswerSnapshot`。 */
+function queryAnswerSnapshotOf(record: UiQueryJobRecord): {
+  ref: { aggregateType: 'QueryJobAnswer'; projectId: string; workspaceId: string; queryJobId: string; answerId: string };
+  revision: 1;
+  schemaVersion: 1;
+  answer: Record<string, unknown>;
+} {
+  const answerId = record.answerId ?? `ans-${record.queryId}`;
+  const answerText = record.answer ?? '';
+  return {
+    ref: {
+      aggregateType: 'QueryJobAnswer',
+      projectId: record.projectId,
+      workspaceId: record.workspaceId,
+      queryJobId: record.queryId,
+      answerId,
+    },
+    revision: 1,
+    schemaVersion: 1,
+    answer: {
+      schemaVersion: 1,
+      answerId,
+      queryJobRef: {
+        aggregateType: 'QueryJob',
+        projectId: record.projectId,
+        workspaceId: record.workspaceId,
+        queryJobId: record.queryId,
+      },
+      runRef: {
+        aggregateType: 'QueryRun',
+        projectId: record.projectId,
+        workspaceId: record.workspaceId,
+        queryJobId: record.queryId,
+        runId: record.runId,
+      },
+      roundIndex: 1,
+      answer: answerText,
+      sources: [],
+      followsAnswerRef: null,
+      stale: false,
+      staleReason: null,
+      answeredAt: record.updatedAt,
+      bodyRef: {
+        kind: 'artifact',
+        contentType: 'text/plain',
+        digest: sha256Hex(answerText),
+        sizeBytes: Buffer.byteLength(answerText, 'utf8'),
+        source: { kind: 'platform' },
+      },
+      ideas: [],
+      goalCardDrafts: [],
+      planDraftIndex: null,
+    },
+  };
+}
+
+/** 从多种既有请求形状中提取真实 queryJobId。 */
+function queryIdFromInput(input: Record<string, unknown>): string {
+  return (
+    asStr(input.queryId)
+    || asStr(input.queryJobId)
+    || asStr(asRec(input.queryRef).queryId)
+    || asStr(asRec(input.queryRef).queryJobId)
+    || asStr(asRec(input.queryRunRef).queryId)
+    || asStr(asRec(input.queryRunRef).queryJobId)
+    || (asStr(input.aggregateType) === 'QueryJob' || asStr(input.aggregateType) === 'QueryJobAnswer' || asStr(input.aggregateType) === 'QueryRun'
+      ? asStr(input.queryJobId)
+      : '')
+  );
 }

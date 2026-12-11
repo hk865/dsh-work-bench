@@ -13,6 +13,7 @@ import { linePageHref } from '../../hrefs.js';
 import type { DoneDeliveryWrite } from '../../view-model/done.js';
 import { requestRootKey } from '../../view-model/main.js';
 import { asRecord, asText } from '../../view-model/values.js';
+import { problemSendStatusOf, type ProblemSendStatus } from './receipt.js';
 
 const newId = () => globalThis.crypto.randomUUID();
 /** The card's three writes carry the delivery read's facts; `scope` is the Goal's own workspace (K2/K3). */
@@ -69,8 +70,9 @@ export function useDoneWrites() {
     }
     return linePageHref('member', write.goalRef.goalId, write.secretary);
   });
-  /* K5/ACC-11: the person's own intervention on a completed delivery; the Host opens the follow-up request. */
-  const problem = useCheckedWrite(async (client, { write, text }: CardInput & { text: string }) => {
+  /* K5/ACC-11: the person's own intervention on a completed delivery; the Host opens the follow-up request. The real
+     `sendStatus` is returned so the page can tell “已发给秘书” from “已记录，等待系统放行”. */
+  const problem = useCheckedWrite(async (client, { write, text }: CardInput & { text: string }): Promise<ProblemSendStatus> => {
     if (write.secretary === null) throw new Error(writeTextOf(new Error('no secretary')));
     let reply;
     try {
@@ -82,8 +84,11 @@ export function useDoneWrites() {
     } catch (error) {
       throw new Error(deliveryWriteTextOf(error));
     }
-    const status = asRecord(reply).sendStatus;
-    if (status !== 'sent' && status !== 'awaiting_release') throw new Error(deliveryWriteTextOf(new Error('messages/send did not send')));
+    try {
+      return problemSendStatusOf(reply);
+    } catch {
+      throw new Error(deliveryWriteTextOf(new Error('messages/send did not send')));
+    }
   });
   const ask = useCheckedWrite(async (client, { scope, goalId, text, references }: AskInput) => {
     let reply;

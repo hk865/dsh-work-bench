@@ -30,13 +30,16 @@ import { Tabs } from '../../components/Tabs/index.js';
 import { hrefOf } from '../../hrefs.js';
 import { useDoneWrites } from './actions.js';
 import { DeliveryCard } from './DeliveryCard.js';
+import { problemContinuationGoalId, problemReceiptOf, type ProblemSendStatus } from './receipt.js';
 import { DoneArchMap, DoneNodePage, DoneTaskMap, MAP_START, type DoneMapProps, type MapUi } from './DoneMap.js';
 import { useDoneRead, type DoneRead } from './queries.js';
 import './done.css';
 
 type Quote = FileQuote & { id: string };
+/** “有问题”回执在渲染期从最新读模型解析接续目标所需的最小元数据（提交前已存在的目标集合）。 */
+type ProblemReceiptMeta = { status: ProblemSendStatus; existingGoalIds: readonly string[] };
 /** A line this page added (Done:547-568): kept per Goal until the page is left (ruling 17). */
-type LogLine = { goal: string | null; kind: 'sys' | 'user' | 'agent'; text: string; icon: boolean; to?: string; tip?: string };
+type LogLine = { goal: string | null; kind: 'sys' | 'user' | 'agent'; text: string; icon: boolean; to?: string; tip?: string; receipt?: ProblemReceiptMeta };
 /** The page's own state (Done spec §5); a new Goal clears the draft, the card's reference and 稍后处理 (Done:1535-1537). */
 type Ui = {
   draft: string; ask: string | null; problem: boolean; quotes: Quote[]; held: string[]; sendError: string;
@@ -104,6 +107,7 @@ function DoneCentre({ read, ui, set, report, onReport, aux, patchMap }: CentrePr
   };
   const goal = nav?.selectedGoalId ?? null;
   const scope = nav?.scope ?? null;
+  const goalRows = nav?.goals ?? [];
   const shown = nav?.goals.find((g) => g.goalId === goal) ?? null;
   const toTask = (id: string) => { patchMap({ sel: id, hover: null, relHover: null, drill: null }); aux.pick('task'); panel.show(); };
   const toArch = (path: string) => { patchMap({ asel: path, aroot: null, hover: null }); aux.pick('arch'); panel.show(); };
@@ -136,10 +140,18 @@ function DoneCentre({ read, ui, set, report, onReport, aux, patchMap }: CentrePr
     let lines: LogLine[];
     let after: Partial<Ui>;
     if (sent.problem) {
+      /* 提交前记下已存在的目标集合；接续目标在渲染期从最新导航读解析，绝不误链旧目标，也不会漏掉新目标。 */
+      const existingGoalIds = (nav?.goals ?? []).map((entry) => entry.goalId);
       const result = write === null ? { ok: false as const, error: new Error(writeTextOf(new Error('no secretary'))) }
         : await writes.problem.run({ scope: write.scope, write, text });
       if (!result.ok) { failed('有问题', result.error.message); return; }
-      lines = [{ goal, kind: 'user', icon: false, text: '有问题：' + text }, { goal, kind: 'sys', icon: true, text: data?.problemReceipt ?? '' }];
+      const status: ProblemSendStatus = result.value;
+      const receipt = problemReceiptOf(status, null);
+      lines = [
+        { goal, kind: 'user', icon: false, text: '有问题：' + text },
+        { goal, kind: 'sys', icon: status === 'sent', text: receipt.text, tip: receipt.tip,
+          receipt: { status, existingGoalIds } },
+      ];
       after = { held: sent.quotes.map((q) => q.id) };
     } else {
       const result = await writes.ask.run({ scope, goalId: goal, text,
@@ -183,10 +195,20 @@ function DoneCentre({ read, ui, set, report, onReport, aux, patchMap }: CentrePr
           {blankText !== '' ? <p className="empty">{blankText}</p> : null}
           <DeliveryCard key={goal ?? ''} delivery={data?.delivery ?? null} density={density} mapTaskIds={data?.mapTaskIds ?? []} rootId={goal}
             reports={data?.reports ?? {}} reportError={data?.reportError ?? null} report={report} onReport={onReport} onTask={toTask} onArch={toArch} />
-          {ui.log.filter((line) => line.goal === goal).map((line, index) => (line.kind === 'user' ? <UserBubble key={index} text={line.text} time="" />
-            : line.kind === 'agent' ? <AgentProse key={index} text={line.text} />
-              : <SysLine key={index} icon={line.icon ? 'check' : undefined} time=""
-                text={line.to !== undefined ? <Link className="ref" to={line.to} title={line.tip}>{line.text}</Link> : line.text} />))}
+          {ui.log.filter((line) => line.goal === goal).map((line, index) => {
+            /* “有问题”的链接在渲染期用最新读模型解析：旧目标被排除，新接续目标一到就出现。 */
+            const to = line.receipt === undefined ? line.to : (() => {
+              const goalId = problemContinuationGoalId({
+                status: line.receipt.status, goalId: line.goal,
+                existingGoalIds: new Set(line.receipt.existingGoalIds), goals: goalRows,
+              });
+              return goalId === null ? undefined : hrefOf('plan', { goal: goalId });
+            })();
+            return line.kind === 'user' ? <UserBubble key={index} text={line.text} time="" />
+              : line.kind === 'agent' ? <AgentProse key={index} text={line.text} />
+                : <SysLine key={index} icon={line.icon ? 'check' : undefined} time=""
+                  text={to !== undefined ? <Link className="ref" to={to} title={line.tip}>{line.text}</Link> : line.text} />;
+          })}
         </ReadColumn>
       </div>
       <Dock limit={cardOpen && !ui.confirmOpen}>

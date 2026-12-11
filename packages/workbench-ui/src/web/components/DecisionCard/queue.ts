@@ -31,6 +31,10 @@ export type DecisionQueue = {
   /** The queue's pages, `[]` before the first answer; `cards` is every card of every section. */
   pages: readonly DecisionQueueReadV1[];
   cards: readonly DecisionCardV1[];
+  /** 已答复、待落实的卡：不能静默混进“完全已处理”，消费方应明确区分展示。 */
+  pendingApplication: readonly DecisionCardV1[];
+  /** 真正完全处理完的历史卡（`history` 段）。 */
+  processed: readonly DecisionCardV1[];
   /** Null until the queue, the revision and the Task graphs have answered. */
   source: DecisionQueueSource | null;
   /** Nothing to show yet from the page's own reads (never drawn as "nothing to decide", ruling 10). */
@@ -84,6 +88,8 @@ export function useDecisionQueue(nav: NavData | null, scope: CoreScope | null, o
     return pages;
   });
   const pages = useMemo(() => queue.data ?? [], [queue.data]);
+  const pendingApplication = useMemo(() => pages.flatMap((page) => page.answeredPendingApplication ?? []), [pages]);
+  const processed = useMemo(() => pages.flatMap((page) => page.history ?? []), [pages]);
   const cards = useMemo(() => pages.flatMap((page) => [...(page.waitingAnswer ?? []), ...(page.answeredPendingApplication ?? []),
     ...(page.history ?? [])]), [pages]);
   const waiting = useMemo(() => pages.flatMap((page) => page.waitingAnswer ?? []), [pages]);
@@ -196,5 +202,5 @@ export function useDecisionQueue(nav: NavData | null, scope: CoreScope | null, o
   const retry = () => {
     for (const read of firstReads) if (read.error !== null) void read.refetch();
   };
-  return { pages, cards, source, loading, error, fetching: queue.isFetching, retry };
+  return { pages, cards, pendingApplication, processed, source, loading, error, fetching: queue.isFetching, retry };
 }
