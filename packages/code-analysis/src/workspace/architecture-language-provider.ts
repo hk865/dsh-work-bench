@@ -13,6 +13,7 @@
  * its own. TS/JS is covered by the capture's one light scan (§11.2); C/C++ and
  * Python providers arrive with 8D; Rust and Go keep this interface only.
  */
+import { posix } from 'node:path';
 import { queryScriptPath } from './script-path.js';
 import type { LanguageCoverageV1 } from '../contracts/architecture-inspection.js';
 import type { ProjectSourceAccess } from './project-source-snapshot.js';
@@ -207,6 +208,106 @@ function selectCppDatabases(candidates: readonly string[]): { selected: string[]
 /** The L12 C/C++ claims, plus the includable-but-unclaimed text files the VFS accepts. */
 const cppIncludable = (path: string) => !basenameOf(path).includes('.');
 
+/** 剥离 C/C++ 行注释与块注释，避免把被注释掉的 `#include` 误判为真实依赖。 */
+function stripCppComments(content: string): string {
+  return content
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\r\n]*/g, '');
+}
+
+/**
+ * 轻量 C/C++ `#include` 静态回退解析：
+ * 当仓库缺少 `compile_commands.json`（如纯 Makefile 项目）或宿主缺少 libclang 时，
+ * 按同目录相对路径、仓库根、`include/` 约定目录及唯一后缀匹配解析仓内头文件依赖。
+ */
+function extractCppLightweightIncludes(
+  files: readonly { path: string; content: string }[],
+  knownPaths: readonly string[],
+  fallbackNote: string,
+): ExtractResult {
+  const knownSet = new Set(knownPaths);
+  const resolveTarget = (from: string, rawSpec: string): string | null => {
+    const spec = rawSpec.replace(/\\/g, '/').trim();
+    if (!spec || spec.startsWith('/')) return null;
+
+    const dir = posix.dirname(from);
+    const candidates: string[] = [];
+    if (dir && dir !== '.') {
+      candidates.push(posix.normalize(posix.join(dir, spec)));
+      // 逐级检查祖先目录下的 include/（兼容 monorepo 子包如 cpp/src -> cpp/include）
+      const segs = dir.split('/');
+      for (let i = segs.length - 1; i >= 1; i -= 1) {
+        candidates.push(posix.normalize(posix.join(...segs.slice(0, i), 'include', spec)));
+      }
+    }
+    candidates.push(
+      posix.normalize(spec),
+      posix.normalize(posix.join('include', spec)),
+      posix.normalize(posix.join('inc', spec)),
+      posix.normalize(posix.join('src', spec)),
+      posix.normalize(posix.join('headers', spec)),
+    );
+
+    for (const candidate of candidates) {
+      if (!candidate.startsWith('..') && knownSet.has(candidate)) {
+        return candidate;
+      }
+    }
+
+    // 仅当仓内有且仅有 1 个文件以 `/<spec>` 结尾时才按后缀兜底，避免歧义误连。
+    const suffix = `/${posix.normalize(spec)}`;
+    let uniqueMatch: string | null = null;
+    for (const path of knownSet) {
+      if (path.endsWith(suffix)) {
+        if (uniqueMatch !== null) return null;
+        uniqueMatch = path;
+      }
+    }
+    return uniqueMatch;
+  };
+
+  const edgeCounts = new Map<string, { from: string; to: string; count: number }>();
+  const unresolved: { from: string; specifier: string; reason: string | null }[] = [];
+  const includeRe = /^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)/gm;
+
+  for (const file of files) {
+    const cleaned = stripCppComments(file.content);
+    includeRe.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = includeRe.exec(cleaned)) !== null) {
+      const quoted = match[1];
+      const angled = match[2];
+      const spec = quoted ?? angled;
+      if (!spec) continue;
+      const target = resolveTarget(file.path, spec);
+      if (target) {
+        if (target === file.path) continue;
+        const key = `${file.path}\0${target}`;
+        const existing = edgeCounts.get(key);
+        if (existing) existing.count += 1;
+        else edgeCounts.set(key, { from: file.path, to: target, count: 1 });
+      } else if (quoted) {
+        unresolved.push({ from: file.path, specifier: spec, reason: '未在工作区内找到对应头文件' });
+      }
+    }
+  }
+
+  const edges = [...edgeCounts.values()].sort((a, b) =>
+    a.from === b.from ? a.to.localeCompare(b.to) : a.from.localeCompare(b.from),
+  );
+  return {
+    edges,
+    unresolved,
+    coverage: {
+      parsed: files.length,
+      edges: 'supported',
+      reason: null,
+      notes: [fallbackNote],
+      issues: [],
+    },
+  };
+}
+
 /**
  * The C/C++ provider over the capture's frozen `ProjectSourceAccess`: it selects the
  * compile databases and their hints here, then hands the selected databases, the
@@ -225,17 +326,17 @@ export function createCppLanguageProvider(options: {
       const paths = await readablePaths(source, signal);
       const claimed = paths.filter(claims);
       if (claimed.length === 0) return EMPTY_COVERAGE();
-      // 先解析 libclang 共享库：缺失时整个 C/C++ 语言诚实报不可用，绝不把空路径交给分析器。
-      const libraryPath = resolveLibclangPath(options.libraryPath);
-      if (libraryPath === undefined) return wholeLanguageFailure('libclang 共享库不可用（可通过 cppLibraryPath 或 DSH_WORKBENCH_LIBCLANG / LIBCLANG_PATH 配置）');
       const skippedByPath = new Map(skipped.map(entry => [entry.path, entry.reason]));
       const known = [...new Set([...paths, ...skipped.map(entry => entry.path), ...configOnly.keys()])].sort();
       const candidates = known.filter(path => basenameOf(path) === databaseName);
-      if (candidates.length === 0) {
-        const names = new Set([...paths, ...skipped.map(entry => entry.path)].map(basenameOf));
-        const colcon = '没有 compile_commands.json；可以用 colcon build --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON 生成';
-        const cmake = '没有 compile_commands.json；可以用 cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON 生成';
-        return wholeLanguageFailure(names.has('package.xml') ? colcon : names.has('CMakeLists.txt') ? cmake : '没有 compile_commands.json');
+      // 缺少 libclang 或 compile_commands.json 时降级为轻量 `#include` 静态扫描，保证纯 Makefile 仓库也能产出架构依赖边。
+      const libraryPath = resolveLibclangPath(options.libraryPath);
+      if (libraryPath === undefined || candidates.length === 0) {
+        const files = await readFiles(source, claimed);
+        const note = libraryPath === undefined
+          ? 'libclang 不可用，已降级为轻量 #include 静态扫描'
+          : '未找到 compile_commands.json，已降级为轻量 #include 静态扫描';
+        return extractCppLightweightIncludes(files, paths, note);
       }
       const selected = selectCppDatabases(candidates);
       if ('reason' in selected) return wholeLanguageFailure(selected.reason);

@@ -225,6 +225,56 @@ describe('CodeAnalysisService (TS + Python + C++ libclang + Git diff)', () => {
     );
   }, 20_000);
 
+  it('无 compile_commands.json 时通过轻量 #include 回退扫描提取 C/C++ 文件依赖边', async () => {
+    const makeRepo = await mkdtemp(join(tmpdir(), 'dsh-ca-cpp-fallback-'));
+    try {
+      await mkdir(join(makeRepo, 'include'), { recursive: true });
+      await mkdir(join(makeRepo, 'src'), { recursive: true });
+      await mkdir(join(makeRepo, 'bench'), { recursive: true });
+      await writeFile(join(makeRepo, 'include/mini.hpp'), '#pragma once\n#include <vector>\nint run();\n', 'utf8');
+      await writeFile(join(makeRepo, 'src/util.hpp'), '#pragma once\nint util();\n', 'utf8');
+      await writeFile(
+        join(makeRepo, 'src/mini.cpp'),
+        [
+          '// #include "ignored_comment.hpp"',
+          '/* #include "ignored_block.hpp" */',
+          '#include "mini.hpp"',
+          '#include "util.hpp"',
+          '#include <string>',
+          'int run() { return util(); }',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(makeRepo, 'bench/bench.cpp'),
+        '#include "mini.hpp"\nint main() { return run(); }\n',
+        'utf8',
+      );
+      const localService = new CodeAnalysisService();
+      try {
+        const graphRes = await localService.captureFileGraph(makeRepo);
+        expect(graphRes.status).toBe('ready');
+        if (graphRes.status !== 'ready') return;
+        const cppCov = graphRes.value.languages.find(l => l.language === 'cpp');
+        expect(cppCov?.edges).toBe('supported');
+        expect(cppCov?.notes.some(n => n.includes('轻量 #include'))).toBe(true);
+        expect(graphRes.value.edges).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ from: 'src/mini.cpp', to: 'include/mini.hpp', count: 1 }),
+            expect.objectContaining({ from: 'src/mini.cpp', to: 'src/util.hpp', count: 1 }),
+            expect.objectContaining({ from: 'bench/bench.cpp', to: 'include/mini.hpp', count: 1 }),
+          ]),
+        );
+        // 注释掉的 include 与系统标准库头文件不产生未解析噪声。
+        expect(graphRes.value.unresolved).toEqual([]);
+      } finally {
+        await localService.close();
+      }
+    } finally {
+      await rm(makeRepo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it('detects uncommitted diff line counts and duplicate declaration/literal candidates', async () => {
     await writeFile(
       join(repo, 'src/extra.ts'),

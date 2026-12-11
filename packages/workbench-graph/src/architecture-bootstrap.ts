@@ -284,10 +284,10 @@ export async function runBootstrapArchitecture(
         {
           id: bucket.id,
           name: bucket.id,
-          responsibility: `Bootstrapped module covering ${sortedPaths.join(', ')} (${bucket.files.size} source files)`,
+          responsibility: `自动引导模块：覆盖 ${sortedPaths.join(', ')}（${bucket.files.size} 个源码文件）`,
           paths: sortedPaths,
           interfaces: [],
-          dependsOn: sortedDeps.map(to => ({ to, reason: 'observed import dependency' })),
+          dependsOn: sortedDeps.map(to => ({ to, reason: '静态依赖观测' })),
         },
         writeOpts,
       );

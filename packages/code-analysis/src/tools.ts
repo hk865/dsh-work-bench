@@ -107,52 +107,52 @@ export function createCodeAnalysisTools(
   const codeSymbols: DshToolDefinition = {
     name: 'code_symbols',
     description:
-      'Fast persistent symbol index for TypeScript, Python, and C/C++ (symbols, definitions, references, imports, calls). Use this FIRST during exploration to locate functions, classes, structs, exports, or call sites in 1 call instead of multi-step bash grep/find/sed scans.',
+      '支持 TypeScript、Python、C/C++ 的快速持久化符号索引（符号、定义、引用、导入、调用）。探索阶段优先调用一次定位函数、类、结构体或调用点，替代多轮 bash grep/find/sed 盲扫。',
     parameters: {
       type: 'object',
       properties: {
         path: {
           type: 'string',
-          description: 'Optional workspace-relative file path (e.g. src/app.ts). Language is inferred if omitted.',
+          description: '可选工作区相对文件路径（如 src/app.ts），省略时自动推断语言。',
         },
         prefix: {
           type: 'string',
-          description: 'Optional workspace-relative directory prefix filter (e.g. src/core).',
+          description: '可选目录前缀过滤（如 src/core）。',
         },
         language: {
           type: 'string',
           enum: ['typescript', 'python', 'cpp'],
-          description: 'Optional explicit language override.',
+          description: '可选显式指定语言。',
         },
         query: {
           type: 'string',
-          description: 'Optional case-insensitive substring filter over symbol name, kind, or path.',
+          description: '可选不区分大小写的符号名、类型或路径子串过滤。',
         },
         operation: {
           type: 'string',
           enum: ['symbols', 'definitions', 'references', 'imports', 'calls'],
-          description: 'Semantic query kind (defaults to symbols).',
+          description: '语义查询类型（默认 symbols）。',
         },
         line: {
           type: 'integer',
           minimum: 1,
-          description: 'One-based line number (required for definitions/references).',
+          description: '1-based 行号（definitions/references 必填）。',
         },
         column: {
           type: 'integer',
           minimum: 1,
-          description: 'One-based UTF-16 column (required for definitions/references).',
+          description: '1-based UTF-16 列号（definitions/references 必填）。',
         },
         limit: {
           type: 'integer',
           minimum: 1,
           maximum: 200,
-          description: 'Maximum matched items to return (default 50, max 200).',
+          description: '最大返回条数（默认 50，上限 200）。',
         },
         offset: {
           type: 'integer',
           minimum: 0,
-          description: 'Optional pagination offset (defaults to 0).',
+          description: '可选分页偏移量（默认 0）。',
         },
       },
       additionalProperties: false,
@@ -198,21 +198,21 @@ export function createCodeAnalysisTools(
   const workspaceDiff: DshToolDefinition = {
     name: 'workspace_diff',
     description:
-      'Compact git diff summary against HEAD (or base_commit) with changed files and line counts. Use this before finishing edits or during review instead of verbose bash git status/diff loops.',
+      '相对 HEAD（或 base_commit）输出精简 Git 改动摘要、变更文件列表与行数统计。交卷前或审阅时优先调用，替代冗长 bash git status/diff 循环。',
     parameters: {
       type: 'object',
       properties: {
         base_commit: {
           type: 'string',
-          description: 'Optional git commit OID or ref (defaults to HEAD).',
+          description: '可选 Git commit OID 或引用（默认 HEAD）。',
         },
         prefix: {
           type: 'string',
-          description: 'Optional workspace-relative directory prefix to scope diff and duplicate scanning.',
+          description: '可选目录前缀，限定差异与重复扫描范围。',
         },
         include_duplicates: {
           type: 'boolean',
-          description: 'Whether to run duplicate declaration & literal candidate detection (defaults to false for speed; set true during reuse audit).',
+          description: '是否同时执行重复声明与字面量候选扫描（默认 false 以提速，复用审计时置 true）。',
         },
       },
       additionalProperties: false,

@@ -88,33 +88,33 @@ export function createWorkbenchGraphTools(
   const graphLook: DshToolDefinition = {
     name: 'graph_look',
     description:
-      'Inspect formal .workbench/ architecture, module docs/topology tree (module:<id>), flow trace (trace:<flowId>), note (<id>), or file owner/notes/symbols. Use at task start when .workbench/ exists to check module boundaries and contracts before editing.',
+      '查看 .workbench/ 正式架构图、模块文档与拓扑树（module:<id>）、业务流追踪（trace:<flowId>）、单条笔记（note:<id>）或文件归属/笔记/符号。当工作区存在 .workbench/ 时，开工前优先调用以核对模块边界与契约。',
     parameters: {
       type: 'object',
       properties: {
         target: {
           type: 'string',
-          description: 'Target to inspect: "architecture", "module:<id>", "note:<id>", "trace:<flowId>", or workspace-relative file path.',
+          description: '查看目标："architecture"、"module:<id>"、"note:<id>"、"trace:<flowId>" 或相对工作区的文件路径。',
         },
         depth: {
           type: 'integer',
           minimum: 1,
           maximum: 3,
-          description: 'Inspection depth (1 = metadata + notes/tree depth 1, 2 = include module symbols or tree depth 2).',
+          description: '查看深度（1 = 元信息与 1 层笔记/拓扑，2 = 含模块符号或 2 层拓扑）。',
         },
         view: {
           type: 'string',
           enum: ['doc', 'tree', 'trace'],
-          description: 'Optional view mode: "doc" (default), "tree" (neighbor topology), or "trace" (flow steps).',
+          description: '可选视图："doc"（默认文档）、"tree"（邻居拓扑）或 "trace"（流程步骤）。',
         },
         direction: {
           type: 'string',
           enum: ['downstream', 'upstream'],
-          description: 'Optional traversal direction for view="tree" (defaults to "downstream").',
+          description: 'view="tree" 时的遍历方向（默认 "downstream"）。',
         },
         cursor: {
           type: 'string',
-          description: 'Optional pagination cursor returned by a previous module doc page.',
+          description: '上一页模块文档返回的分页游标。',
         },
       },
       required: ['target'],
@@ -158,29 +158,29 @@ export function createWorkbenchGraphTools(
   const graphFind: DshToolDefinition = {
     name: 'graph_find',
     description:
-      'Fast indexed search over .workbench/ knowledge notes (CJK + English), modules, and decisions (respects supersedes). Use at task start when .workbench/ exists to check active contracts and past pitfalls before editing.',
+      '在 .workbench/ 知识笔记（支持中文与英文）、模块与决策中快速检索（自动识别 supersedes 替代链）。存在 .workbench/ 时开工前优先调用，核对现行契约与历史坑点。',
     parameters: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Search text (supports CJK and substring matches).',
+          description: '检索关键词（支持中文与子串匹配）。',
         },
         kind: {
           type: 'string',
           enum: ['module', 'file', 'note', 'all'],
-          description: 'Filter result kind (defaults to "all").',
+          description: '按类型过滤结果（默认 "all"）。',
         },
         limit: {
           type: 'integer',
           minimum: 1,
           maximum: 50,
-          description: 'Maximum results to return (default 20, max 50).',
+          description: '最大返回条数（默认 20，上限 50）。',
         },
         format: {
           type: 'string',
           enum: ['md', 'json'],
-          description: 'Output render format ("json" by default, or "md" for bounded Markdown cards).',
+          description: '输出格式（默认 "json"，可选 "md" 输出精简卡片）。',
         },
       },
       required: ['query'],
@@ -220,67 +220,67 @@ export function createWorkbenchGraphTools(
   const noteRecord: DshToolDefinition = {
     name: 'note_record',
     description:
-      'Record or update a concise structured note under .workbench/notes/ (supports in-place note_id edits, supersedes chains, extra_anchors, and basis_paths). Use at task closure when .workbench/ exists and a contract changed or a non-obvious pitfall was verified.',
+      '在 .workbench/notes/ 下新建或原地修订结构化中文笔记（支持 note_id 原地更新、supersedes 替代链、extra_anchors 与 basis_paths）。当契约变化或验证出非显而易见坑点时在收尾记录。',
     parameters: {
       type: 'object',
       properties: {
         note_id: {
           type: 'string',
-          description: 'Optional existing noteId for in-place revision/update without duplicating files.',
+          description: '可选既有 noteId，传入后原地修订不产生重复文件。',
         },
         anchor: {
           type: 'string',
-          description: 'Primary anchor: "module:<id>", "interface:<moduleId>/<interfaceId>", or "file:<relPath>".',
+          description: '主锚点："module:<id>"、"interface:<moduleId>/<interfaceId>" 或 "file:<relPath>"。',
         },
         extra_anchors: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional extra anchors to chain dynamic flow/link hops across modules/interfaces/files.',
+          description: '可选附加锚点，用于串联跨模块语义联系（link）或流程（flow）。',
         },
         kind: {
           type: 'string',
           enum: [...NOTE_KINDS],
-          description: 'Note classification. Defaults to "decision" for Secretary and "understanding" for other roles when creating a note.',
+          description: '笔记分类（秘书默认 "decision"，其余角色默认 "understanding"）。',
         },
         topic: {
           type: 'string',
-          description: 'Short note title/topic.',
+          description: '简短笔记标题（默认使用中文）。',
         },
         conclusion: {
           type: 'string',
-          description: 'One-sentence conclusion.',
+          description: '一句话核心结论（默认使用中文）。',
         },
         body: {
           type: 'string',
-          description: 'Markdown note body.',
+          description: 'Markdown 正文（默认使用中文，写动机、边界与坑点，不逐行复述源码）。',
         },
         basis_paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional relative source or existing repo doc paths (e.g. docs/PRD.md) supporting this note.',
+          description: '可选支撑该笔记的相对源码或文档路径（如 src/mini_vcs.cpp）。',
         },
         trust_state: {
           type: 'string',
           enum: ['observed', 'verified'],
-          description: 'Optional trust label: defaults to "observed". Omit or pass "observed" in normal/worker sessions (only Scribe or Human roles may set "verified").',
+          description: '可信度标签：默认 "observed"（仅书记或人工角色可写入 "verified"）。',
         },
         updated_by: {
           type: 'string',
-          description: 'Optional role or agent identifier recording this update.',
+          description: '可选记录者角色或 Agent 标识。',
         },
         supersedes: {
           type: 'string',
-          description: 'Optional previous ADR noteId superseded by this decision.',
+          description: '可选被本条新决策替代的旧笔记 noteId。',
         },
         doc_order: {
           type: 'integer',
           minimum: 0,
-          description: 'Optional non-negative ordering index for module doc view.',
+          description: '可选模块文档排序索引（非负整数）。',
         },
         basis_policy: {
           type: 'string',
           enum: ['content', 'export-contract'],
-          description: 'Optional drift check policy ("content" by default; "export-contract" checks exported signatures).',
+          description: '可选漂移校验策略（默认 "content"，"export-contract" 仅校验导出签名）。',
         },
         steps: {
           type: 'array',
@@ -293,12 +293,12 @@ export function createWorkbenchGraphTools(
             required: ['via'],
             additionalProperties: false,
           },
-          description: 'Optional ordered edge steps when kind="flow".',
+          description: 'kind="flow" 时可选的有序流程步骤。',
         },
         expected_write_rev: {
           type: 'integer',
           minimum: 1,
-          description: 'Optional SQLite write_rev CAS check when revising an existing note.',
+          description: '修订既有笔记时可选的 SQLite write_rev 乐观锁版本号。',
         },
       },
       required: ['anchor', 'topic', 'conclusion', 'body'],

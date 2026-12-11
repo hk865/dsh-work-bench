@@ -261,7 +261,7 @@ describe('WorkbenchGraphService (SQLite :memory: + FTS5 + gitBlobId + formal dif
     expect(loaded.status).toBe('ready');
     expect(loaded.modules.map(m => m.id)).toEqual(['alpha', 'root', 'src-api', 'src-core']);
     expect(loaded.modules.find(m => m.id === 'src-api')?.dependsOn).toEqual([
-      { to: 'src-core', reason: 'observed import dependency' },
+      { to: 'src-core', reason: '静态依赖观测' },
     ]);
 
     const diffAfter = await graph.compareArchitecture(repo, { persistSnapshot: false });
