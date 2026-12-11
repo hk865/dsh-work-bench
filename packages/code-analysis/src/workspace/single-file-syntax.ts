@@ -37,8 +37,6 @@ export type SyntaxTreeV1 = { readonly path: string; readonly sourceFile: ts.Sour
   navigationItems(): NavItemV1[] };
 export type NameUseV1 = 'free' | 'other';
 
-type SyntacticService = ts.LanguageService & { getNonBoundSourceFile(fileName: string): ts.SourceFile };
-
 const SYNTACTIC_OPTIONS: ts.CompilerOptions = Object.freeze({ noResolve: true, noLib: true, target: ts.ScriptTarget.ESNext, allowJs: true });
 
 /** Parse one file's text once; the navigation tree comes from the same service without another parse. */
@@ -54,7 +52,9 @@ export function syntaxTreeOf(path: string, text: string): SyntaxTreeV1 {
     fileExists: name => name === path,
     readFile: name => name === path ? text : undefined,
   };
-  const service = ts.createLanguageService(host, undefined, ts.LanguageServiceMode.Syntactic) as SyntacticService;
+  const service = ts.createLanguageService(host, undefined, ts.LanguageServiceMode.Syntactic) as ts.LanguageService & {
+    getNonBoundSourceFile(fileName: string): ts.SourceFile;
+  };
   const sourceFile = service.getNonBoundSourceFile(path);
   let items: NavItemV1[] | undefined;
   return {

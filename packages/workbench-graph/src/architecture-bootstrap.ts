@@ -1,118 +1,31 @@
 /** `@dsh-workbench/workbench-graph` 架构图冷启动生成与多层级细化探索。 */
 
-import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { join, posix, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import {
-  CodeAnalysisService,
-  PathBoundary,
-  gitBlobId,
-  type FreshnessMode,
-  type ProjectFileGraphV1,
-  type SymbolQueryResult,
-} from '@dsh-workbench/code-analysis';
-import {
-  captureWorkspaceAnchor,
-  parseStoredAnchor,
-  reconcileCaptureWindowAnchor,
-  unknownAnchor,
-  type SnapshotAnchors,
-  type WorkspaceAnchor,
-} from './anchor.js';
-import {
-  createWorkbenchContextProvider,
-  type ContextProjectionBackend,
-  type KnowledgeMemorySource,
-  type NoteDigestProjectionRow,
-  type RoleContextBinding,
-  type RoleContextProvider,
-  type StaleKnowledgeProjectionRow,
-} from './context-projection.js';
-import { probeGitStatusV2 } from './git-probe.js';
-import {
-  ReconcileScheduler,
-  type KnowledgeProbeFn,
-} from './reconcile-scheduler.js';
-import {
-  ARCHITECTURE_FILE_PATH,
-  KNOWLEDGE_DIRECTORY,
-  MODULES_DIRECTORY,
-  NOTES_DIRECTORY,
-  buildAdoptedArchitecture,
-  decodeArchitectureFile,
-  decodeModuleFile,
-  decodeNoteFile,
   detectModuleCycles,
-  encodeArchitectureFile,
-  encodeModuleFile,
-  encodeNoteFile,
-  formatAnchorString,
   isSafeCatalogPath,
-  isSafeNoteIdSegment,
-  moduleIdFromFilePath,
-  noteRefFromFilePath,
-  parseAnchorString,
-  withinLocalKnowledgeDirectory,
-  type AdoptedArchitectureV1,
   type ArchitectureFileV1,
-  type KnowledgeConflictV1,
   type ModuleFileV1,
   type ModuleInterfaceV1,
-  type NoteAnchorV1,
-  type NoteFileV1,
-  type NoteKindV1,
-  type NoteTrustState,
 } from './codec.js';
-import {
-  classifyFragmentedModule,
-  evaluateKnowledgeDrift,
-  type BasisAccessErrorIssue,
-  type BrokenAnchorIssue,
-  type ChangedBasisIssue,
-  type DecodeErrorIssue,
-  type FlowCoverageSummary,
-  type FragmentedModuleIssue,
-  type KnowledgeDriftReport,
-  type KnowledgeLintOptions,
-  type MissingBasisIssue,
-  type OversizedNoteIssue,
-  type UnbaselinedBasisIssue,
-} from './doc-linter.js';
-import {
-  compareFormalObservedGraphs,
-  pathOwnershipOf,
-  summarizeFormalDiff,
-  type FormalDiffSummary,
-  type FormalObservedFindingV1,
-} from './formal-diff.js';
-import type { WorkbenchSqlStore } from './schema.js';
-
-import * as helpers from './note-helpers.js';
 import {
   captureWorkspaceSnapshotWindow,
   persistObservedFileGraphSnapshot,
 } from './knowledge-store-ops.js';
 import {
-  BASIS_PENDING_REASONS, CURRENT_CODEC_REV, KNOWLEDGE_DENIED_PREFIXES, MAX_KNOWLEDGE_FILE_BYTES, MAX_OUTPUT_BYTES, VERIFY_REASON_PRIORITY,
-  type ArchiveNoteResult, type BootstrapArchitectureOptions, type BootstrapArchitectureResult, type CompareArchitectureResult,
-  type DeepenArchitectureOptions, type DeepenArchitectureResult, type ExistingKnowledgeRow, type GraphFindHit, type GraphFindResult,
-  type GraphLookResult, type GraphServiceHost, type IndexedNoteSummary, type KnowledgeFileRow, type KnowledgeScanCoverage,
-  type KnowledgeScanResult, type LoadedArchitectureCatalog, type PendingVerifyReason, type ReconcileReport, type ReconcileTrigger,
-  type RecordNoteInput, type RecordNoteResult, type ScannedKnowledgeFile, type SemanticFlowRecord, type SemanticFlowStepRecord,
-  type SemanticLinkCheckResult, type SemanticLinkEndpointInfo, type SemanticLinkRecord, type SemanticVerificationState,
-  type VerifyNoteResult, type VerifyReason, type VerifyState,
+  compareAscii,
+  moduleGroupingForPath,
+  repoKeyFor,
+  validateSafeRelativeSegment,
+} from './note-helpers.js';
+import type {
+  BootstrapArchitectureOptions,
+  BootstrapArchitectureResult,
+  DeepenArchitectureOptions,
+  DeepenArchitectureResult,
+  GraphServiceHost,
 } from './service-types.js';
-
-const execFileAsync = promisify(execFile);
-const {
-  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, extractTextSnippet,
-  extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
-  matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
-  repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
-  validateSafeRelativeSegment, writeFileAtomicUnderRoot,
-} = helpers;
 
 
   /**

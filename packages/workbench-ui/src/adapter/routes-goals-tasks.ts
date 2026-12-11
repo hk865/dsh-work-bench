@@ -1,54 +1,33 @@
 /**
  * `@dsh-workbench/workbench-ui` Goals / Tasks / Graph 路由处理器。
  */
-import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import type { GateRunRecord } from '@dsh-workbench/quality-gate';
 import type { EpicRecord } from '@dsh-workbench/roles-epic';
-import type { LoadedArchitectureCatalog } from '@dsh-workbench/workbench-graph';
-import type { NoticeCategoryV1, NoticePositionV1 } from '../contracts/goal-decisions.js';
 import type { CoreScope } from '../contracts/host-http.js';
-import type { QueryJobRef } from '../contracts/query-job.js';
-import { ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../contracts/role-line-duties.js';
-import { RUN_STEPS_PAGE_LIMIT, type RunStepsSummaryV1 } from '../contracts/run-steps.js';
 import {
-  projectCatalogToAdopted,
-  projectFileGraphToObserved,
-  buildArchitectureFindResult,
-  buildArchitectureWorkScope,
   buildOverlayConflictCards,
   collectAggregatedOverlayCollisions,
-  projectSemanticLinkVerification,
-  projectSemanticLinkToDto,
-  projectSemanticFlowToDto,
 } from './project-architecture.js';
-import { projectActivityForEpic } from './project-activity.js';
-import { projectDecisionQueue } from './project-decisions.js';
-import { projectEpicToGoalDisplay, projectEpicToGoalRow, projectEpicToTaskGraph, projectWorkLinesList } from './project-tasks.js';
+import {
+  projectEpicToGoalDisplay,
+  projectEpicToGoalRow,
+  projectEpicToTaskGraph,
+} from './project-tasks.js';
 import type { AdapterRouteContext } from './route-context.js';
 import {
   asRec,
   asStr,
   cursorFromIso,
   dutyForRoleName,
-  dutyTitleCn,
-  gateFeedbackText,
   makeGoalRef,
   mapNodeStatusToPhase,
   okCommitted,
   okReady,
   presetSessionId,
   reject,
-  sha256Hex,
   type AdapterResponse,
-  type UiCommandRun,
-  type UiRequestRound,
-  type UiRequestThread,
-  type UiRuleRecord,
   type WorkspaceRegistration,
 } from './shared.js';
-import { collectGitUncommitted, collectKnowledgeGitStatus, listWorkspaceFilesSafe, readWorkspaceFileSafe, saveWorkspaceFileSafe } from './workspace-io.js';
 
 export async function handleGoalsTasksRoute(
   ctx: AdapterRouteContext,

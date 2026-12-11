@@ -65,7 +65,6 @@ import {
 import {
   createAdvisorEpicTools,
   type AdvisorToolDefinition,
-  type AdvisorToolRunContext,
 } from './tools.js';
 
 export const name = 'dsh-workbench-roles-epic';
@@ -185,11 +184,44 @@ interface AgentLikeForRoles {
   };
 }
 
-interface AgentCreatedPayload {
-  agent?: AgentLikeForRoles;
+export const MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288;
+
+/** 判定工作区是否已存在正式 `.workbench/` 架构或知识笔记（忽略纯运行态 `.workbench/local/`）。 */
+function hasWorkbenchKnowledgeBase(workspaceRoot: string | null | undefined): boolean {
+  if (!workspaceRoot) return false;
+  return (
+    existsSync(join(workspaceRoot, '.workbench', 'architecture.json'))
+    || existsSync(join(workspaceRoot, '.workbench', 'architecture.md'))
+    || existsSync(join(workspaceRoot, '.workbench', 'notes'))
+  );
 }
 
-export const MAX_ROLE_CONTEXT_TOTAL_BYTES = 12288;
+/** 面向已启用 `.workbench/` 知识库工作区的默认阶段工具指引（静态、`interpolate: false`，不禁用 `bash`）。 */
+const WORKBENCH_FULL_TOOL_GUIDE = [
+  '# Workbench Precision Workflow',
+  'Stay fast, direct, and minimal (keep `bash` for builds, tests, and targeted scripts):',
+  '1. **Locate**: Start with `graph_look("architecture")` or `graph_find` (instead of `cat .workbench/*.json` via `bash`) and `code_symbols` (`query`/`prefix`/`path`) to locate TS, Python, or C/C++ declarations in one shot instead of repeated `bash` `grep`/`find`/`sed` scans.',
+  '2. **Edit & Test**: Read only targeted lines, batch independent reads, apply edits directly, and run focused build/test commands via `bash`.',
+  '3. **Review & Close**: After tests pass, call `workspace_diff` once to confirm exact changes (instead of `bash` `git status`/`git diff`). Record one brief `note_record` only if a contract changed or a non-obvious pitfall was verified (omit `trust_state` so it defaults to `"observed"`, and pass `supersedes` when replacing an older rule).',
+  '4. **Precision**: Do not load extra role skills unless needed; keep reasoning brief and stop as soon as verification passes.',
+].join('\n');
+
+/** 面向无 `.workbench/` 知识库的普通代码仓阶段工具指引（静态、`interpolate: false`，不禁用 `bash`，不诱导空探 `.workbench/`）。 */
+const CODE_ONLY_TOOL_GUIDE = [
+  '# Code Precision Workflow',
+  'Stay fast, direct, and minimal (keep `bash` for builds, tests, and targeted scripts):',
+  '1. **Locate**: Call `code_symbols` (`query`/`prefix`/`path`) to locate TypeScript, Python, or C/C++ declarations directly instead of repeated `bash` `grep`/`find`/`sed` scans. This repository has no `.workbench/` knowledge base—do not probe `.workbench/`, call `graph_find`/`graph_look`/`note_record`, or load Workbench role skills.',
+  '2. **Edit & Test**: Read only targeted lines around matched symbols, batch independent reads, apply edits directly, and run focused build/test commands via `bash`.',
+  '3. **Review**: After tests pass, call `workspace_diff` once to verify exact changed files and line counts (instead of verbose `bash` `git status`/`git diff`).',
+  '4. **Precision**: Keep reasoning short and concrete; stop exploring once the target code and tests pass.',
+].join('\n');
+
+const WORKBENCH_SHADOW_TOOL_GUIDE = [
+  '# Shadow Workbench Workflow',
+  'Shadow Workbench knowledge is enabled outside this repository. Knowledge writes leave its Git status unchanged.',
+  'Use `code_symbols` to locate declarations and `graph_find` or `graph_look` to consult architecture and notes.',
+  'Keep `bash` for builds and tests. Review changes with `workspace_diff`. Use `note_record` for a changed contract or a verified pitfall.',
+].join('\n');
 
 const SHARED_CONTRACTS_SLICE = 'shared_contracts' as unknown as ContextSliceKind;
 
@@ -557,55 +589,36 @@ export function apply(ctx: Context, config: RolesEpicConfig = {}): void {
     }
   };
 
-/** 判定工作区是否已存在正式 `.workbench/` 架构或知识笔记（忽略纯运行态 `.workbench/local/`）。 */
-function hasWorkbenchKnowledgeBase(workspaceRoot: string | null | undefined): boolean {
-  if (!workspaceRoot) return false;
-  return (
-    existsSync(join(workspaceRoot, '.workbench', 'architecture.json'))
-    || existsSync(join(workspaceRoot, '.workbench', 'architecture.md'))
-    || existsSync(join(workspaceRoot, '.workbench', 'notes'))
-  );
-}
+  const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, preferFull = false): string => {
+    if (workspaceRoot) {
+      const graph = ctxLike.get?.('workbenchGraph') as {
+        getKnowledgeStorageStatus?: (root: string) => { effectiveMode: 'off' | 'shadow' | 'repo' };
+      } | undefined;
+      const mode = graph?.getKnowledgeStorageStatus?.(workspaceRoot)?.effectiveMode;
+      if (mode === 'off') return CODE_ONLY_TOOL_GUIDE;
+      if (mode === 'shadow') return WORKBENCH_SHADOW_TOOL_GUIDE;
+      if (mode === 'repo') return WORKBENCH_FULL_TOOL_GUIDE;
+    }
+    return preferFull || hasWorkbenchKnowledgeBase(workspaceRoot) ? WORKBENCH_FULL_TOOL_GUIDE : CODE_ONLY_TOOL_GUIDE;
+  };
 
-/** 面向已启用 `.workbench/` 知识库工作区的默认阶段工具指引（静态、`interpolate: false`，不禁用 `bash`）。 */
-const WORKBENCH_FULL_TOOL_GUIDE = [
-  '# Workbench Precision Workflow',
-  'Stay fast, direct, and minimal (keep `bash` for builds, tests, and targeted scripts):',
-  '1. **Locate**: Start with `graph_look("architecture")` or `graph_find` (instead of `cat .workbench/*.json` via `bash`) and `code_symbols` (`query`/`prefix`/`path`) to locate TS, Python, or C/C++ declarations in one shot instead of repeated `bash` `grep`/`find`/`sed` scans.',
-  '2. **Edit & Test**: Read only targeted lines, batch independent reads, apply edits directly, and run focused build/test commands via `bash`.',
-  '3. **Review & Close**: After tests pass, call `workspace_diff` once to confirm exact changes (instead of `bash` `git status`/`git diff`). Record one brief `note_record` only if a contract changed or a non-obvious pitfall was verified (omit `trust_state` so it defaults to `"observed"`, and pass `supersedes` when replacing an older rule).',
-  '4. **Precision**: Do not load extra role skills unless needed; keep reasoning brief and stop as soon as verification passes.',
-].join('\n');
-
-/** 面向无 `.workbench/` 知识库的普通代码仓阶段工具指引（静态、`interpolate: false`，不禁用 `bash`，不诱导空探 `.workbench/`）。 */
-const CODE_ONLY_TOOL_GUIDE = [
-  '# Code Precision Workflow',
-  'Stay fast, direct, and minimal (keep `bash` for builds, tests, and targeted scripts):',
-  '1. **Locate**: Call `code_symbols` (`query`/`prefix`/`path`) to locate TypeScript, Python, or C/C++ declarations directly instead of repeated `bash` `grep`/`find`/`sed` scans. This repository has no `.workbench/` knowledge base—do not probe `.workbench/`, call `graph_find`/`graph_look`/`note_record`, or load Workbench role skills.',
-  '2. **Edit & Test**: Read only targeted lines around matched symbols, batch independent reads, apply edits directly, and run focused build/test commands via `bash`.',
-  '3. **Review**: After tests pass, call `workspace_diff` once to verify exact changed files and line counts (instead of verbose `bash` `git status`/`git diff`).',
-  '4. **Precision**: Keep reasoning short and concrete; stop exploring once the target code and tests pass.',
-].join('\n');
-
-const WORKBENCH_SHADOW_TOOL_GUIDE = [
-  '# Shadow Workbench Workflow',
-  'Shadow Workbench knowledge is enabled outside this repository. Knowledge writes leave its Git status unchanged.',
-  'Use `code_symbols` to locate declarations and `graph_find` or `graph_look` to consult architecture and notes.',
-  'Keep `bash` for builds and tests. Review changes with `workspace_diff`. Use `note_record` for a changed contract or a verified pitfall.',
-].join('\n');
-
-const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, preferFull = false): string => {
-  if (workspaceRoot) {
-    const graph = ctxLike.get?.('workbenchGraph') as {
-      getKnowledgeStorageStatus?: (root: string) => { effectiveMode: 'off' | 'shadow' | 'repo' };
-    } | undefined;
-    const mode = graph?.getKnowledgeStorageStatus?.(workspaceRoot)?.effectiveMode;
-    if (mode === 'off') return CODE_ONLY_TOOL_GUIDE;
-    if (mode === 'shadow') return WORKBENCH_SHADOW_TOOL_GUIDE;
-    if (mode === 'repo') return WORKBENCH_FULL_TOOL_GUIDE;
-  }
-  return preferFull || hasWorkbenchKnowledgeBase(workspaceRoot) ? WORKBENCH_FULL_TOOL_GUIDE : CODE_ONLY_TOOL_GUIDE;
-};
+  const registerAdvisorTools = (agent: AgentLikeForRoles): void => {
+    if (typeof agent.ctx?.tools?.register !== 'function') return;
+    const advisorTools = createAdvisorEpicTools(
+      epicService,
+      exec =>
+        resolveStrictAgentWorkspaceRoot(ctxLike, (exec.agent ?? agent) as AgentLikeForRoles)
+        ?? config.defaultWorkspaceRoot
+        ?? process.cwd(),
+      { ctx: ctxLike },
+    );
+    for (const tool of advisorTools) {
+      const disposeTool = agent.ctx.tools.register(tool);
+      if (typeof disposeTool === 'function') {
+        syncDisposers.push(disposeTool);
+      }
+    }
+  };
 
   const attachRoleToAgent = (agent: AgentLikeForRoles | undefined): void => {
     if (disposed || !agent || !agent.ctx || attachedAgents.has(agent)) return;
@@ -614,21 +627,8 @@ const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, prefer
     if (preset) {
       attachedAgents.add(agent);
       // 仅对 Advisor 注册 `epic_plan` 聚合工具，先注册工具再应用 allowTools 白名单。
-      if (preset.roleKind === 'advisor' && typeof agent.ctx.tools?.register === 'function') {
-        const advisorTools = createAdvisorEpicTools(
-          epicService,
-          (exec: AdvisorToolRunContext) =>
-            resolveStrictAgentWorkspaceRoot(ctxLike, (exec.agent ?? agent) as AgentLikeForRoles)
-            ?? config.defaultWorkspaceRoot
-            ?? process.cwd(),
-          { ctx: ctxLike },
-        );
-        for (const tool of advisorTools) {
-          const disposeTool = agent.ctx.tools.register(tool);
-          if (typeof disposeTool === 'function') {
-            syncDisposers.push(disposeTool);
-          }
-        }
+      if (preset.roleKind === 'advisor') {
+        registerAdvisorTools(agent);
       }
       agent.ctx.tools?.restrict?.({ allow: [...preset.allowTools] });
       agent.ctx.systemPrompt?.section?.({
@@ -741,21 +741,8 @@ const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, prefer
                 : null;
       if (idRole) {
         attachedAgents.add(agent);
-        if (idRole === 'advisor' && typeof agent.ctx.tools?.register === 'function') {
-          const advisorTools = createAdvisorEpicTools(
-            epicService,
-            (exec: AdvisorToolRunContext) =>
-              resolveStrictAgentWorkspaceRoot(ctxLike, (exec.agent ?? agent) as AgentLikeForRoles)
-              ?? config.defaultWorkspaceRoot
-              ?? process.cwd(),
-            { ctx: ctxLike },
-          );
-          for (const tool of advisorTools) {
-            const disposeTool = agent.ctx.tools.register(tool);
-            if (typeof disposeTool === 'function') {
-              syncDisposers.push(disposeTool);
-            }
-          }
+        if (idRole === 'advisor') {
+          registerAdvisorTools(agent);
         }
         const rolePreset = WORKBENCH_ROLE_PRESETS.find(p => p.roleKind === idRole);
         if (rolePreset) {
@@ -817,7 +804,7 @@ const selectDefaultToolGuide = (workspaceRoot: string | null | undefined, prefer
   }
 
   const offCreated = (
-    ctx as unknown as { on(event: string, listener: (payload: AgentCreatedPayload) => void): () => void }
+    ctx as unknown as { on(event: string, listener: (payload: { agent?: AgentLikeForRoles }) => void): () => void }
   ).on('agent/created', payload => {
     attachRoleToAgent(payload?.agent);
   });

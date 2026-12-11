@@ -113,10 +113,6 @@ export class UnknownCallReviewStore {
     }
   }
 
-  private persist(record: UnknownCallReviewRecord): void {
-    this.syncRecord(record);
-  }
-
   private loadFromDisk(workspaceRoot?: string): void {
     if (!workspaceRoot) return;
     const canonicalRoot = resolve(workspaceRoot);
@@ -160,7 +156,7 @@ export class UnknownCallReviewStore {
       updatedAt: now,
       resolvedAt: null,
     };
-    this.persist(next);
+    this.syncRecord(next);
     return next;
   }
 
@@ -218,7 +214,7 @@ export class UnknownCallReviewStore {
       updatedAt: now,
       resolvedAt: null,
     };
-    this.persist(next);
+    this.syncRecord(next);
     return next;
   }
 
@@ -236,7 +232,7 @@ export class UnknownCallReviewStore {
     if (next.decision === undefined) {
       delete next.decision;
     }
-    this.persist(next);
+    this.syncRecord(next);
     return next;
   }
 
@@ -256,7 +252,7 @@ export class UnknownCallReviewStore {
       updatedAt: now,
       resolvedAt: now,
     };
-    this.persist(next);
+    this.syncRecord(next);
     return next;
   }
 

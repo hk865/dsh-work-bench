@@ -19,12 +19,10 @@ export const DERIVED_INDEX_SCHEMA_VERSION = 2;
 const CODEC_ZSTD = 0x5a; // 'Z'
 const CODEC_GZIP = 0x67; // 'g'
 
-type ZstdFns = {
+const zlibExt = zlib as typeof zlib & {
   zstdCompressSync?: (buf: Buffer) => Buffer;
   zstdDecompressSync?: (buf: Uint8Array) => Buffer;
 };
-
-const zlibExt = zlib as typeof zlib & ZstdFns;
 
 /** 压缩派生索引载荷（优先 Node 24 原生 Zstd，旧版回退 Gzip，1 字节头标识编解码器）。 */
 export function compressDerivedPayload(text: string): Uint8Array {

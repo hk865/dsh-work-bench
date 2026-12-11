@@ -4,11 +4,9 @@
 import { existsSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import type { CoreCallContext } from './contracts/core/call-context.js';
-import { messageOf } from './contracts/error-message.js';
 import { withinKnowledgeDirectory } from './contracts/knowledge.js';
 import { extractCppSymbolsFast, type PersistentSymbolLanguage } from './symbol-index.js';
 import type { CompactSymbolHit } from './workspace/code-index-store.js';
-import { readContinuationCurrentFile } from './workspace/continuation-diff-reads.js';
 import type { SourcePage, SourceProvider, SourceQuery, WorkspaceResult } from './workspace/ports.js';
 import { DEFAULT_WORKSPACE_LIMITS } from './workspace/workspace-tools.js';
 import {

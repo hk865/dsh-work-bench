@@ -1,73 +1,11 @@
 /** `@dsh-workbench/workbench-graph` 确定性文档体检与陈旧摘要输出。 */
 
-import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { lstat, mkdir, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { join, posix, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
-import {
-  CodeAnalysisService,
-  PathBoundary,
-  diffSymbolSignatureMaps,
-  gitBlobId,
-  type FileSymbolSignatureMapResult,
-  type FreshnessMode,
-  type ProjectFileGraphV1,
-  type SymbolQueryResult,
-} from '@dsh-workbench/code-analysis';
-import {
-  captureWorkspaceAnchor,
-  parseStoredAnchor,
-  reconcileCaptureWindowAnchor,
-  unknownAnchor,
-  type SnapshotAnchors,
-  type WorkspaceAnchor,
-} from './anchor.js';
-import {
-  createWorkbenchContextProvider,
-  type ContextProjectionBackend,
-  type KnowledgeMemorySource,
-  type NoteDigestProjectionRow,
-  type RoleContextBinding,
-  type RoleContextProvider,
-  type StaleKnowledgeProjectionRow,
-} from './context-projection.js';
-import { probeGitStatusV2 } from './git-probe.js';
-import {
-  ReconcileScheduler,
-  type KnowledgeProbeFn,
-} from './reconcile-scheduler.js';
-import {
-  ARCHITECTURE_FILE_PATH,
-  KNOWLEDGE_DIRECTORY,
-  MODULES_DIRECTORY,
-  NOTES_DIRECTORY,
-  buildAdoptedArchitecture,
-  decodeArchitectureFile,
-  decodeModuleFile,
-  decodeNoteFile,
-  detectModuleCycles,
-  encodeArchitectureFile,
-  encodeModuleFile,
-  encodeNoteFile,
-  formatAnchorString,
-  isSafeCatalogPath,
-  isSafeNoteIdSegment,
-  moduleIdFromFilePath,
-  noteRefFromFilePath,
-  parseAnchorString,
-  withinLocalKnowledgeDirectory,
-  type AdoptedArchitectureV1,
-  type ArchitectureFileV1,
-  type KnowledgeConflictV1,
-  type ModuleFileV1,
-  type ModuleInterfaceV1,
-  type NoteAnchorV1,
-  type NoteFileV1,
-  type NoteKindV1,
-  type NoteTrustState,
-} from './codec.js';
+import { lstat, realpath } from 'node:fs/promises';
+import { posix, resolve } from 'node:path';
+import { diffSymbolSignatureMaps, type FileSymbolSignatureMapResult } from '@dsh-workbench/code-analysis';
+import { captureWorkspaceAnchor } from './anchor.js';
+import { formatAnchorString, isSafeCatalogPath, parseAnchorString, type NoteAnchorV1 } from './codec.js';
 import {
   classifyFragmentedModule,
   evaluateKnowledgeDrift,
@@ -84,41 +22,28 @@ import {
   type SupersedesIssue,
   type UnbaselinedBasisIssue,
 } from './doc-linter.js';
+import { pathOwnershipOf } from './formal-diff.js';
 import {
   captureWorkspaceSnapshotWindow,
   computeCompleteSourcePaths,
   persistObservedFileGraphSnapshot,
 } from './knowledge-store-ops.js';
-import { analyzeSupersedesIssues } from './topology-views.js';
 import {
-  compareFormalObservedGraphs,
-  pathOwnershipOf,
-  summarizeFormalDiff,
-  type FormalDiffSummary,
-  type FormalObservedFindingV1,
-} from './formal-diff.js';
-import type { WorkbenchSqlStore } from './schema.js';
-
-import * as helpers from './note-helpers.js';
+  computeBasisHashes,
+  hasDecodeError,
+  moduleGroupingForPath,
+  parseMetaJson,
+  repoKeyFor,
+  resolveContainment,
+  resolveFormalEdgeForAnchor,
+} from './note-helpers.js';
 import {
-  BASIS_PENDING_REASONS, CURRENT_CODEC_REV, KNOWLEDGE_DENIED_PREFIXES, MAX_KNOWLEDGE_FILE_BYTES, MAX_OUTPUT_BYTES, VERIFY_REASON_PRIORITY,
-  type ArchiveNoteResult, type BootstrapArchitectureOptions, type BootstrapArchitectureResult, type CompareArchitectureResult,
-  type DeepenArchitectureOptions, type DeepenArchitectureResult, type ExistingKnowledgeRow, type GraphFindHit, type GraphFindResult,
-  type GraphLookResult, type GraphServiceHost, type IndexedNoteSummary, type KnowledgeFileRow, type KnowledgeScanCoverage,
-  type KnowledgeScanResult, type LoadedArchitectureCatalog, type PendingVerifyReason, type ReconcileReport, type ReconcileTrigger,
-  type RecordNoteInput, type RecordNoteResult, type ScannedKnowledgeFile, type SemanticFlowRecord, type SemanticFlowStepRecord,
-  type SemanticLinkCheckResult, type SemanticLinkEndpointInfo, type SemanticLinkRecord, type SemanticVerificationState,
-  type VerifyNoteResult, type VerifyReason, type VerifyState,
+  KNOWLEDGE_DENIED_PREFIXES,
+  type GraphServiceHost,
+  type IndexedNoteSummary,
+  type VerifyReason,
 } from './service-types.js';
-
-const execFileAsync = promisify(execFile);
-const {
-  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, extractTextSnippet,
-  extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError, isPathDeletable,
-  matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState, readGitHeadOid,
-  repoKeyFor, resolveContainment, resolveFormalEdgeForAnchor, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown, truncateUtf8,
-  validateSafeRelativeSegment, writeFileAtomicUnderRoot,
-} = helpers;
+import { analyzeSupersedesIssues } from './topology-views.js';
 
 
   /**

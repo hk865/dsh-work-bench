@@ -5,7 +5,6 @@ import type { ArchitectureSourceMapping, ArchitectureSourceSnapshotV1 } from '..
 import type { UncommittedFilesV1 } from '../contracts/workspace-files.js';
 import type { ProjectFileGraphV1 } from './architecture-language-provider.js';
 import { isSafeSourceRelativePath as safeRelative } from './path-validation.js';
-import type { LineRange } from './single-file-syntax.js';
 
 /**
  * WorkspaceTools wire contract. `WorkspaceCapturePort` is the R2c capture subset; the full
@@ -231,40 +230,6 @@ export interface WorkspaceToolsPort extends WorkspaceCapturePort {
   /** E3-7: the given paths against the current HEAD, now; read only, nothing stored. */
   readUncommittedFiles(ctx: CoreCallContext, input: UncommittedFilesRequest):
     Promise<WorkspaceResult<UncommittedFilesV1>>;
-}
-
-/**
- * The second tier's reference check (slice-8E2-SPEC W1–W9): one program per request, built for it
- * and dropped. Requests run one at a time in this order of priority, equal ones first come first.
- */
-export type ReferencePriority = 'write' | 'run_end' | 'button' | 'agent' | 'background';
-export type ReferenceQuestionV1 = {
-  /** X: found by name among its file's navigation items; several of that name → the one on `line`. */
-  definition: { path: string; name: string; line: number | null };
-  /** `ranges: null` is the whole file. */
-  evidence: { path: string; ranges: LineRange[] | null };
-};
-export type ReferenceAnswerV1 =
-  | { status: 'found' } | { status: 'not_found' }
-  | { status: 'unverifiable'; reason: 'not_in_project' | 'project_references' | 'undecided' }
-  /** Unreadable, cancelled, the thread died, or a background group yielded before it ran. No deadline here. */
-  | { status: 'failed' };
-export type ReferenceCheckRequestV1 = {
-  workspace: WorkspaceRef; priority: ReferencePriority;
-  /** One group is one link's questions. */
-  groups: ReferenceQuestionV1[][];
-};
-export type ReferenceCheckResultV1 = {
-  /** Same shape as `groups`. */
-  answers: ReferenceAnswerV1[][];
-  /** Raw-byte digest of every file the main thread handed to the analysis (the read port's `digest`). */
-  analysed: { path: string; digest: string }[];
-  /** The configuration this program used; `digest` hashes its decoded text. */
-  config: { path: string; digest: string } | null;
-};
-export interface ReferenceAnalyzerPort {
-  verify(ctx: CoreCallContext, request: ReferenceCheckRequestV1): Promise<WorkspaceResult<ReferenceCheckResultV1>>;
-  close(): Promise<void>;
 }
 
 /** Retention/capacity policy. Host-configured; never model-supplied. */

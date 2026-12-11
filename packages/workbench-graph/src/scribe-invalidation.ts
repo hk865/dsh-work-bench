@@ -105,17 +105,12 @@ function resolveImportAgainstSet(
   return null;
 }
 
-type GitRefReadResult =
-  | { status: 'ok'; bytes: Buffer }
-  | { status: 'absent' }
-  | { status: 'error' };
-
 async function readGitFileAtRef(
   scanRoot: string,
   ref: string,
   relPath: string,
   signal?: AbortSignal,
-): Promise<GitRefReadResult> {
+): Promise<{ status: 'ok'; bytes: Buffer } | { status: 'absent' } | { status: 'error' }> {
   const cEnv = { ...process.env, LC_ALL: 'C' };
   try {
     const { stdout } = await execFileAsync(

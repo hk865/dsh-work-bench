@@ -568,7 +568,6 @@ type Resident = {
   child: ChildProcess; exited: Promise<ExitInfo>; queue: EventQueue; bytes: OutputBytes;
   pending: Promise<StdoutEvent> | null; gone: boolean; spawnError: NodeJS.ErrnoException | null;
 };
-type LineWait = { line: string } | { failure: string };
 
 function residentMessage(line: string): ResidentMessage | null {
   try {
@@ -592,7 +591,7 @@ export function createResidentAnalyzer(options: ResidentAnalyzerOptions): Reside
     try { resident.child.stdin?.write(JSON.stringify(message) + '\n'); } catch { /* the read side reports the exit */ }
   };
 
-  const nextLine = (resident: Resident, deadline: number): Promise<LineWait> => new Promise(resolve => {
+  const nextLine = (resident: Resident, deadline: number): Promise<{ line: string } | { failure: string }> => new Promise(resolve => {
     const timer = setTimeout(() => resolve({ failure: TIMEOUT }), Math.max(0, deadline - Date.now()));
     resident.pending ??= resident.queue.shift();
     void resident.pending.then(event => {

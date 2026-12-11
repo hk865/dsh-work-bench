@@ -1,15 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
-import { PathBoundary } from './path-boundary.js';
 import {
   CodeAnalysisService,
-  type ExternalSymbolCacheStats,
-  type ExternalSymbolReferenceSite,
-  type ExternalSymbolSummary,
-  type FileExternalSymbolsResult,
-  type FileGraphCacheStats,
   type FreshnessMode,
-  type IncrementalFileGraphOptions,
 } from './service.js';
 import {
   createCodeAnalysisTools,
@@ -17,7 +10,6 @@ import {
   type DshToolRunContext,
 } from './tools.js';
 import type { CodeIndexStore } from './workspace/code-index-store.js';
-import { WORKSPACE_DENIED_PREFIXES } from './workspace/denied-prefixes.js';
 
 export { buildMinimalPythonEnv, resolveLibclangPath, resolvePythonExecutable, resolvePythonPath } from './workspace/runtime-paths.js';
 export {
@@ -284,7 +276,10 @@ export {
   type CodeLanguage,
   type CompactSymbolHit,
   type ExternalSymbolCacheStats,
+  type ExternalSymbolReferenceSite,
+  type ExternalSymbolSummary,
   type FileAccessEvent,
+  type FileExternalSymbolsResult,
   type FileGraphCacheStats,
   type FileGraphOptions,
   type FileGraphResult,
@@ -328,11 +323,6 @@ export {
   extractQuickFileImports,
   type ExtractedImportSpecifier,
 } from './external-symbols.js';
-export type {
-  ExternalSymbolReferenceSite,
-  ExternalSymbolSummary,
-  FileExternalSymbolsResult,
-};
 export type { ProjectFileGraphNodeV1, ProjectFileGraphV1 } from './workspace/architecture-language-provider.js';
 export type {
   DuplicateCandidateV1,

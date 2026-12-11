@@ -11,13 +11,13 @@ import type { ArchivedSessionsSource } from './archived-sessions.js';
 import type { NoteReviewSourceRead } from './project-decisions.js';
 import type { RunStepStore } from './run-step-store.js';
 import type {
+  buildDefaultRoleLimits,
   CachedFileGraph,
   UiCommandRun,
   UiRequestThread,
   UiRuleRecord,
   WorkspaceRegistration,
 } from './shared.js';
-import type { buildDefaultRoleLimits } from './shared.js';
 
 export interface SettingsState {
   structuralApproval: { proposals: 'auto' | 'ask'; repairs: 'auto' | 'ask' };
@@ -28,11 +28,7 @@ export interface SettingsState {
 }
 
 export interface AdapterRouteContext {
-  readonly workspaces: WorkspaceRegistration[];
-  readonly workspaceByKey: ReadonlyMap<string, WorkspaceRegistration>;
   readonly fileGraphCache: Map<string, CachedFileGraph>;
-  readonly catalogCache: Map<string, { value: LoadedArchitectureCatalog | null; at: number }>;
-  readonly lintCache: Map<string, { value: KnowledgeDriftReport | null; at: number }>;
   readonly requestThreads: UiRequestThread[];
   readonly answeredCards: Map<string, { optionId: string; text: string; respondedAt: string }>;
   readonly seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>>;

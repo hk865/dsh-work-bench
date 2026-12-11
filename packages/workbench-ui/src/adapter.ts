@@ -26,7 +26,7 @@ import {
 } from './adapter/shared.js';
 import type { AdapterRouteContext, SettingsState } from './adapter/route-context.js';
 import { handleArchitectureRoute } from './adapter/routes-architecture.js';
-import { type ArchivedSessionsSource } from './adapter/archived-sessions.js';
+import type { ArchivedSessionsSource } from './adapter/archived-sessions.js';
 import { handleExecutionsRoute } from './adapter/routes-executions.js';
 import { handleGoalsTasksRoute } from './adapter/routes-goals-tasks.js';
 import { handleRequestsDecisionsRoute } from './adapter/routes-requests-decisions.js';
@@ -473,11 +473,7 @@ export class WorkbenchHostAdapter {
   private asRouteContext(): AdapterRouteContext {
     const adapter = this;
     return {
-      workspaces: this.workspaces,
-      workspaceByKey: this.workspaceByKey,
       fileGraphCache: this.fileGraphCache,
-      get catalogCache() { return adapter.catalogCache; },
-      get lintCache() { return adapter.lintCache; },
       requestThreads: this.requestThreads,
       answeredCards: this.answeredCards,
       seenThrough: this.seenThrough,
@@ -673,7 +669,7 @@ export class WorkbenchHostAdapter {
     }
   }
 
-  private canonicalNoteReviewPayload(input: {
+  private signNoteReviewSnapshot(input: {
     projectId: string;
     noteId: string;
     writeRev: number;
@@ -683,18 +679,9 @@ export class WorkbenchHostAdapter {
     const sortedEntries = Object.keys(input.observedBasisHashes)
       .sort()
       .map((k) => [k, input.observedBasisHashes[k]]);
-    return JSON.stringify([input.projectId, input.noteId, input.writeRev, input.blobSha, sortedEntries]);
-  }
-
-  private signNoteReviewSnapshot(input: {
-    projectId: string;
-    noteId: string;
-    writeRev: number;
-    blobSha: string;
-    observedBasisHashes: Readonly<Record<string, string>>;
-  }): string {
+    const payload = JSON.stringify([input.projectId, input.noteId, input.writeRev, input.blobSha, sortedEntries]);
     return createHmac('sha256', this.reviewSnapshotSecret)
-      .update(this.canonicalNoteReviewPayload(input), 'utf8')
+      .update(payload, 'utf8')
       .digest('hex');
   }
 

@@ -82,11 +82,6 @@ interface ParsedFileFacts {
   readonly pyIdentLines?: readonly PyIdentLine[];
 }
 
-interface CacheEntry {
-  readonly facts: ParsedFileFacts;
-  readonly accountedBytes: number;
-}
-
 const DEFAULT_FACT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const DEFAULT_FACT_CACHE_MAX_ENTRIES = 4_000;
 const MAX_SINGLE_FACT_RECORD_BYTES = 256 * 1024;
@@ -171,7 +166,7 @@ export class ExternalFileFactCache implements ExternalFileFactCacheLike {
   readonly kind = 'external_file_fact_cache' as const;
   readonly maxBytes: number;
   readonly maxEntries: number;
-  private readonly entries = new Map<string, CacheEntry>();
+  private readonly entries = new Map<string, { readonly facts: ParsedFileFacts; readonly accountedBytes: number }>();
   private accountedBytes = 0;
   private hits = 0;
   private misses = 0;

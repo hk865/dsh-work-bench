@@ -1,15 +1,7 @@
 /** `@dsh-workbench/workbench-graph` 服务公共类型、常量与内部宿主协作者契约。 */
 
 import type { CodeAnalysisService, FreshnessMode, ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import type { DerivedWorkbenchIndex } from './derived-index.js';
-import type { KnowledgeStorageMode, ResolvedKnowledgeStorage } from './knowledge-storage.js';
-
 import type { SnapshotAnchors, WorkspaceAnchor } from './anchor.js';
-
-import type { RoleContextBinding, RoleContextProvider } from './context-projection.js';
-
-import type { KnowledgeProbeFn, ReconcileScheduler } from './reconcile-scheduler.js';
-
 import type {
   AdoptedArchitectureV1,
   ArchitectureFileV1,
@@ -23,11 +15,10 @@ import type {
   NoteKindV1,
   NoteTrustState,
 } from './codec.js';
-
-import type { FlowCoverageSummary } from './doc-linter.js';
-
+import type { DerivedWorkbenchIndex } from './derived-index.js';
 import type { FormalDiffSummary, FormalObservedFindingV1 } from './formal-diff.js';
-
+import type { KnowledgeStorageMode, ResolvedKnowledgeStorage } from './knowledge-storage.js';
+import type { KnowledgeProbeFn, ReconcileScheduler } from './reconcile-scheduler.js';
 import type { WorkbenchSqlStore } from './schema.js';
 
 export type VerifyState = 'needs_verification' | null;
@@ -55,13 +46,6 @@ export const VERIFY_REASON_PRIORITY: readonly PendingVerifyReason[] = [
   'joined_existing_checkout',
   'basis_unbaselined',
 ];
-
-export const BASIS_PENDING_REASONS = new Set<PendingVerifyReason>([
-  'basis_changed',
-  'basis_missing',
-  'basis_access_error',
-  'basis_unbaselined',
-]);
 
 export const CURRENT_CODEC_REV = 6;
 

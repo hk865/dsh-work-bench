@@ -40,12 +40,6 @@ export interface GitWorktreeRebaseResult {
   reason?: string;
 }
 
-interface CheckpointResult {
-  status: 'committed' | 'clean' | 'error';
-  commitOid?: string;
-  reason?: string;
-}
-
 const gitIdentity = ['-c', 'user.name=DSH Workbench', '-c', 'user.email=workbench@local'];
 
 export function sanitizeWorktreeId(raw: string): string {
@@ -316,7 +310,7 @@ export class GitWorktreeManager {
     repoRoot: string,
     rawWorktreeId: string,
     opts: { commitMessage?: string } = {},
-  ): Promise<CheckpointResult> {
+  ): Promise<{ status: 'committed' | 'clean' | 'error'; commitOid?: string; reason?: string }> {
     try {
       const root = await realpath(repoRoot);
       const id = sanitizeWorktreeId(rawWorktreeId);

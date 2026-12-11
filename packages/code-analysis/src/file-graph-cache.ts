@@ -9,8 +9,7 @@ import { lstat, readdir } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { withinKnowledgeDirectory } from './contracts/knowledge.js';
-import type { ExternalFileFactCache } from './external-symbols.js';
-import { extractQuickFileImports } from './external-symbols.js';
+import { extractQuickFileImports, type ExternalFileFactCache } from './external-symbols.js';
 import {
   normalizeWorkspaceRelPath,
   TREE_CAPTURE_TIMEOUT_MS,
@@ -182,15 +181,10 @@ interface ParsedPorcelainEntry {
   readonly origPath?: string;
 }
 
-interface ParsedPorcelainV2 {
-  readonly headOid: string;
-  readonly entries: readonly ParsedPorcelainEntry[];
-}
-
 async function readGitPorcelainV2(
   resolvedRoot: string,
   entry: WorkspaceEntry,
-): Promise<ParsedPorcelainV2 | null> {
+): Promise<{ readonly headOid: string; readonly entries: readonly ParsedPorcelainEntry[] } | null> {
   try {
     const { stdout } = await execFileAsync(
       'git',
@@ -369,12 +363,6 @@ export async function listGitWorktreeChangedPaths(
   };
 }
 
-export interface WorkspaceFreshnessState {
-  readonly sig: string | null;
-  readonly headOid: string | null;
-  readonly isClean: boolean;
-}
-
 /**
  * 在 Git 仓库内通过单次 `git status --porcelain=v2 --branch -z --untracked-files=all`
  * 结合脏路径的 `lstat(size, mtimeMs, ctimeMs)` 构造精确新鲜度指纹（约 4–7ms），并记录 HEAD 与是否干净。
@@ -383,7 +371,7 @@ export interface WorkspaceFreshnessState {
 export async function computeWorkspaceFreshnessState(
   resolvedRoot: string,
   entry: WorkspaceEntry,
-): Promise<WorkspaceFreshnessState> {
+): Promise<{ readonly sig: string | null; readonly headOid: string | null; readonly isClean: boolean }> {
   const parsed = await readGitPorcelainV2(resolvedRoot, entry);
   if (!parsed) {
     return {

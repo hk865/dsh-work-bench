@@ -2,111 +2,16 @@
  * `@dsh-workbench/workbench-ui` 受工作区边界保护的文件读写、列举与 Git 状态采集工具。
  */
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import type { GateRunRecord, UnknownCallReviewRecord } from '@dsh-workbench/quality-gate';
-import type {
-  EpicDagNode,
-  EpicNodeDisposition,
-  EpicNodeRun,
-  EpicNodeStatus,
-  EpicRecord,
-  EpicStatus,
-  RolesEpicService,
-} from '@dsh-workbench/roles-epic';
-import type {
-  KnowledgeDriftReport,
-  LoadedArchitectureCatalog,
-  ModuleFileV1,
-  SemanticFlowRecord,
-  SemanticLinkRecord,
-} from '@dsh-workbench/workbench-graph';
-import type {
-  AdoptedArchitecture,
-  ModuleDefinition,
-} from '../contracts/architecture-catalog.js';
-import type {
-  CodeGraphEdge,
-  CodeGraphNode,
-  ObservedCaptureRef,
-} from '../contracts/architecture-inspection.js';
-import type { ArchitectureObservationStateV1 } from '../contracts/architecture-observation.js';
-import type {
-  ArchitectureFileHitV1,
-  ArchitectureFindResultV1,
-  ArchitectureGroupV1,
-  ArchitectureModuleHitV1,
-  ArchitectureWorkScopeV1,
-} from '../contracts/architecture-search.js';
-import type { VersionPin } from '../contracts/core/identity.js';
-import type {
-  DecisionOptionV1,
-  DecisionSourceV1,
-  DecisionSubjectV1,
-  NoticeCategoryV1,
-  NoticePositionV1,
-} from '../contracts/goal-decisions.js';
-import type { CoreScope } from '../contracts/host-http.js';
 import type { KnowledgeCommitStatus } from '../contracts/knowledge.js';
-import {
-  isSemanticRelation,
-  type LinkEndRequestV1,
-  type LinkEvidenceStoredV1,
-  type LinkVerificationV1,
-  type NoteAnchorV1,
-  type SemanticRelationV1,
-} from '../contracts/note.js';
-import type {
-  AcceptanceObligation,
-  Disposition,
-  Phase,
-  PlanRevisionSnapshot,
-  PlanStage,
-  PlanTaskAssignment,
-  RuntimeTask,
-  TaskDispositionChangeV1,
-} from '../contracts/plan.js';
-import type { PlatformDutyV1 } from '../contracts/platform-duty.js';
-import type { QueryJobRef, QueryRoundKind } from '../contracts/query-job.js';
-import type { RoleLineDutyV1 } from '../contracts/role-line-duties.js';
-import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES } from '../contracts/role-line-duties.js';
-import type { SemanticEndV1, SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '../contracts/semantic-layer.js';
-import type { TaskGraph, TaskRow } from '../contracts/task-graph.js';
-import type {
-  LineControlV1,
-  LineNameV1,
-  LineOwnStateV1,
-  LineRowV1,
-  LineStatusV1,
-  WorkLineDetailV1,
-  WorkLineListV1,
-} from '../contracts/work-line.js';
 import type { UncommittedFileV1 } from '../contracts/workspace-files.js';
-
 import {
-  buildDefaultRoleLimits,
-  cursorFromIso,
-  dutyForRoleName,
-  dutyTitleCn,
-  gateFeedbackText,
-  makeGoalRef,
-  mapEpicToDisplayPhase,
-  mapNodeStatusToPhase,
   MAX_LIST_FILES,
   MAX_READ_FILE_BYTES,
-  nodeSummaryText,
-  presetSessionId,
   sha256Hex,
   SKIP_WALK_DIRS,
-  type CachedFileGraph,
-  type UiCommandRun,
-  type UiRequestRound,
-  type UiRequestThread,
-  type UiRuleRecord,
-  type WorkspaceRegistration,
 } from './shared.js';
 
 const execFileAsync = promisify(execFile);

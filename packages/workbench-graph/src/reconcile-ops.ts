@@ -1,117 +1,49 @@
 /** `@dsh-workbench/workbench-graph` 磁盘知识库与 SQLite 对账及漂移标脏流程。 */
 
-import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { join, posix, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import {
-  CodeAnalysisService,
   PathBoundary,
   computeSymbolSignatureMapFromBytes,
   gitBlobId,
   type FileSymbolSignatureMapResult,
-  type FreshnessMode,
-  type ProjectFileGraphV1,
-  type SymbolQueryResult,
 } from '@dsh-workbench/code-analysis';
+import { captureWorkspaceAnchor, reconcileCaptureWindowAnchor } from './anchor.js';
 import {
-  captureWorkspaceAnchor,
-  parseStoredAnchor,
-  reconcileCaptureWindowAnchor,
-  unknownAnchor,
-  type SnapshotAnchors,
-  type WorkspaceAnchor,
-} from './anchor.js';
-import {
-  createWorkbenchContextProvider,
-  type ContextProjectionBackend,
-  type KnowledgeMemorySource,
-  type NoteDigestProjectionRow,
-  type RoleContextBinding,
-  type RoleContextProvider,
-  type StaleKnowledgeProjectionRow,
-} from './context-projection.js';
-import { probeGitStatusV2 } from './git-probe.js';
-import {
-  ReconcileScheduler,
-  recordReconciledProbeObservation,
-  type KnowledgeProbeFn,
-} from './reconcile-scheduler.js';
-import {
-  ARCHITECTURE_FILE_PATH,
-  KNOWLEDGE_DIRECTORY,
-  MODULES_DIRECTORY,
-  NOTES_DIRECTORY,
-  buildAdoptedArchitecture,
   decodeArchitectureFile,
   decodeModuleFile,
   decodeNoteFile,
-  detectModuleCycles,
-  encodeArchitectureFile,
-  encodeModuleFile,
-  encodeNoteFile,
-  formatAnchorString,
   isSafeCatalogPath,
-  isSafeNoteIdSegment,
-  moduleIdFromFilePath,
   noteRefFromFilePath,
-  parseAnchorString,
-  withinLocalKnowledgeDirectory,
-  type AdoptedArchitectureV1,
-  type ArchitectureFileV1,
-  type KnowledgeConflictV1,
-  type ModuleFileV1,
-  type ModuleInterfaceV1,
-  type NoteAnchorV1,
   type NoteFileV1,
-  type NoteKindV1,
-  type NoteTrustState,
 } from './codec.js';
 import {
-  classifyFragmentedModule,
-  evaluateKnowledgeDrift,
-  type BasisAccessErrorIssue,
-  type BrokenAnchorIssue,
-  type ChangedBasisIssue,
-  type DecodeErrorIssue,
-  type FlowCoverageSummary,
-  type FragmentedModuleIssue,
-  type KnowledgeDriftReport,
-  type KnowledgeLintOptions,
-  type MissingBasisIssue,
-  type OversizedNoteIssue,
-  type UnbaselinedBasisIssue,
-} from './doc-linter.js';
+  BASIS_PENDING_REASONS,
+  buildNoteMeta,
+  classifyFsReadError,
+  compareAscii,
+  computeBasisHashes,
+  evaluateNoteBasisFreshness,
+  extractVerifyReasons,
+  hasDecodeError,
+  isPathDeletable,
+  parseMetaJson,
+  projectVerifyState,
+  repoKeyFor,
+} from './note-helpers.js';
+import { recordReconciledProbeObservation } from './reconcile-scheduler.js';
 import {
-  compareFormalObservedGraphs,
-  pathOwnershipOf,
-  summarizeFormalDiff,
-  type FormalDiffSummary,
-  type FormalObservedFindingV1,
-} from './formal-diff.js';
-import type { WorkbenchSqlStore } from './schema.js';
-
-import * as helpers from './note-helpers.js';
-import {
-  BASIS_PENDING_REASONS, CURRENT_CODEC_REV, KNOWLEDGE_DENIED_PREFIXES, MAX_KNOWLEDGE_FILE_BYTES, MAX_OUTPUT_BYTES, VERIFY_REASON_PRIORITY,
-  type ArchiveNoteResult, type BootstrapArchitectureOptions, type BootstrapArchitectureResult, type CompareArchitectureResult,
-  type DeepenArchitectureOptions, type DeepenArchitectureResult, type ExistingKnowledgeRow, type GraphFindHit, type GraphFindResult,
-  type GraphLookResult, type GraphServiceHost, type IndexedNoteSummary, type KnowledgeFileRow, type KnowledgeScanCoverage,
-  type KnowledgeScanResult, type LoadedArchitectureCatalog, type PendingVerifyReason, type ReconcileReport, type ReconcileTrigger,
-  type RecordNoteInput, type RecordNoteResult, type ScannedKnowledgeFile, type SemanticFlowRecord, type SemanticFlowStepRecord,
-  type SemanticLinkCheckResult, type SemanticLinkEndpointInfo, type SemanticLinkRecord, type SemanticVerificationState,
-  type VerifyNoteResult, type VerifyReason, type VerifyState,
+  CURRENT_CODEC_REV,
+  KNOWLEDGE_DENIED_PREFIXES,
+  MAX_KNOWLEDGE_FILE_BYTES,
+  type ExistingKnowledgeRow,
+  type GraphServiceHost,
+  type ReconcileReport,
+  type ReconcileTrigger,
+  type ScannedKnowledgeFile,
+  type VerifyReason,
+  type VerifyState,
 } from './service-types.js';
-
-const execFileAsync = promisify(execFile);
-const {
-  anchorMatchesModuleId, buildNoteMeta, classifyFsReadError, compareAscii, computeBasisHashes, evaluateNoteBasisFreshness,
-  extractTextSnippet, extractVerifyReasons, finalizeLookResult, formatFreshnessBadge, ftsTrigramPhrase, hasDecodeError,
-  isPathDeletable, matchPositionMetrics, moduleGroupingForPath, noteBucketFromRelPath, parseMetaJson, projectVerifyState,
-  readGitHeadOid, repoKeyFor, resolveContainment, sanitizeModuleId, slugify, toRoutingCard, truncateMarkdown,
-  truncateUtf8, validateSafeRelativeSegment, writeFileAtomicUnderRoot,
-} = helpers;
 
 
   /**
@@ -158,7 +90,7 @@ export async function runReconcile(
     const issues: { path: string; reason: string }[] = [...scanResult.issues];
     const scannedMap = new Map(scanned.map(item => [item.relPath, item]));
 
-    type PreparedUpsert = {
+    const upserts: Array<{
       file: ScannedKnowledgeFile;
       prev: ExistingKnowledgeRow | undefined;
       verifyState: VerifyState;
@@ -167,9 +99,7 @@ export async function runReconcile(
       entityId: string | null;
       decodedNote: NoteFileV1 | null;
       countsAsChanged: boolean;
-    };
-
-    const upserts: PreparedUpsert[] = [];
+    }> = [];
     const stalePathsSet = new Set<string>();
     const now = new Date().toISOString();
 

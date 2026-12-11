@@ -37,12 +37,11 @@ export type LightScanResult = {
   indexedSourceCount: number;          // walked TS/JS files
 };
 
-/** Internal names for the TypeScript runtime exports that the public `.d.ts` does not declare. */
-type TsInternal = typeof ts & {
+/** 访问 TypeScript 运行时未在公开 `.d.ts` 声明的内部辅助导出。 */
+const internal = ts as typeof ts & {
   getResolutionDiagnostic(options: ts.CompilerOptions, resolved: { extension: string }, sourceFile: { isDeclarationFile: boolean }): ts.Diagnostic | undefined;
   getAllowJSCompilerOption(options: ts.CompilerOptions): boolean;
 };
-const internal = ts as TsInternal;
 
 const DEFAULT_MAX_RAW_REFERENCES = 100_000;
 const SKIPPED_REASON = '不在 TS 分析的范围里';
@@ -54,7 +53,6 @@ const TS_WALK_EXTENSIONS = ['ts', 'tsx', 'd.ts'] as const;
 const JS_WALK_EXTENSIONS = ['js', 'jsx'] as const;
 
 type MaterialFile = { path: string; content: string; digest: string };
-type WalkedFile = LightScanResult['files'][number];
 type RawReference =
   | { kind: 'module'; specifier: string; line: number; node: ts.StringLiteralLike; typeOnly: boolean }
   | { kind: 'path'; specifier: string; line: number; typeOnly: false }
@@ -65,8 +63,6 @@ const TS_TARGET_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.d.mts', 
 const JS_TARGET_EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs'] as const;
 const EXT_SWAP_SUFFIXES = ['.d.mts', '.d.cts', '.d.ts', '.mjs', '.cjs', '.jsx', '.js', '.mts', '.cts', '.tsx', '.ts'] as const;
 const CONDITION_ORDER = ['import', 'types', 'default', 'require', 'node', 'browser', 'development'] as const;
-
-type WorkspacePkgEntry = { dir: string; pkgJson: Record<string, unknown> };
 
 function collectConditionTargets(value: unknown, out: string[]): void {
   if (typeof value === 'string') {
@@ -202,7 +198,7 @@ function buildWorkspacePackageResolver(
   material: ReadonlyMap<string, MaterialFile>,
   allowJs: boolean,
 ): (specifier: string) => string | null {
-  const byName = new Map<string, WorkspacePkgEntry | null>();
+  const byName = new Map<string, { dir: string; pkgJson: Record<string, unknown> } | null>();
   for (const [relPath, file] of material.entries()) {
     if (!relPath.endsWith('/package.json')) continue;
     const segments = relPath.split('/');
@@ -525,7 +521,7 @@ export async function scanTypeScript(input: LightScanInput): Promise<LightScanRe
     getCurrentDirectory: () => SOURCE_ROOT,
   };
 
-  const walked = new Map<string, WalkedFile>();
+  const walked = new Map<string, LightScanResult['files'][number]>();
   const walkOrder: string[] = [];
   const queue: string[] = [];
   const queued = new Set<string>();

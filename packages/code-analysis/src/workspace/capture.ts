@@ -15,11 +15,10 @@ import { compareCapturedFiles, diffContent, manifestOf, readCapturedFile, readWo
 import { compareGitWorkspaceTrees, compareGitWorkingTree, isCompleteCommitOid, readGitWorkspaceFile } from './git-read.js';
 import { duplicateCandidates, DUPLICATE_LIMITS } from './duplicate-candidates.js';
 import { querySource, toSourceDiagnostic, toSourceFileEntry, toSourceRelation } from './source-query.js';
-import { deepFreeze, UNCOMMITTED_FILES_MAX_PATHS } from './ports.js';
 import { uncommittedFilesOf } from './uncommitted-files.js';
 import { isSafeSourceRelativePath as safeRelative } from './path-validation.js';
 import type { WorkspaceAccessFactory, WorkspaceReadAccess } from './access.js';
-import type { UncommittedFilesRequest, UncommittedFilesV1, CaptureContentScope, CaptureSourceRequest, CaptureSummary, ComparedMaterialV1, GitWorkspaceVersion, GitWorkingTreePair, ReadWorkspaceRequest, SourceCaptureMaterial, SourceCoverage, SourceDiagnostic, SourceFileEntry, SourceHit, SourcePage, SourcePageRequest, SourceRelation, WorkspaceCaptureLimits, WorkspaceComparison, WorkspaceComparisonRequest, WorkspaceError, WorkspaceFile, WorkspaceResult, WorkspaceVersion } from './ports.js';
+import { deepFreeze, UNCOMMITTED_FILES_MAX_PATHS, type CaptureContentScope, type CaptureSourceRequest, type CaptureSummary, type ComparedMaterialV1, type GitWorkingTreePair, type GitWorkspaceVersion, type ReadWorkspaceRequest, type SourceCaptureMaterial, type SourceCoverage, type SourceDiagnostic, type SourceFileEntry, type SourceHit, type SourcePage, type SourcePageRequest, type SourceRelation, type UncommittedFilesRequest, type UncommittedFilesV1, type WorkspaceCaptureLimits, type WorkspaceComparison, type WorkspaceComparisonRequest, type WorkspaceError, type WorkspaceFile, type WorkspaceResult, type WorkspaceVersion } from './ports.js';
 
 /** One opaque page cursor: bound to capture, subject, permission revision, query and ordering. */
 export type CursorRecord = {

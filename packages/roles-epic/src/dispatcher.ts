@@ -4,6 +4,17 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { captureWorktreeTreeOid } from '@dsh-workbench/code-analysis';
+import {
+  normalizeAttemptMetrics,
+  type EpicDagNode,
+  type EpicDagService,
+  type EpicNodeMergePolicy,
+  type EpicNodeRun,
+  type EpicNodeRunOutcome,
+  type EpicRecord,
+} from './epic-service.js';
+import type { StructuralContextLike } from './interaction.js';
+import { GitWorktreeManager, sanitizeWorktreeId, type GitWorktreeRebaseResult } from './worktree-manager.js';
 
 const execFileAsync = promisify(execFile);
 const REPO_DIGEST_16_RE = /^[0-9a-f]{16}$/i;
@@ -30,17 +41,6 @@ function matchesWorkspaceRepo(epicRepoKey: string, canonicalRoot: string): boole
   }
   return resolveCanonicalWorkspaceRoot(key) === canonicalRoot;
 }
-import type {
-  EpicDagNode,
-  EpicDagService,
-  EpicNodeMergePolicy,
-  EpicNodeRun,
-  EpicNodeRunOutcome,
-  EpicRecord,
-} from './epic-service.js';
-import { normalizeAttemptMetrics } from './epic-service.js';
-import type { StructuralContextLike } from './interaction.js';
-import { GitWorktreeManager, sanitizeWorktreeId, type GitWorktreeRebaseResult } from './worktree-manager.js';
 
 interface WorktreeBinding {
   repoRoot: string;
@@ -423,21 +423,6 @@ function isMissingGitHeadError(error: unknown): boolean {
     .test(detail);
 }
 
-interface DshSessionControllerCreateLike {
-  create?: (
-    request: { cwd?: string; sessionId?: string; agentPreset?: string },
-  ) => Promise<{ sessionId: string }>;
-  prompt?: (
-    request: {
-      requestId: string;
-      sessionId: string;
-      mode: 'queue' | 'steer';
-      content: readonly { type: 'text'; text: string }[];
-    },
-    signal: AbortSignal,
-  ) => Promise<unknown>;
-}
-
 function buildWorkerTaskPrompt(req: Omit<WorkerLaunchRequest, 'prompt'>): string {
   const deps = req.node.dependsOn.length > 0 ? req.node.dependsOn.join(', ') : '无';
   const claims = (req.node.claimPaths ?? []).length > 0 ? req.node.claimPaths!.join(', ') : '按模块职责核对';
@@ -460,7 +445,22 @@ function buildWorkerTaskPrompt(req: Omit<WorkerLaunchRequest, 'prompt'>): string
  * 基于真实 DSH `sessionController.create + prompt` 构造默认 Worker 会话派发器。
  */
 export function createDshWorkerLauncher(ctx: StructuralContextLike): WorkerLauncherPort | null {
-  const controller = ctx.get?.('sessionController') as DshSessionControllerCreateLike | undefined;
+  const controller = ctx.get?.('sessionController') as
+    | {
+        create?: (
+          request: { cwd?: string; sessionId?: string; agentPreset?: string },
+        ) => Promise<{ sessionId: string }>;
+        prompt?: (
+          request: {
+            requestId: string;
+            sessionId: string;
+            mode: 'queue' | 'steer';
+            content: readonly { type: 'text'; text: string }[];
+          },
+          signal: AbortSignal,
+        ) => Promise<unknown>;
+      }
+    | undefined;
   if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
     return null;
   }

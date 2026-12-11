@@ -64,11 +64,6 @@ export interface ArchivedSessionsSource {
   listArchivedSessions(workspaceRoot: string): Promise<ArchivedSessionsQueryResult>;
 }
 
-interface HostSessionsLike {
-  listArchived?: (opts?: { cwd?: string }) => Promise<unknown> | unknown;
-  list?: (opts?: { cwd?: string; includeArchived?: boolean }) => Promise<unknown> | unknown;
-}
-
 function isSameOrInsideWorkspace(candidateCwd: string, realWorkspaceRoot: string): boolean {
   const resolved = path.resolve(candidateCwd);
   return resolved === realWorkspaceRoot || resolved.startsWith(realWorkspaceRoot + path.sep);
@@ -204,16 +199,6 @@ function coerceIsoTimestamp(raw: unknown): string | undefined {
   return undefined;
 }
 
-interface SqliteSessionRow {
-  readonly session_id: string;
-  readonly header: string;
-  readonly created_at: number | null;
-  readonly cwd: string | null;
-  readonly agent_preset: string | null;
-  readonly last_opened_at: number;
-  readonly is_cold: number;
-}
-
 /**
  * 读取 DSH 0.2.3 SQLite 会话库（`<DSH_HOME>/sessions/.segments/sessions.sqlite`）中的已归档会话：
  * 先基于既有目录 fd 校验 `.segments` 与数据库文件（含 `-wal`/`-shm`）均为非符号链接普通文件，
@@ -311,7 +296,15 @@ async function readSqliteArchivedSessions(
              FROM sessions s
              ORDER BY s.last_opened_at DESC, s.session_id ASC
              LIMIT ?`;
-      const rows = db.prepare(sql).all(maxRows + 1) as unknown as SqliteSessionRow[];
+      const rows = db.prepare(sql).all(maxRows + 1) as unknown as Array<{
+        readonly session_id: string;
+        readonly header: string;
+        readonly created_at: number | null;
+        readonly cwd: string | null;
+        readonly agent_preset: string | null;
+        readonly last_opened_at: number;
+        readonly is_cold: number;
+      }>;
       if (rows.length > maxRows) {
         truncated = true;
         rows.length = maxRows;
@@ -381,7 +374,12 @@ export function createDshArchivedSessionsSource(opts: {
   dshHome?: string;
   maxScanDirs?: number;
 } = {}): ArchivedSessionsSource {
-  const host = opts.hostSessions as HostSessionsLike | undefined;
+  const host = opts.hostSessions as
+    | {
+        listArchived?: (opts?: { cwd?: string }) => Promise<unknown> | unknown;
+        list?: (opts?: { cwd?: string; includeArchived?: boolean }) => Promise<unknown> | unknown;
+      }
+    | undefined;
   const dshHome = opts.dshHome?.trim() || '';
   const maxScanDirs = typeof opts.maxScanDirs === 'number' && opts.maxScanDirs > 0
     ? Math.max(1, Math.trunc(opts.maxScanDirs))

@@ -9,7 +9,7 @@ import {
   type GitKnowledgeProbeResult,
 } from './git-probe.js';
 import { computeBasisHashes } from './note-helpers.js';
-import type { ReconcileReport, ReconcileTrigger } from './service.js';
+import type { ReconcileReport, ReconcileTrigger } from './service-types.js';
 
 export type ReconcileRunner = (
   workspaceRoot: string,

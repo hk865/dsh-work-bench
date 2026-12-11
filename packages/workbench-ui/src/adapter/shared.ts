@@ -1,90 +1,18 @@
 /**
  * `@dsh-workbench/workbench-ui` 宿主适配器共享接口、常量与基础工具函数。
  */
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import * as path from 'node:path';
-import { promisify } from 'node:util';
 import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import type { GateRunRecord, UnknownCallReviewRecord } from '@dsh-workbench/quality-gate';
-import type {
-  EpicDagNode,
-  EpicNodeDisposition,
-  EpicNodeRun,
-  EpicNodeStatus,
-  EpicRecord,
-  EpicStatus,
-  RolesEpicService,
-} from '@dsh-workbench/roles-epic';
-import type {
-  KnowledgeDriftReport,
-  LoadedArchitectureCatalog,
-  ModuleFileV1,
-  SemanticFlowRecord,
-  SemanticLinkRecord,
-} from '@dsh-workbench/workbench-graph';
-import type {
-  AdoptedArchitecture,
-  ModuleDefinition,
-} from '../contracts/architecture-catalog.js';
-import type {
-  CodeGraphEdge,
-  CodeGraphNode,
-  ObservedCaptureRef,
-} from '../contracts/architecture-inspection.js';
-import type { ArchitectureObservationStateV1 } from '../contracts/architecture-observation.js';
-import type {
-  ArchitectureFileHitV1,
-  ArchitectureFindResultV1,
-  ArchitectureGroupV1,
-  ArchitectureModuleHitV1,
-  ArchitectureWorkScopeV1,
-} from '../contracts/architecture-search.js';
-import type { VersionPin } from '../contracts/core/identity.js';
-import type {
-  DecisionOptionV1,
-  DecisionSourceV1,
-  DecisionSubjectV1,
-  NoticeCategoryV1,
-  NoticePositionV1,
-} from '../contracts/goal-decisions.js';
-import type { CoreScope } from '../contracts/host-http.js';
-import type { KnowledgeCommitStatus } from '../contracts/knowledge.js';
-import {
-  isSemanticRelation,
-  type LinkEndRequestV1,
-  type LinkEvidenceStoredV1,
-  type LinkVerificationV1,
-  type NoteAnchorV1,
-  type SemanticRelationV1,
-} from '../contracts/note.js';
-import type {
-  AcceptanceObligation,
-  Disposition,
-  Phase,
-  PlanRevisionSnapshot,
-  PlanStage,
-  PlanTaskAssignment,
-  RuntimeTask,
-  TaskDispositionChangeV1,
-} from '../contracts/plan.js';
+import type { GateRunRecord } from '@dsh-workbench/quality-gate';
+import type { EpicDagNode, EpicNodeStatus, EpicRecord } from '@dsh-workbench/roles-epic';
+import type { Phase } from '../contracts/plan.js';
 import type { PlatformDutyV1 } from '../contracts/platform-duty.js';
-import type { QueryJobRef, QueryRoundKind } from '../contracts/query-job.js';
-import type { RoleLineDutyV1 } from '../contracts/role-line-duties.js';
-import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES } from '../contracts/role-line-duties.js';
-import type { SemanticEndV1, SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '../contracts/semantic-layer.js';
-import type { TaskGraph, TaskRow } from '../contracts/task-graph.js';
-import type {
-  LineControlV1,
-  LineNameV1,
-  LineOwnStateV1,
-  LineRowV1,
-  LineStatusV1,
-  WorkLineDetailV1,
-  WorkLineListV1,
-} from '../contracts/work-line.js';
-import type { UncommittedFileV1 } from '../contracts/workspace-files.js';
+import type { QueryRoundKind } from '../contracts/query-job.js';
+import {
+  ROLE_LINE_DEFAULT_LIMITS,
+  ROLE_LINE_DUTIES,
+  type RoleLineDutyV1,
+} from '../contracts/role-line-duties.js';
 
 
 export const MAX_LIST_FILES = 1200;
@@ -235,22 +163,6 @@ export function dutyForRoleName(roleOrPreset: string | undefined): PlatformDutyV
 /** 返回预设角色对应的固定工作线 SessionId。 */
 export function presetSessionId(duty: PlatformDutyV1): string {
   return `role-${duty}-head`;
-}
-
-/** 角色中文显示名。 */
-export function dutyTitleCn(duty: PlatformDutyV1): string {
-  switch (duty) {
-    case 'secretary':
-      return '秘书';
-    case 'adviser':
-      return '参谋';
-    case 'scribe':
-      return '书记员';
-    case 'reviewer':
-      return '审阅者';
-    case 'executor':
-      return '执行者';
-  }
 }
 
 /** 将 M3 `EpicStatus` (`'draft' | 'awaiting_confirm' | 'active' | 'done' | 'cancelled'`) 映射为 UI 规范展示阶段。 */

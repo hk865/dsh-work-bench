@@ -18,24 +18,12 @@ import {
   CURRENT_CODEC_REV,
   type GraphServiceHost,
   type OverlayCollisionItem,
-  type OverlayCollisionKind,
   type OverlayCollisionReport,
   type SharedContractNoteInput,
   type SharedContractNoteRecord,
   type WorktreeOverlayInput,
   type WorktreeOverlayRecord,
   type WorktreeOverlaySymbolTouch,
-} from './service-types.js';
-
-export type {
-  OverlayCollisionItem,
-  OverlayCollisionKind,
-  OverlayCollisionReport,
-  SharedContractNoteInput,
-  SharedContractNoteRecord,
-  WorktreeOverlayInput,
-  WorktreeOverlayRecord,
-  WorktreeOverlaySymbolTouch,
 } from './service-types.js';
 
 /** SQLite `workbench_knowledge_files` 中 Worktree 叠加层状态行的虚拟路径标识。 */

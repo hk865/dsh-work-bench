@@ -66,15 +66,6 @@ interface ToolExecutionLike {
   };
 }
 
-interface ToolResultLike {
-  isError?: boolean;
-  error?: unknown;
-  status?: unknown;
-  value?: unknown;
-  result?: unknown;
-  output?: unknown;
-}
-
 const REVIEWER_FORBIDDEN_TOOLS = new Set([
   'note_record', 'graph_maintain', 'write', 'write_file', 'edit', 'edit_file', 'multi_edit',
   'patch', 'apply_patch', 'delete', 'delete_file', 'move', 'rename',
@@ -161,7 +152,14 @@ function hasRejectedStatus(raw: unknown): boolean {
 
 function isErrorToolResult(result: unknown): boolean {
   if (!result || typeof result !== 'object') return false;
-  const rec = result as ToolResultLike;
+  const rec = result as {
+    isError?: boolean;
+    error?: unknown;
+    status?: unknown;
+    value?: unknown;
+    result?: unknown;
+    output?: unknown;
+  };
   if (rec.isError === true || (rec.error !== undefined && rec.error !== null)) {
     return true;
   }
@@ -174,17 +172,25 @@ function isErrorToolResult(result: unknown): boolean {
   );
 }
 
+const SAFE_READONLY_OR_TEST_CMD_RE =
+  /^\s*(?:(?:pnpm|npm|yarn)\s+(?:(?:-r|--recursive|--filter\s+\S+)\s+)*(?:test|typecheck|lint|check)\b|(?:npx\s+)?(?:vitest|jest|pytest|tsc\s+--noEmit|eslint|ruff)\b|git\s+(?:status|diff|log|show|rev-parse|branch\s+(?:-a|-v|--list))\b|(?:grep|rg|ls|cat|head|tail|wc|find)\b)/i;
+const SHELL_MUTATION_OPERATOR_RE = /[><]|&&|\|\||;|\$\(|`|\b(?:rm|mv|cp|chmod|chown|git\s+(?:push|commit|reset|clean|checkout|merge|rebase)|npm\s+install|pnpm\s+(?:add|install)|curl|wget)\b/i;
+
+function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): boolean {
+  if (toolName !== 'bash' && toolName !== 'pwsh' && toolName !== 'shell') return false;
+  const cmd =
+    args && typeof args === 'object' && typeof (args as { command?: unknown }).command === 'string'
+      ? (args as { command: string }).command.trim()
+      : '';
+  if (!cmd || SHELL_MUTATION_OPERATOR_RE.test(cmd)) return false;
+  return SAFE_READONLY_OR_TEST_CMD_RE.test(cmd);
+}
+
 type PreToolDecisionLike =
   | { kind: 'allow' }
   | { kind: 'deny'; reason: string; info?: { name: string; code: string; reason?: string } }
   | { kind: 'cancel' }
   | { kind: 'ask'; reason?: string };
-
-interface ToolsServiceLike {
-  guard?: (
-    fn: (exec: Readonly<ToolExecutionLike>) => string | { reason: string; info?: { name: string; code: string; reason?: string } } | undefined,
-  ) => () => void;
-}
 
 function resolveWorkspaceRoot(
   ctx: { get?: (key: string) => unknown },
@@ -287,20 +293,6 @@ export function apply(ctx: Context, config: QualityGateConfig = {}): void {
     if (typeof id !== 'string' || !id.startsWith('worker-')) return null;
     return id.slice('worker-'.length) || id;
   };
-
-const SAFE_READONLY_OR_TEST_CMD_RE =
-  /^\s*(?:(?:pnpm|npm|yarn)\s+(?:(?:-r|--recursive|--filter\s+\S+)\s+)*(?:test|typecheck|lint|check)\b|(?:npx\s+)?(?:vitest|jest|pytest|tsc\s+--noEmit|eslint|ruff)\b|git\s+(?:status|diff|log|show|rev-parse|branch\s+(?:-a|-v|--list))\b|(?:grep|rg|ls|cat|head|tail|wc|find)\b)/i;
-const SHELL_MUTATION_OPERATOR_RE = /[><]|&&|\|\||;|\$\(|`|\b(?:rm|mv|cp|chmod|chown|git\s+(?:push|commit|reset|clean|checkout|merge|rebase)|npm\s+install|pnpm\s+(?:add|install)|curl|wget)\b/i;
-
-function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): boolean {
-  if (toolName !== 'bash' && toolName !== 'pwsh' && toolName !== 'shell') return false;
-  const cmd =
-    args && typeof args === 'object' && typeof (args as { command?: unknown }).command === 'string'
-      ? (args as { command: string }).command.trim()
-      : '';
-  if (!cmd || SHELL_MUTATION_OPERATOR_RE.test(cmd)) return false;
-  return SAFE_READONLY_OR_TEST_CMD_RE.test(cmd);
-}
 
   const k3Tracker = createAgentK3Tracker();
   const activeEvaluations = new Set<Promise<unknown>>();
@@ -472,7 +464,13 @@ function isContainedReadonlyOrTestShellError(toolName: string, args: unknown): b
   const guardDisposers: Array<() => void> = [];
 
   const attachGuard = (targetCtx: { get?: (key: string) => unknown }): void => {
-    const tools = targetCtx.get?.('tools') as ToolsServiceLike | undefined;
+    const tools = targetCtx.get?.('tools') as
+      | {
+          guard?: (
+            fn: (exec: Readonly<ToolExecutionLike>) => string | { reason: string; info?: { name: string; code: string; reason?: string } } | undefined,
+          ) => () => void;
+        }
+      | undefined;
     if (!tools || typeof tools !== 'object' || typeof tools.guard !== 'function' || guardedRegistries.has(tools)) {
       return;
     }

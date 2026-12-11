@@ -5,8 +5,7 @@ import { ProjectSourceFailure, type CapturedProjectFile } from './project-source
 import { textSourceKey } from './text-source-snapshot.js';
 import type { CallQueryResult, ImportQueryResult, TypeScriptQueryResult, TypeScriptSourceQuery } from './typescript-source-query.js';
 import type { CaptureEntry, CaptureRegistry, CursorRecord } from './capture.js';
-import { deepFreeze, validateSourceQuery } from './ports.js';
-import type { SourceDiagnostic, SourceFileEntry, SourceHit, SourceLocation, SourcePage, SourcePageRequest, SourceQuery, SourceRelation, WorkspaceCaptureLimits, WorkspaceError, WorkspaceResult } from './ports.js';
+import { deepFreeze, validateSourceQuery, type SourceDiagnostic, type SourceFileEntry, type SourceHit, type SourceLocation, type SourcePage, type SourcePageRequest, type SourceQuery, type SourceRelation, type WorkspaceCaptureLimits, type WorkspaceError, type WorkspaceResult } from './ports.js';
 
 /** Frozen-query mapping: translates R2b analysis results into the WorkspaceTools wire. */
 

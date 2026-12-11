@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { canonicalJson } from "./canonical-json.js";
-import type { JsonValue } from "./canonical-json.js";
+import { canonicalJson, type JsonValue } from "./canonical-json.js";
 export { canonicalJson, CanonicalJsonError } from "./canonical-json.js";
 export type { JsonPrimitive, JsonValue } from "./canonical-json.js";
 /** Key-order-free equality by canonical JSON; a value it cannot encode (`undefined`, a non-finite number) is never equal. */

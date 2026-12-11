@@ -79,17 +79,15 @@ function scopeVersion(store: WorkbenchSqlStore, repoKey: string, lineRef: string
     WHERE kf.repo_key = ? AND kf.line_ref = ? AND kf.kind = 'note' ORDER BY kf.path`).get(repoKey, lineRef, query, repoKey, lineRef) as { sig: string };
   return hashSourceVersion([query, scoped.sig]);
 }
-interface MemoryPageRequest {
+/** 三条 SQL 路径共用有界分页：多取一项判断是否有后续，游标只落在本页最后一条匹配项。 */
+function listMemoriesPaged(page: {
   readonly store: WorkbenchSqlStore;
   readonly req: KnowledgeMemoryQueryRequest;
   readonly rawQuery: string;
   readonly plan: MemoryQueryPlan;
   readonly sourceVersion: string;
   readonly maxItems: number;
-}
-
-/** 三条 SQL 路径共用有界分页：多取一项判断是否有后续，游标只落在本页最后一条匹配项。 */
-function listMemoriesPaged(page: MemoryPageRequest): Pick<KnowledgeMemoryQueryResult, 'status' | 'items' | 'nextCursor'> {
+}): Pick<KnowledgeMemoryQueryResult, 'status' | 'items' | 'nextCursor'> {
   const { store, req, rawQuery, plan, sourceVersion, maxItems } = page;
   const foldedQuery = plan.kind === 'empty' ? '' : plan.foldedQuery;
   const items: KnowledgeMemoryItem[] = [];

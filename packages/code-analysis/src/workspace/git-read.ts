@@ -100,22 +100,19 @@ type ProcessResult = {
   aborted: boolean;
 };
 
-type ProcessRequest = {
-  cwd: string;
-  args: readonly string[];
-  /** Exactly one validated OID plus newline for `cat-file --batch-check`; otherwise absent. */
-  stdin?: Buffer;
-  maxStdout: number;
-  signal: AbortSignal;
-};
-
 /**
  * Run one fixed `git` subprocess. stdout is bounded while it streams; abort, timeout or an
  * output bound kills the real child and still waits for its `close`, so the caller can release
  * the root handle only after the process actually exited. No shell, argv is never model text,
  * and stderr is only retained as a fixed-prefix diagnostic (never a whole unbounded log).
  */
-function runGitProcess(request: ProcessRequest): Promise<ProcessResult> {
+function runGitProcess(request: {
+  cwd: string;
+  args: readonly string[];
+  stdin?: Buffer;
+  maxStdout: number;
+  signal: AbortSignal;
+}): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
     if (request.signal.aborted) {
       resolve({ code: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), stdoutOverflow: false, stderrOverflow: false, timedOut: false, aborted: true });
@@ -185,11 +182,6 @@ export type GitProjectFileListing =
   | { kind: 'not_repository' }
   | { kind: 'unusable'; reason: string };
 
-type WorkTreeProbe =
-  | { kind: 'work_tree' }
-  | { kind: 'not_repository' }
-  | { kind: 'unusable'; reason: string };
-
 /** Short reasons for a Git that could not even start; they surface as `git 不能用：<reason>`. */
 const gitUnusableReason = (error: unknown): string => {
   const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
@@ -215,7 +207,10 @@ const isNotRepository = (result: ProcessResult): boolean =>
  * a non-zero exit is `not_repository` only when Git itself says so; any other failure (for
  * example a corrupt `.git/config`) is unusable with its exit status and a cut of stderr.
  */
-async function probeWorkTree(cwd: string, signal: AbortSignal): Promise<WorkTreeProbe> {
+async function probeWorkTree(
+  cwd: string,
+  signal: AbortSignal,
+): Promise<{ kind: 'work_tree' } | { kind: 'not_repository' } | { kind: 'unusable'; reason: string }> {
   let result: ProcessResult;
   try { result = await runGitProcess({ cwd, args: ['rev-parse', '--is-inside-work-tree'], maxStdout: 8192, signal }); }
   catch (error) { return { kind: 'unusable', reason: gitUnusableReason(error) }; }
@@ -285,14 +280,15 @@ async function runProjectListing(
   return { kind: 'listed', paths: decodeProjectListing(result.stdout, signal) };
 }
 
-type RepositoryContext = { cwd: string; objectFormat: 'sha1' | 'sha256' };
-
 /**
  * The reported top-level must have the same device/inode as the open authorized root;
  * a parent-repository root is rejected, while an alias resolving to that same directory
  * is accepted.
  */
-async function openRepository(handle: FileHandle, signal: AbortSignal): Promise<WorkspaceResult<RepositoryContext>> {
+async function openRepository(
+  handle: FileHandle,
+  signal: AbortSignal,
+): Promise<WorkspaceResult<{ cwd: string; objectFormat: 'sha1' | 'sha256' }>> {
   const cwd = handleCwd(handle);
   const top = await runGitProcess({ cwd, args: ['rev-parse', '--show-toplevel'], maxStdout: 8192, signal });
   if (top.aborted) return cancelled();
@@ -314,10 +310,12 @@ async function openRepository(handle: FileHandle, signal: AbortSignal): Promise<
   return { status: 'ready', value: { cwd, objectFormat } };
 }
 
-type ObjectProbe = { kind: 'missing' } | { kind: 'object'; objectType: string; size: number };
-
 /** One machine response for exactly one OID; missing is only the literal `<oid> missing` line. */
-async function probeObject(cwd: string, objectId: string, signal: AbortSignal): Promise<WorkspaceResult<ObjectProbe>> {
+async function probeObject(
+  cwd: string,
+  objectId: string,
+  signal: AbortSignal,
+): Promise<WorkspaceResult<{ kind: 'missing' } | { kind: 'object'; objectType: string; size: number }>> {
   const result = await runGitProcess({ cwd, args: ['cat-file', '--batch-check'],
     stdin: Buffer.from(objectId + '\n', 'ascii'), maxStdout: 8192, signal });
   if (result.aborted) return cancelled();

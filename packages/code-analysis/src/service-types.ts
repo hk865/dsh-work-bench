@@ -4,7 +4,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { extname, posix, relative, resolve } from 'node:path';
-import type { ArchitectureSourceSnapshotV1 } from './contracts/architecture-source.js';
 import type { CoreCallContext } from './contracts/core/call-context.js';
 import type { WorkspaceRef } from './contracts/ledger.js';
 import { PathBoundary } from './path-boundary.js';
@@ -99,20 +98,6 @@ export interface IncrementalFileGraphOptions {
   readonly deletedPaths?: readonly string[];
   /** 可选新鲜度策略（默认继承服务配置）。 */
   readonly freshnessMode?: FreshnessMode;
-}
-
-/** `listWorktreeChangedPaths` 参数。 */
-export interface WorktreeChangedPathsOptions {
-  /** 是否过滤 `.workbench/` 目录路径。 */
-  readonly excludeKnowledgeDir?: boolean;
-  /** 基线提交 OID 或 ref。 */
-  readonly baseCommit?: string;
-  /**
-   * 差异模式：
-   * - `merge_base`（默认）：基于 `baseCommit...HEAD` 仅计算工作分支相对共同祖先的自有改动（用于碰撞归属，防止主线单侧新增文件误报为 Worktree 删除）；
-   * - `direct`：基于 `baseCommit..HEAD` 计算两树之间的精确端到端差异（用于与指定 Base OID 对齐的增量构图）。
-   */
-  readonly diffMode?: 'merge_base' | 'direct';
 }
 
 /** 文件依赖图缓存命中与容量统计。 */

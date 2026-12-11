@@ -98,7 +98,6 @@ function extractSingleFileDupFacts(path: string, text: string): CachedFileFacts 
 }
 
 type Occurrence = DuplicateLocationV1 & { isNew: boolean };
-type LiteralOccurrence = Occurrence & { preview: string; length: number; digest: string };
 
 const locationOrder = (left: DuplicateLocationV1, right: DuplicateLocationV1): number =>
   left.path < right.path ? -1 : left.path > right.path ? 1 : left.line - right.line;
@@ -177,7 +176,7 @@ export async function duplicateCandidates(
 
   const candidates: DuplicateCandidateV1[] = [];
   const definitions: Array<DuplicateLocationV1 & { name: string; isNew: boolean }> = [];
-  const literals: LiteralOccurrence[] = [];
+  const literals: Array<Occurrence & { preview: string; length: number; digest: string }> = [];
 
   for (const file of material.after.files) {
     const facts = afterFactsByPath.get(file.path)!;

@@ -14,8 +14,8 @@ import {
   parseAnchorString,
   type EdgeAnchorV1,
   type NodeAnchorV1,
-  type NoteAnchorV1,
   type NoteFileV1,
+  type NoteTrustState,
 } from './codec.js';
 import type { SupersedesIssue } from './doc-linter.js';
 import { pathOwnershipOf } from './formal-diff.js';
@@ -40,7 +40,6 @@ import type {
   VerifyReason,
   VerifyState,
 } from './service-types.js';
-import type { NoteTrustState } from './codec.js';
 
 const DEFAULT_SEARCH_MD_BYTES = 8 * 1024;
 const DEFAULT_DOC_PAGE_BYTES = 12 * 1024;
@@ -533,8 +532,9 @@ export function renderModuleDocView(input: {
     },
   ];
 
-  type DocBlock = { chapterTitle?: string; noteId?: string; text: string };
-  const blocks: DocBlock[] = [{ text: headerLines.join('\n') }];
+  const blocks: Array<{ chapterTitle?: string; noteId?: string; text: string }> = [
+    { text: headerLines.join('\n') },
+  ];
 
   if (orderedPrimary.length > 0) {
     for (let i = 0; i < orderedPrimary.length; i += 1) {
@@ -971,18 +971,16 @@ export function renderTreeView(input: {
     return { kept, foldedTypeOnly };
   };
 
-  interface TreeChildEntry {
-    readonly kind: 'cycle' | 'seen' | 'node';
-    readonly edge: TreeEdgeRecord;
-    readonly neighbor: string;
-    readonly nodeBox?: TreeNodeBox;
-  }
-
   interface TreeNodeBox {
     readonly nodeKey: string;
     readonly currentDepth: number;
     readonly stoppedAsHub: boolean;
-    readonly children: TreeChildEntry[];
+    readonly children: Array<{
+      readonly kind: 'cycle' | 'seen' | 'node';
+      readonly edge: TreeEdgeRecord;
+      readonly neighbor: string;
+      readonly nodeBox?: TreeNodeBox;
+    }>;
     tailNotes: string[];
   }
 
@@ -1286,13 +1284,12 @@ export function renderTraceView(input: {
     const worstDestNote = pickWorstNote(destAttached);
 
     // 统一证据归约：取边存在性上限、边附着笔记、落点笔记与借用 flow 基线中的最弱有效状态，绝不让某一方 verified 掩盖另一方过期或缺失。
-    type StepEvidenceCandidate = {
+    const candidates: Array<{
       status: EffectiveNoteStatus;
       badge: string;
       note?: IndexedNoteSummary;
       priority: number;
-    };
-    const candidates: StepEvidenceCandidate[] = [];
+    }> = [];
     if (edgeStatus === 'gap') {
       candidates.push({ status: 'stale', badge: 'stale:gap', priority: 0 });
     } else if (edgeStatus === 'type_only') {

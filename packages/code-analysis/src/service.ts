@@ -3,21 +3,16 @@
  * 并委托专用子模块执行符号查询、外部引用聚合、文件图与工作区 diff 分析。
  */
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { extname, posix, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import * as ts from 'typescript';
-
-const execFileAsync = promisify(execFile);
 import type { ArchitectureSourceSnapshotV1 } from './contracts/architecture-source.js';
 import type { CoreCallContext } from './contracts/core/call-context.js';
-import { messageOf } from './contracts/error-message.js';
 import type { WorkspaceRef } from './contracts/ledger.js';
 import { withinKnowledgeDirectory } from './contracts/knowledge.js';
 import {
   ExternalFileFactCache,
   computeSymbolSignatureMapForWorkspace,
-  diffSymbolSignatureMaps,
   listFileExternalSymbolsForWorkspace,
 } from './external-symbols.js';
 import {
@@ -40,16 +35,12 @@ import {
   normalizeQueryPathArg,
   normalizeWorkspaceRelPath,
   scopeIdFor,
-  truncateUtf8,
   workspaceIdFor,
   type BashProbeDirtyResult,
   type CodeAnalysisServiceOptions,
-  type CodeLanguage,
   type CompactSymbolHit,
   type ExternalSymbolCacheStats,
-  type ExternalSymbolReferenceSite,
   type ExternalSymbolsHost,
-  type ExternalSymbolSummary,
   type FileAccessEvent,
   type FileExternalSymbolsResult,
   type FileGraphCacheStats,
@@ -59,12 +50,9 @@ import {
   type FreshnessMode,
   type GitBlobInfo,
   type IncrementalFileGraphOptions,
-  type SymbolOperation,
   type SymbolQueryHost,
   type SymbolQueryOptions,
   type SymbolQueryResult,
-  type SymbolSignatureDiff,
-  type SymbolSignatureEntry,
   type WorkspaceDiffChange,
   type WorkspaceDiffOptions,
   type WorkspaceDiffResult,
@@ -75,7 +63,6 @@ import { PersistentCodeSymbolIndex } from './symbol-index.js';
 import {
   captureWorktreeTreeOid,
   cleanupWorkspaceProbeEnv,
-  getWorkspaceProbeGitEnv,
   probeDirtyPathsCore,
 } from './tree-probe.js';
 import { createWorkspaceAccessFactory } from './workspace/access.js';
@@ -100,51 +87,9 @@ import { WorkingSetCodeIndex } from './workspace/working-set-index.js';
 import { gitBlobId, pickObjectFormat, readHead, readRef } from './workspace/workspace-change-capture.js';
 import { createWorkspaceTools, DEFAULT_WORKSPACE_LIMITS, type WorkspaceToolsHandle } from './workspace/workspace-tools.js';
 
-export {
-  BASH_PROBE_MAX_INCREMENTAL_PATHS,
-  DEFAULT_DIFF_MAX_BYTES,
-  detectLanguage,
-  formatDiffSummary,
-  getPythonScriptDigest,
-  mapCppRowToCompactHit,
-  matchesSubstring,
-  MAX_PATH_INVALIDATION_KEYS,
-  nativeSymbolsToHits,
-  normalizeQueryPathArg,
-  normalizeWorkspaceRelPath,
-  scopeIdFor,
-  toCompactHit,
-  TREE_CAPTURE_TIMEOUT_MS,
-  truncateUtf8,
-  workspaceIdFor,
-  type BashProbeDirtyResult,
-  type CodeAnalysisServiceOptions,
-  type CodeLanguage,
-  type CompactSymbolHit,
-  type ExternalSymbolCacheStats,
-  type ExternalSymbolReferenceSite,
-  type ExternalSymbolsHost,
-  type ExternalSymbolSummary,
-  type FileAccessEvent,
-  type FileExternalSymbolsResult,
-  type FileGraphCacheStats,
-  type FileGraphOptions,
-  type FileGraphResult,
-  type FileSymbolSignatureMapResult,
-  type FreshnessMode,
-  type GitBlobInfo,
-  type IncrementalFileGraphOptions,
-  type SymbolOperation,
-  type SymbolQueryHost,
-  type SymbolQueryOptions,
-  type SymbolQueryResult,
-  type SymbolSignatureDiff,
-  type SymbolSignatureEntry,
-  type WorkspaceDiffChange,
-  type WorkspaceDiffOptions,
-  type WorkspaceDiffResult,
-  type WorkspaceEntry,
-} from './service-types.js';
+const execFileAsync = promisify(execFile);
+
+export * from './service-types.js';
 export { computeSymbolSignatureMapFromBytes, computeSymbolSurfaceDigest, diffSymbolSignatureMaps } from './external-symbols.js';
 export { captureWorktreeTreeOid, cleanupWorkspaceProbeEnv, getWorkspaceProbeGitEnv } from './tree-probe.js';
 

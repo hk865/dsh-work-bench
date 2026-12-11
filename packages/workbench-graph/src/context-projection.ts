@@ -364,22 +364,20 @@ function buildAnomalySummary(
   return parts.length > 0 ? parts.join('；') : undefined;
 }
 
-interface BuiltinBatchResult {
-  readonly status: 'ready' | 'empty' | 'stale' | 'unavailable';
-  readonly sourceId: string;
-  readonly sourceVersion: string;
-  readonly items: readonly KnowledgeMemoryItem[];
-  readonly extraAnomalies: readonly string[];
-  readonly reason?: string;
-}
-
 async function loadBuiltinSlice(
   backend: ContextProjectionBackend,
   binding: RoleContextBinding,
   lineRef: string,
   req: ContextSliceRequest,
   signal?: AbortSignal,
-): Promise<BuiltinBatchResult> {
+): Promise<{
+  readonly status: 'ready' | 'empty' | 'stale' | 'unavailable';
+  readonly sourceId: string;
+  readonly sourceVersion: string;
+  readonly items: readonly KnowledgeMemoryItem[];
+  readonly extraAnomalies: readonly string[];
+  readonly reason?: string;
+}> {
   if (req.slice === 'architecture_summary') {
     const catalog = await backend.loadArchitectureForProjection(binding.workspaceRoot, lineRef, signal);
     if (catalog.status === 'missing') {

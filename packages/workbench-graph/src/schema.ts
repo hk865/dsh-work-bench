@@ -321,11 +321,9 @@ export function createStandaloneSqlStore(dbPath = ':memory:'): StandaloneSqlStor
   };
 }
 
-type KvSchemaBinding =
-  | { present: false }
-  | { present: true; keyCol: 'k' | 'key'; valCol: 'v' | 'value'; rawVersion: string | null };
-
-function inspectKvSchema(db: DatabaseSync): KvSchemaBinding {
+function inspectKvSchema(
+  db: DatabaseSync,
+): { present: false } | { present: true; keyCol: 'k' | 'key'; valCol: 'v' | 'value'; rawVersion: string | null } {
   const kvRow = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kv'")
     .get() as { name?: string } | undefined;

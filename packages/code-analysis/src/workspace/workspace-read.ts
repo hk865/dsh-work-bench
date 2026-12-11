@@ -15,8 +15,7 @@ import type { CapturedWorkspaceComparison, CaptureContentScope, ReadWorkspaceReq
 /** Upper bound for one comparison response; it is never returned partially. */
 export const MAX_COMPARISON_BYTES = 8 * 1024 * 1024;
 
-type ContentFile = { path: string; digest: string };
-export type ContentManifest = ReadonlyMap<string, ContentFile>;
+export type ContentManifest = ReadonlyMap<string, { path: string; digest: string }>;
 
 const rejected = <T>(code: 'invalid' | 'forbidden' | 'not_found' | 'source_stale' | 'capacity' | 'unsupported' | 'unavailable' | 'cancelled', reason: string): WorkspaceResult<T> =>
   ({ status: 'rejected', code, reason });

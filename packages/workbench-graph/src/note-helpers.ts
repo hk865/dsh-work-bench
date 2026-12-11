@@ -1,15 +1,10 @@
 /** `@dsh-workbench/workbench-graph` 笔记哈希/待核验状态投影、路径边界、安全写入与响应裁剪辅助函数。 */
 
 import { execFile } from 'node:child_process';
-
 import { createHash, randomUUID } from 'node:crypto';
-
 import { lstat, mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-
 import { join, posix, resolve, sep } from 'node:path';
-
 import { promisify } from 'node:util';
-
 import {
   PathBoundary,
   computeSymbolSignatureMapFromBytes,
@@ -19,26 +14,20 @@ import {
   type CodeAnalysisService,
   type FileSymbolSignatureMapResult,
 } from '@dsh-workbench/code-analysis';
-
 import {
   ARCHITECTURE_FILE_PATH,
   MODULES_DIRECTORY,
   NOTES_DIRECTORY,
   formatAnchorString,
   isSafeCatalogPath,
-  parseAnchorString,
   type EdgeAnchorV1,
-  type ModuleFileV1,
   type NodeAnchorV1,
   type NoteBasisPolicy,
   type NoteFileV1,
   type NoteTrustState,
 } from './codec.js';
-
 import { pathOwnershipOf } from './formal-diff.js';
-
 import {
-  BASIS_PENDING_REASONS,
   KNOWLEDGE_DENIED_PREFIXES,
   MAX_KNOWLEDGE_FILE_BYTES,
   MAX_OUTPUT_BYTES,
@@ -53,6 +42,14 @@ import {
   type VerifyReason,
   type VerifyState,
 } from './service-types.js';
+
+/** 依据文件漂移相关的待核验原因集合。 */
+export const BASIS_PENDING_REASONS = new Set<PendingVerifyReason>([
+  'basis_changed',
+  'basis_missing',
+  'basis_access_error',
+  'basis_unbaselined',
+]);
 
 /** 允许将笔记置为 `verified` 或声明 `supersedes` 替代链的受信任角色集合。 */
 export const TRUSTED_VERIFIER_ROLES: ReadonlySet<string> = new Set(['scribe', 'human']);
@@ -331,7 +328,7 @@ export function hasDecodeError(meta: Record<string, unknown>): boolean {
   return typeof meta['decodeError'] === 'string' && meta['decodeError'].length > 0;
 }
 
-export function noteBucketFromRelPath(relPath: string): string | null {
+function noteBucketFromRelPath(relPath: string): string | null {
   if (!relPath.startsWith(`${NOTES_DIRECTORY}/`)) return null;
   const rest = relPath.slice(NOTES_DIRECTORY.length + 1);
   const slash = rest.indexOf('/');
@@ -534,7 +531,7 @@ export function ftsTrigramPhrase(query: string): string {
   return `"${query.replaceAll('"', '""')}"`;
 }
 
-export function sanitizeModuleId(raw: string): string {
+function sanitizeModuleId(raw: string): string {
   const cleaned = raw
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
@@ -639,10 +636,6 @@ export interface BasisHashCheckResult {
   errors: BasisAccessFailure[];
 }
 
-export interface ComputeBasisHashesOptions {
-  onFileBytes?: (relPath: string, bytes: Uint8Array, sha1: string) => void | Promise<void>;
-}
-
 export type BasisPathStatus = 'ok' | 'changed' | 'missing' | 'unbaselined' | 'error';
 
 export interface EvaluateNoteBasisFreshnessInput {
@@ -689,7 +682,9 @@ export function classifyFsReadError(error: unknown): 'missing' | 'too_large' | '
 export async function computeBasisHashes(
   realRoot: string,
   basisFiles: readonly string[],
-  opts: ComputeBasisHashesOptions = {},
+  opts: {
+    onFileBytes?: (relPath: string, bytes: Uint8Array, sha1: string) => void | Promise<void>;
+  } = {},
 ): Promise<BasisHashCheckResult> {
   const hashes: Record<string, string> = {};
   const missing: string[] = [];
@@ -816,7 +811,7 @@ export async function evaluateNoteBasisFreshness(
 const MAX_PER_SYMBOL_DIGESTS_PER_FILE = 12;
 
 /** 将符号签名映射压缩为笔记头部存储格式（超过 12 个导出或含特殊键时折叠为 `*` 表面摘要）。 */
-export function compressSymbolSignatureMap(byName: Readonly<Record<string, string>>): Record<string, string> | undefined {
+function compressSymbolSignatureMap(byName: Readonly<Record<string, string>>): Record<string, string> | undefined {
   const count = Object.keys(byName).length;
   if (count === 0) return undefined;
   if (count > MAX_PER_SYMBOL_DIGESTS_PER_FILE || Object.hasOwn(byName, '*') || Object.hasOwn(byName, '')) {

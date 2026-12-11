@@ -34,7 +34,6 @@ import {
 } from './status-reducer.js';
 import {
   UnknownCallReviewStore,
-  type UnknownCallReviewDecision,
   type UnknownCallReviewObservation,
   type UnknownCallReviewRecord,
   type UnknownCallReviewStatus,

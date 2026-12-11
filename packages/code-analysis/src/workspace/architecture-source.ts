@@ -1,7 +1,6 @@
 import { canonicalJson, sha256Hex } from '../contracts/fingerprint.js';
 import { ownerNodesOf, ownershipRuleOf, type OwnershipV1 } from '../contracts/architecture-catalog.js';
-import type { ArchitectureSourceSnapshotV1, ArchitectureSourceMapping } from '../contracts/architecture-source.js';
-import { architectureSourceIssues, compactUnresolvedLines } from '../contracts/architecture-source.js';
+import { architectureSourceIssues, compactUnresolvedLines, type ArchitectureSourceMapping, type ArchitectureSourceSnapshotV1 } from '../contracts/architecture-source.js';
 import type { CodeGraphEdge, CodeGraphNode } from '../contracts/architecture-inspection.js';
 
 /** Frozen material needed to collapse explicit baseline mappings into a source graph. */

@@ -1,29 +1,13 @@
 /**
  * `@dsh-workbench/workbench-ui` 架构目录、观察图、工作范围与语义链接/流投影函数。
  */
-import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
-import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
-import type { GateRunRecord, UnknownCallReviewRecord } from '@dsh-workbench/quality-gate';
+import type { EpicRecord } from '@dsh-workbench/roles-epic';
 import type {
-  EpicDagNode,
-  EpicNodeDisposition,
-  EpicNodeRun,
-  EpicNodeStatus,
-  EpicRecord,
-  EpicStatus,
-  RolesEpicService,
-} from '@dsh-workbench/roles-epic';
-import {
-  formatAnchorString,
-  type KnowledgeDriftReport,
-  type LoadedArchitectureCatalog,
-  type ModuleFileV1,
-  type SemanticFlowRecord,
-  type SemanticLinkRecord,
+  LoadedArchitectureCatalog,
+  ModuleFileV1,
+  SemanticFlowRecord,
+  SemanticLinkRecord,
 } from '@dsh-workbench/workbench-graph';
 import type {
   AdoptedArchitecture,
@@ -43,15 +27,8 @@ import type {
   ArchitectureWorkScopeV1,
 } from '../contracts/architecture-search.js';
 import type { VersionPin } from '../contracts/core/identity.js';
-import type {
-  DecisionOptionV1,
-  DecisionSourceV1,
-  DecisionSubjectV1,
-  NoticeCategoryV1,
-  NoticePositionV1,
-} from '../contracts/goal-decisions.js';
+import type { DecisionSubjectV1 } from '../contracts/goal-decisions.js';
 import type { CoreScope } from '../contracts/host-http.js';
-import type { KnowledgeCommitStatus } from '../contracts/knowledge.js';
 import {
   isSemanticRelation,
   type LinkEndRequestV1,
@@ -60,55 +37,12 @@ import {
   type NoteAnchorV1,
   type SemanticRelationV1,
 } from '../contracts/note.js';
-import type {
-  AcceptanceObligation,
-  Disposition,
-  Phase,
-  PlanRevisionSnapshot,
-  PlanStage,
-  PlanTaskAssignment,
-  RuntimeTask,
-  TaskDispositionChangeV1,
-} from '../contracts/plan.js';
-import type { PlatformDutyV1 } from '../contracts/platform-duty.js';
-import type { QueryJobRef, QueryRoundKind } from '../contracts/query-job.js';
-import type { RoleLineDutyV1 } from '../contracts/role-line-duties.js';
-import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES } from '../contracts/role-line-duties.js';
-import type { SemanticEndV1, SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '../contracts/semantic-layer.js';
-import type { TaskGraph, TaskRow } from '../contracts/task-graph.js';
-import type {
-  LineControlV1,
-  LineNameV1,
-  LineOwnStateV1,
-  LineRowV1,
-  LineStatusV1,
-  WorkLineDetailV1,
-  WorkLineListV1,
-} from '../contracts/work-line.js';
-import type { UncommittedFileV1 } from '../contracts/workspace-files.js';
-
 import { pathOwnershipOf } from '../contracts/path-ownership.js';
+import type { SemanticEndV1, SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '../contracts/semantic-layer.js';
 import {
-  buildDefaultRoleLimits,
-  cursorFromIso,
-  dutyForRoleName,
-  dutyTitleCn,
-  gateFeedbackText,
   makeGoalRef,
-  mapEpicToDisplayPhase,
-  mapNodeStatusToPhase,
-  MAX_LIST_FILES,
-  MAX_READ_FILE_BYTES,
-  nodeSummaryText,
-  presetSessionId,
   sha256Hex,
-  SKIP_WALK_DIRS,
   type CachedFileGraph,
-  type UiCommandRun,
-  type UiRequestRound,
-  type UiRequestThread,
-  type UiRuleRecord,
-  type WorkspaceRegistration,
 } from './shared.js';
 
 /** 从 LoadedArchitectureCatalog 提取正式 ModuleDefinition 列表与前端所需的 AdoptedArchitecture。 */
@@ -437,18 +371,8 @@ export interface OverlayCollisionReport {
   detectedAt: string;
 }
 
-/** `roles-epic` 派发器发出的碰撞事件结构（跨包鸭子类型端口）。 */
-export interface OverlayCollisionEventLike {
-  type?: 'overlay_collision';
-  epicId?: string;
-  trigger?: 'boundary_changed' | 'contract_changed' | 'worktree_merge_conflict';
-  affectedNodeIds?: readonly string[];
-  collisions: readonly OverlayCollisionItem[];
-  detectedAt?: string;
-}
-
 /** `WorkbenchGraphService` 可选 Overlay 读取与碰撞检测鸭子类型端口。 */
-export interface WorkbenchGraphOverlayPort {
+interface WorkbenchGraphOverlayPort {
   listWorktreeOverlays?(
     workspaceRoot: string,
     filter?: { epicId?: string },
@@ -457,21 +381,6 @@ export interface WorkbenchGraphOverlayPort {
     workspaceRoot: string,
     filter?: { epicId?: string },
   ): Promise<OverlayCollisionReport> | OverlayCollisionReport;
-}
-
-/** `RolesEpicService` 可选 Overlay 碰撞查询鸭子类型端口。 */
-export interface RolesEpicOverlayPort {
-  listOverlayCollisions?(
-    epicId?: string,
-  ): Promise<readonly (OverlayCollisionEventLike | OverlayCollisionItem)[]> | readonly (OverlayCollisionEventLike | OverlayCollisionItem)[];
-  getEpic?(epicId: string): EpicRecord | null | undefined;
-}
-
-/** `buildArchitectureWorkScope` 的可选 Overlay 投影参数。 */
-export interface ArchitectureWorkScopeOverlayOptions {
-  overlays?: readonly WorktreeOverlaySummary[];
-  collisions?: readonly OverlayCollisionItem[];
-  overlayAvailability?: 'ready' | 'unavailable';
 }
 
 /** `architecture/work-scope` 扩展工作范围响应结构（向后兼容 `ArchitectureWorkScopeV1`）。 */
@@ -662,7 +571,24 @@ export async function collectAggregatedOverlayCollisions(
 }> {
   const epicId = opts?.epicId || undefined;
   const graphPort = workbenchGraph as WorkbenchGraphOverlayPort | undefined;
-  const rolesPort = rolesEpic as RolesEpicOverlayPort | undefined;
+  type OverlayCollisionEntry =
+    | {
+        type?: 'overlay_collision';
+        epicId?: string;
+        trigger?: 'boundary_changed' | 'contract_changed' | 'worktree_merge_conflict';
+        affectedNodeIds?: readonly string[];
+        collisions: readonly OverlayCollisionItem[];
+        detectedAt?: string;
+      }
+    | OverlayCollisionItem;
+  const rolesPort = rolesEpic as
+    | {
+        listOverlayCollisions?(
+          epicId?: string,
+        ): Promise<readonly OverlayCollisionEntry[]> | readonly OverlayCollisionEntry[];
+        getEpic?(epicId: string): EpicRecord | null | undefined;
+      }
+    | undefined;
   const hasGraphDetect = typeof graphPort?.detectOverlayCollisions === 'function';
   const hasEpicList = typeof rolesPort?.listOverlayCollisions === 'function';
 
@@ -692,7 +618,6 @@ export async function collectAggregatedOverlayCollisions(
   let detectedAt: string | null = null;
   let anySucceeded = false;
   let graphLiveReportSucceeded = false;
-  const activeOverlayLineRefs = new Set<string>();
   const epicById = new Map((opts?.epics ?? []).map((e) => [e.id, e]));
 
   if (hasGraphDetect) {
@@ -706,7 +631,6 @@ export async function collectAggregatedOverlayCollisions(
         if (report.detectedAt) detectedAt = report.detectedAt;
         const overlayEpicByLineRef = new Map<string, string>();
         for (const ov of report.overlays ?? []) {
-          activeOverlayLineRefs.add(ov.lineRef);
           if (ov.epicId) overlayEpicByLineRef.set(ov.lineRef, ov.epicId);
         }
         for (const col of report.collisions ?? []) {
@@ -727,7 +651,7 @@ export async function collectAggregatedOverlayCollisions(
       if (Array.isArray(rawEvents)) {
         anySucceeded = true;
         const resolvedRoot = path.resolve(workspaceRoot);
-        for (const entry of rawEvents) {
+        for (const entry of rawEvents as readonly OverlayCollisionEntry[]) {
           if (entry && typeof entry === 'object' && 'collisions' in entry && Array.isArray(entry.collisions)) {
             if (epicId && entry.epicId && entry.epicId !== epicId) continue;
             const ep = entry.epicId
@@ -738,15 +662,14 @@ export async function collectAggregatedOverlayCollisions(
 
             // 实时图雷达可用时，非 merge 历史事件以实时覆盖层为准，禁止任何历史残留复活；
             // 仅 `worktree_merge_conflict` 独立保留，且无论是否存在其它活跃 overlay 都必须绑定未结算 Affected 节点。
-            const trigger = (entry as { trigger?: string }).trigger;
-            const isMergeConflict = trigger === 'worktree_merge_conflict';
+            const isMergeConflict = entry.trigger === 'worktree_merge_conflict';
             if (graphLiveReportSucceeded && !isMergeConflict) {
               continue;
             }
             if (entry.detectedAt && (!detectedAt || entry.detectedAt > detectedAt)) {
               detectedAt = entry.detectedAt;
             }
-            const eventAffectedIds = (entry as { affectedNodeIds?: readonly string[] }).affectedNodeIds ?? [];
+            const eventAffectedIds = entry.affectedNodeIds ?? [];
             for (const col of entry.collisions as readonly OverlayCollisionItem[]) {
               if (isMergeConflict) {
                 if (!ep) continue;
@@ -882,7 +805,11 @@ export function buildArchitectureWorkScope(
   scope: CoreScope,
   epics: readonly EpicRecord[],
   loadedCatalog: LoadedArchitectureCatalog | null,
-  overlayOpts?: ArchitectureWorkScopeOverlayOptions,
+  overlayOpts?: {
+    overlays?: readonly WorktreeOverlaySummary[];
+    collisions?: readonly OverlayCollisionItem[];
+    overlayAvailability?: 'ready' | 'unavailable';
+  },
 ): ArchitectureWorkScopeWithOverlayV1 {
   const overlayAvailability: 'ready' | 'unavailable' =
     overlayOpts?.overlayAvailability === 'unavailable'
