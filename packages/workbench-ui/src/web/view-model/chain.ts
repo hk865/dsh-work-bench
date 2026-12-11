@@ -715,10 +715,10 @@ export function adaptChain(source: ChainSource, ui: ChainUi): ChainData {
     return {
       ordinal,
       runRef: run.run.ref,
-      statusWord: RUN_STATUS_WORD[run.run.status] ?? run.run.status,
+      statusWord: RUN_STATUS_WORD[run.run?.status] ?? run.run?.status ?? '',
       outcomeWord: run.run.outcome === null ? null : RUN_RESULT_WORD[run.run.outcome] ?? run.run.outcome,
-      startedAt: run.attempt.startedAt ?? (item !== null && item.kind === 'execution' ? item.startedAt : null),
-      endedAt: run.attempt.endedAt,
+      startedAt: run.attempt?.startedAt ?? run.run?.startedAt ?? (item !== null && item.kind === 'execution' ? item.startedAt : null),
+      endedAt: run.attempt?.endedAt ?? run.run?.endedAt ?? null,
       requeue,
       brief: briefRows === null ? null : { rows: briefRows },
       steps: source.runStepsByRun.get(run.run.ref.runId) ?? null,

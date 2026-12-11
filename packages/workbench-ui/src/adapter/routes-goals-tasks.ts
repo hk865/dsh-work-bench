@@ -138,6 +138,7 @@ export async function handleGoalsTasksRoute(
           pending: false,
           draft: null,
         }));
+        const accepted = ctx.answeredCards.get(`delivery-accepted:${epic.id}`);
         return okReady({
           goal: {
             revision: Math.max(1, epic.revision ?? 1),
@@ -146,7 +147,7 @@ export async function handleGoalsTasksRoute(
             objective: epic.objective ? `${epic.title}\n\n${epic.objective}` : epic.title,
           },
           phaseRevision: 1,
-          acceptance: epic.status === 'done' ? { kind: 'accepted', acceptedAt: epic.updatedAt } : null,
+          acceptance: accepted ? { kind: 'accepted', acceptedAt: accepted.respondedAt } : null,
           nodes,
           secretary,
         });
@@ -345,7 +346,21 @@ export async function handleGoalsTasksRoute(
         return okCommitted({ confirmed: true });
       }
 
-      case 'goals/accept-delivery':
+      case 'goals/accept-delivery': {
+        const gid = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
+        const { epic } = ctx.getEpicAndGates(ws, gid);
+        if (!epic) return reject(404, 'not_found', `目标 ${gid} 不存在`);
+        const acceptKey = `delivery-accepted:${epic.id}`;
+        if (ctx.answeredCards.has(acceptKey)) {
+          return reject(400, 'invalid', 'the delivery was already accepted');
+        }
+        const acceptedAt = new Date().toISOString();
+        ctx.answeredCards.set(acceptKey, { optionId: 'accept_delivery', text: '', respondedAt: acceptedAt });
+        await ctx.saveLocalState(ws);
+        ctx.emitChange(scope.projectId, ['goals', 'tasks']);
+        return okCommitted({ accepted: true, acceptedAt });
+      }
+
       case 'goals/accept-partial': {
         const gid = asStr(asRec(input.goalRef).goalId);
         const epic = ctx.rolesEpic?.getEpic(gid);

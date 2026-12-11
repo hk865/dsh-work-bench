@@ -393,12 +393,17 @@ export async function handleExecutionsRoute(
         } as const;
         const outcome = attempt ? attemptOutcomes[attempt.status]
           : node?.status === 'done' ? 'completed' : node?.status === 'failed' ? 'failed' : null;
+        const startedAt = attempt?.startedAt ?? epic?.createdAt ?? new Date().toISOString();
+        const endedAt = attempt?.finishedAt ?? null;
+        const plan = { planId: `plan-${gid || 'default'}`, planRevision: Math.max(1, epic?.revision ?? 1) };
         return okReady({
+          attempt: { startedAt, endedAt },
+          plan,
           run: {
             ref: runRef,
             task: { projectId: scope.projectId, goalId: gid, taskId: node?.id ?? 'task-1' },
             workspaceSnapshot: { workspaceId: scope.workspaceId },
-            plan: { planId: `plan-${gid || 'default'}`, planRevision: Math.max(1, epic?.revision ?? 1) },
+            plan,
             controlState: null,
             roleBinding: {
               schemaVersion: 1,
@@ -408,8 +413,8 @@ export async function handleExecutionsRoute(
               bindingVersion: 1,
               policyRevision: '1',
             },
-            startedAt: attempt?.startedAt ?? epic?.createdAt ?? new Date().toISOString(),
-            endedAt: attempt?.finishedAt ?? null,
+            startedAt,
+            endedAt,
             status: (attempt ? attempt.status === 'running' : node?.status === 'active') ? 'running' : 'ended',
             outcome,
           },

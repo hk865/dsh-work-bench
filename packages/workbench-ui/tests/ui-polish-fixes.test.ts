@@ -171,6 +171,41 @@ describe('执行详情、历史文件与并行分支阶段', () => {
     ],
   };
 
+  it('已完成目标在用户确认后保存交付确认时间，并拒绝重复确认', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'workbench-delivery-'));
+    try {
+      const completed: EpicRecord = { ...epic, status: 'done' };
+      const adapter = new WorkbenchHostAdapter({
+        workspaces: [{ ...scope, root }],
+        rolesEpic: { getEpic: () => completed } as RolesEpicService,
+        persistUiState: true,
+      });
+      const goalRef = { goalId: completed.id };
+      const delivery = () => adapter.handleCorePost('goals/delivery', { scope, input: { goalRef } });
+      await expect(delivery()).resolves.toMatchObject({
+        httpStatus: 200, body: { status: 'ready', value: { acceptance: null } },
+      });
+
+      const result = await adapter.handleCorePost('goals/accept-delivery', { scope, input: { goalRef } });
+      expect(result).toMatchObject({
+        httpStatus: 200, body: { status: 'committed', value: { accepted: true, acceptedAt: expect.any(String) } },
+      });
+      const { acceptedAt } = (result.body as { value: { acceptedAt: string } }).value;
+      await expect(delivery()).resolves.toMatchObject({
+        httpStatus: 200, body: { status: 'ready', value: { acceptance: { kind: 'accepted', acceptedAt } } },
+      });
+      const state = JSON.parse(await readFile(join(root, '.workbench', 'local', 'ui-state.json'), 'utf8'));
+      expect(state.answeredCards).toContainEqual([
+        `delivery-accepted:${completed.id}`, { optionId: 'accept_delivery', text: '', respondedAt: acceptedAt },
+      ]);
+      await expect(adapter.handleCorePost('goals/accept-delivery', { scope, input: goalRef })).resolves.toMatchObject({
+        httpStatus: 400, body: { status: 'rejected', code: 'invalid', reason: 'the delivery was already accepted' },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('executions/history 返回历史记录字段并按运行引用筛选', async () => {
     const adapter = new WorkbenchHostAdapter({
       workspaces: [{ ...scope, root: tmpdir() }],
@@ -198,11 +233,15 @@ describe('执行详情、历史文件与并行分支阶段', () => {
     const readRun = (runId: string) => adapter.handleCorePost('executions/read', {
       scope, input: { aggregateType: 'Run', projectId: scope.projectId, goalId: epic.id, runId },
     });
-    await expect(readRun(first.runId)).resolves.toMatchObject({ httpStatus: 200, body: { value: { run: {
-      task: { taskId: 'task-b' }, workspaceSnapshot: { workspaceId: scope.workspaceId },
-      plan: { planId: 'plan-goal-a', planRevision: 4 }, controlState: null,
-      startedAt: first.startedAt, endedAt: first.finishedAt, outcome: 'failed',
-    } } } });
+    await expect(readRun(first.runId)).resolves.toMatchObject({ httpStatus: 200, body: { value: {
+      attempt: { startedAt: first.startedAt, endedAt: first.finishedAt },
+      plan: { planId: 'plan-goal-a', planRevision: 4 },
+      run: {
+        task: { taskId: 'task-b' }, workspaceSnapshot: { workspaceId: scope.workspaceId },
+        plan: { planId: 'plan-goal-a', planRevision: 4 }, controlState: null,
+        startedAt: first.startedAt, endedAt: first.finishedAt, outcome: 'failed',
+      },
+    } } });
     await expect(readRun(second.runId)).resolves.toMatchObject({ body: { value: { run: {
       startedAt: second.startedAt, endedAt: null, outcome: null,
     } } } });
