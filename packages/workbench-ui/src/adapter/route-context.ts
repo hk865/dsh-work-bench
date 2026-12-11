@@ -30,7 +30,17 @@ export interface SettingsState {
   resourceCaps: { memoryMaxMiB: number | null; tasksMax: number | null };
 }
 
+export interface SessionState {
+  lifecycle: 'active' | 'archived';
+  revision: number;
+  updatedAt: string;
+  handedOffTo?: string;
+  handoffs: Array<{ to: string; at: string }>;
+}
+
 export interface AdapterRouteContext {
+  readonly sessionStates: Map<string, SessionState>;
+  listWorkspaces(): readonly WorkspaceRegistration[];
   readonly fileGraphCache: Map<string, CachedFileGraph>;
   readonly requestThreads: UiRequestThread[];
   readonly answeredCards: Map<string, { optionId: string; text: string; respondedAt: string }>;

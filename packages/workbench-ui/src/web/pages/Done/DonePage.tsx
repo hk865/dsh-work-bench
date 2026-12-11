@@ -215,7 +215,7 @@ function DoneCentre({ read, ui, set, report, onReport, aux, patchMap }: CentrePr
         <GoalBarContainer page="done" goalId={goal} onCardChange={onCardChange}
           onReport={(lines) => push(...lines.map((line) => ({ goal, kind: 'sys' as const, icon: line.tick, text: line.text })))}
           view={nav?.selectedDisplay?.phase === 'COMPLETED' ? { to: '#delivery', title: '滚到交付' } : null}
-          decide={nav?.inbox.hasDecide ? { count: nav.inbox.decideText, target: { to: hrefOf('main', { goal }) } } : null} />
+          decide={nav?.inbox.hasDecide ? { count: nav.inbox.decideText, target: { to: hrefOf('decide', { goal }) } } : null} />
         {cardOpen && !ui.confirmOpen ? (
           <DecisionCard placement="dock"
             head={{ square: 'waiting', level: card.level, path: card.path, pos: '', hasNext: false, onNext: () => undefined,

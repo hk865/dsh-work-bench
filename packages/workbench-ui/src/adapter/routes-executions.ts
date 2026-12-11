@@ -222,47 +222,82 @@ export async function handleExecutionsRoute(
         return okReady({ ...ctx.roleLimits });
 
       case 'projects/role-limits/set': {
-        const open = asRec(input.open);
-        for (const duty of ROLE_LINE_DUTIES) {
-          if (typeof open[duty] === 'number' && Number.isFinite(open[duty])) {
-            ctx.roleLimits.open[duty] = Math.max(1, Math.round(open[duty] as number));
+        for (const field of ['running', 'open'] as const) {
+          const values = asRec(input[field]);
+          for (const duty of ROLE_LINE_DUTIES) {
+            const value = values[duty];
+            if (typeof value === 'number' && Number.isFinite(value)) {
+              ctx.roleLimits[field][duty] = Math.max(1, Math.round(value));
+            }
           }
         }
         ctx.roleLimits.revision += 1;
+        await ctx.saveLocalState(ws);
+        await Promise.all(ctx.listWorkspaces().filter(peer => peer !== ws && peer.projectId === ws.projectId)
+          .map(peer => ctx.saveLocalState(peer)));
         ctx.emitChange(scope.projectId, ['project']);
         return okCommitted({ ...ctx.roleLimits });
       }
 
-      case 'sessions/read': {
-        const sessionId = asStr(input.sessionId) || asStr(asRec(input.sessionRef).sessionId);
-        return okReady({
-          ref: { projectId: scope.projectId, sessionId },
-          revision: 1,
-          lifecycle: 'active',
-        });
-      }
-
       case 'sessions/facts':
-        return okReady({ waits: [] });
+        return okReady({ waits: [], wait: null });
 
       case 'sessions/history':
-        return okReady({ items: [] });
-
+      case 'sessions/read':
       case 'sessions/archive-line':
       case 'sessions/archive-release':
       case 'sessions/archive-continue':
-      case 'sessions/reactivate': {
-        const sessionRef = asRec(input.sessionRef ?? input);
-        return okReady({
-          state: 'archived',
-          message: '操作已提交',
-          session: { ref: sessionRef, revision: 1, lifecycle: 'active' },
-          requeueRefusals: [],
-        });
+      case 'sessions/reactivate':
+      case 'secretaries/handoff': {
+        const source = asRec(input.sessionRef ?? input.session ?? input.fromSessionRef ?? input);
+        const sessionId = (asStr(source.sessionId) || asStr(input.fromSessionId)).trim();
+        if (!sessionId) return reject(400, 'invalid', '缺少会话标识');
+        if ((source.projectId !== undefined && source.projectId !== scope.projectId)
+          || (source.workspaceId !== undefined && source.workspaceId !== scope.workspaceId)) {
+          return reject(404, 'not_found', '会话不属于当前工作区');
+        }
+        const ref = { aggregateType: 'Session', ...scope, sessionId };
+        const key = scopedRecordKey(scope.projectId, scope.workspaceId, sessionId);
+        const now = new Date().toISOString();
+        const current = ctx.sessionStates.get(key) ?? { revision: 1, lifecycle: 'active' as const, updatedAt: now, handoffs: [] };
+        if (route === 'sessions/read') {
+          ctx.sessionStates.set(key, current);
+          const record = { ref, ...current };
+          return okReady({ ...record, record, links: [] });
+        }
+        if (route === 'sessions/history') return okReady({ items: current.handoffs });
+        const next = { ...current, revision: current.revision + 1, updatedAt: now };
+        if (route === 'secretaries/handoff') {
+          const target = input.targetSessionRef ?? input.targetSessionId ?? input.handedOffTo ?? input.toSessionId ?? input.to ?? input.target;
+          const targetRef = asRec(target);
+          const generate = target === undefined && input.session !== undefined;
+          const to = generate ? 'secretary-' + randomUUID() : (asStr(target) || asStr(targetRef.sessionId)).trim();
+          if (!to || to === sessionId || (targetRef.projectId !== undefined && targetRef.projectId !== scope.projectId)
+            || (targetRef.workspaceId !== undefined && targetRef.workspaceId !== scope.workspaceId)) {
+            return reject(400, 'invalid', '需要当前工作区内不同的交接目标');
+          }
+          const successorKey = scopedRecordKey(scope.projectId, scope.workspaceId, to);
+          const successor = ctx.sessionStates.get(successorKey);
+          if (successor?.lifecycle === 'archived') return reject(409, 'conflict', '交接目标已归档');
+          if (current.lifecycle === 'archived') return reject(409, 'conflict', '来源会话已归档');
+          if (!successor) ctx.sessionStates.set(successorKey, { lifecycle: 'active', revision: 1, updatedAt: now, handoffs: [] });
+          next.handedOffTo = to;
+          next.handoffs = [...current.handoffs, { to, at: now }];
+          next.lifecycle = 'archived';
+        } else {
+          next.lifecycle = route === 'sessions/reactivate' || route === 'sessions/archive-release' ? 'active' : 'archived';
+        }
+        ctx.sessionStates.set(key, next);
+        await ctx.saveLocalState(ws);
+        ctx.emitChange(scope.projectId, ['sessions']);
+        const session = { ref, ...next };
+        if (route === 'secretaries/handoff') {
+          const value = { handedOff: true, stage: 'finished', successor: { ...scope, sessionId: next.handedOffTo }, archived: true, session };
+          return input.session !== undefined ? okReady(value) : okCommitted(value);
+        }
+        const value = { state: next.lifecycle, message: '操作已提交', session, requeueRefusals: [] };
+        return route === 'sessions/reactivate' || route === 'sessions/archive-release' ? okCommitted(value) : okReady(value);
       }
-
-      case 'secretaries/handoff':
-        return okCommitted({ handedOff: true });
 
       case 'controls/read': {
         const intentId =

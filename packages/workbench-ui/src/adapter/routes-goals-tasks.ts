@@ -306,6 +306,7 @@ export async function handleGoalsTasksRoute(
           const gid = asStr(asRec(ref).goalId);
           if (gid) ctx.goalOrderOverride.set(gid, idx);
         });
+        await ctx.saveLocalState(ws);
         ctx.emitChange(scope.projectId, ['goals']);
         return okCommitted({ reordered: true });
       }
@@ -317,6 +318,7 @@ export async function handleGoalsTasksRoute(
         if (gid && (autonomy === 'every_step' || autonomy === 'after_plan_confirmation')) {
           ctx.goalAutonomy.set(gid, autonomy);
         }
+        await ctx.saveLocalState(ws);
         ctx.emitChange(scope.projectId, ['goals']);
         return okCommitted({ updated: true });
       }
@@ -335,36 +337,38 @@ export async function handleGoalsTasksRoute(
       }
 
       case 'goals/confirm-draft': {
-        const idx = typeof input.index === 'number' ? input.index : 0;
-        const roundRef = asRec(input.round);
-        const qid = asStr(roundRef.queryJobId);
-        let createdEpic: EpicRecord | null = null;
-        for (const t of ctx.requestThreads) {
-          const r = t.rounds.find((x) => x.queryJobId === qid);
-          const draftItem = r?.goalCardDrafts[idx];
-          if (r && draftItem && ctx.rolesEpic) {
-            createdEpic = ctx.rolesEpic.createEpic({
-              repoKey: path.resolve(ws.root),
-              title: draftItem.draft.objective,
-              objective: draftItem.draft.completion.join('\n'),
-              nodes: [
-                {
-                  id: 'task-1',
-                  title: draftItem.draft.objective,
-                  assigneeRole: 'worker',
-                  dependsOn: [],
-                },
-              ],
-            });
-            draftItem.confirmedGoalRef = makeGoalRef(scope.projectId, createdEpic.id);
-            break;
-          }
+        const roles = ctx.rolesEpic;
+        if (!roles) return reject(503, 'unavailable', '目标服务不可用');
+        const index = input.index ?? 0;
+        if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) {
+          return reject(400, 'invalid', '草稿序号无效');
         }
-        if (createdEpic) {
-          ctx.emitChange(scope.projectId, ['goals', 'tasks']);
-          return okCommitted({ goalRef: makeGoalRef(scope.projectId, createdEpic.id) });
+        const goalId = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
+        const qid = asStr(asRec(input.round).queryJobId);
+        const round = qid ? ctx.requestThreads.flatMap(t => t.rounds).find(r => r.queryJobId === qid) : undefined;
+        const item = round?.goalCardDrafts[index];
+        if (input.round !== undefined && !item) return reject(404, 'not_found', '找不到指定轮次的草稿');
+        if (item?.confirmedGoalRef) return okCommitted({ confirmed: true, goalRef: item.confirmedGoalRef });
+        const objective = item?.draft.objective.trim() || asStr(input.objective).trim();
+        const title = item?.draft.objective.trim() || asStr(input.title).trim() || objective;
+        let epic: EpicRecord;
+        if (!goalId && title) {
+          epic = roles.createEpic({
+            repoKey: path.resolve(ws.root), title,
+            objective: item ? item.draft.completion.join('\n') : objective || title,
+            nodes: [{ id: 'task-1', title, assigneeRole: 'worker', dependsOn: [] }],
+          });
+        } else {
+          const candidates = goalId ? [ctx.getEpicAndGates(ws, goalId).epic] : ctx.listEpicsForWorkspace(ws);
+          const drafts = candidates.filter(e => e !== null && (e.status === 'draft' || e.status === 'awaiting_confirm'));
+          if (!drafts.length) return reject(404, 'not_found', '没有可确认的目标草稿');
+          if (drafts.length > 1) return reject(400, 'invalid', '请指定要确认的目标');
+          epic = roles.confirmEpic(drafts[0]!.id);
         }
-        return okCommitted({ confirmed: true });
+        const goalRef = makeGoalRef(scope.projectId, epic.id);
+        if (item) item.confirmedGoalRef = goalRef;
+        ctx.emitChange(scope.projectId, ['goals', 'tasks']);
+        return okCommitted({ confirmed: true, goalRef });
       }
 
       case 'goals/accept-delivery': {

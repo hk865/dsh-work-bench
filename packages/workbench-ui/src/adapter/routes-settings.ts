@@ -16,6 +16,10 @@ export async function handleSettingsRoute(
   rawBody: unknown,
 ): Promise<AdapterResponse> {
   const body = asRec(rawBody);
+  const saveSettings = async () => {
+    await Promise.all(ctx.listWorkspaces().map(ws => ctx.saveLocalState(ws)));
+    return okReady(ctx.buildSettingsSnapshot());
+  };
     switch (route) {
       case 'snapshot':
         return okReady(ctx.buildSettingsSnapshot());
@@ -30,6 +34,7 @@ export async function handleSettingsRoute(
         if (typeof body.writeAllowed === 'boolean') ws.writeAllowed = body.writeAllowed;
         if (typeof body.commandsAllowed === 'boolean') ws.commandsAllowed = body.commandsAllowed;
         ws.revision += 1;
+        await ctx.saveLocalState(ws);
         ctx.emitChange(ws.projectId, ['project']);
         return okReady({ settings: ctx.buildSettingsSnapshot(), bootstrap: ctx.handleBootstrap(false) });
       }
@@ -47,6 +52,7 @@ export async function handleSettingsRoute(
           ws.knowledgeLocalOnly = body.localOnly;
         }
         ws.revision += 1;
+        await ctx.saveLocalState(ws);
         ctx.emitChange(ws.projectId, ['project', 'architecture']);
         return okReady({ settings: ctx.buildSettingsSnapshot(), bootstrap: ctx.handleBootstrap(false) });
       }
@@ -59,14 +65,14 @@ export async function handleSettingsRoute(
         if (val.repairs === 'auto' || val.repairs === 'ask') {
           ctx.settingsState.structuralApproval.repairs = val.repairs;
         }
-        return okReady(ctx.buildSettingsSnapshot());
+        return saveSettings();
       }
 
       case 'command-review/save': {
         const val = body.commandReviewLineMinutes ?? body.lines ?? body.value ?? body.commandReviewLine;
         ctx.settingsState.commandReviewLine =
           typeof val === 'number' && Number.isFinite(val) ? Math.max(1, Math.round(val)) : null;
-        return okReady(ctx.buildSettingsSnapshot());
+        return saveSettings();
       }
 
       case 'automation/save': {
@@ -77,14 +83,14 @@ export async function handleSettingsRoute(
         if (body.resumeOnStartup === 'auto' || body.resumeOnStartup === 'ask' || body.resumeOnStartup === 'off') {
           ctx.settingsState.automation.resumeOnStartup = body.resumeOnStartup;
         }
-        return okReady(ctx.buildSettingsSnapshot());
+        return saveSettings();
       }
 
       case 'run-budget/save': {
         const budget = body.workRunTokenBudget ?? body.budget ?? body.tokens;
         ctx.settingsState.workRunTokenBudget =
           typeof budget === 'number' && Number.isFinite(budget) && budget > 0 ? Math.round(budget) : null;
-        return okReady(ctx.buildSettingsSnapshot());
+        return saveSettings();
       }
 
       case 'resource-caps/save': {
@@ -94,7 +100,7 @@ export async function handleSettingsRoute(
         if (body.tasksMax === null || typeof body.tasksMax === 'number') {
           ctx.settingsState.resourceCaps.tasksMax = body.tasksMax as number | null;
         }
-        return okReady(ctx.buildSettingsSnapshot());
+        return saveSettings();
       }
 
       case 'checks/withdraw': {
@@ -108,8 +114,11 @@ export async function handleSettingsRoute(
         const idx = ws.checks.findIndex((c) => c.checkId === checkId);
         if (idx >= 0) {
           ws.checks.splice(idx, 1);
+          ws.checkApprovals = ws.checkApprovals.filter(check => check.checkId !== checkId);
           ws.withdrawnChecks.push({ checkId, withdrawnAt: new Date().toISOString() });
+          ws.revision += 1;
         }
+        await ctx.saveLocalState(ws);
         return okReady(ctx.buildSettingsSnapshot());
       }
 

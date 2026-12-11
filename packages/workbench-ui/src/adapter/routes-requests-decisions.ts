@@ -177,8 +177,8 @@ export async function handleRequestsDecisionsRoute(
         const text = asStr(input.text).trim();
         const goalId = input.goalId ? asStr(input.goalId) : null;
         const refs = Array.isArray(input.references) ? (input.references as UiRequestRound['references']) : [];
-        const queryJobId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const runId = `qrun-${Date.now()}`;
+        const queryJobId = 'q-' + globalThis.crypto.randomUUID();
+        const runId = 'qrun-' + globalThis.crypto.randomUUID();
         const nowIso = new Date().toISOString();
 
         let replyAnswer = `已记录请求：「${text}」。`;
@@ -193,7 +193,7 @@ export async function handleRequestsDecisionsRoute(
           }
         }
 
-        const reqId = `req-${Date.now()}`;
+        const reqId = 'req-' + globalThis.crypto.randomUUID();
         const thread: UiRequestThread = {
           requestId: reqId,
           goalId,
@@ -240,9 +240,7 @@ export async function handleRequestsDecisionsRoute(
       }
 
       case 'requests/read': {
-        const rootRef = asRec(input.requestRoot);
-        const reqId = asStr(rootRef.queryJobId);
-        const thread = ctx.requestThreads.find((t) => t.requestId === reqId);
+        const thread = requestThreadOf(ctx, input);
         if (!thread) {
           return reject(404, 'not_found', '找不到对应的请求会话');
         }
@@ -254,6 +252,7 @@ export async function handleRequestsDecisionsRoute(
             queryJobId: thread.requestId,
           },
           feedback: null,
+          selectedIdeaId: thread.selectedIdeaId ?? null,
           rounds: thread.rounds.map((r) => ({
             ref: {
               aggregateType: 'QueryJob',
@@ -270,30 +269,26 @@ export async function handleRequestsDecisionsRoute(
 
       case 'requests/ask': {
         const text = asStr(input.text).trim();
-        const roundRef = asRec(input.round);
-        const targetQid = asStr(roundRef.queryJobId);
-        const queryJobId = `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const queryJobId = 'q-' + globalThis.crypto.randomUUID();
         const nowIso = new Date().toISOString();
-        const parentThread =
-          ctx.requestThreads.find((t) => t.rounds.some((r) => r.queryJobId === targetQid)) ??
-          ctx.requestThreads.at(-1);
-        if (parentThread) {
-          parentThread.rounds.push({
-            queryJobId,
-            runId: `qrun-${Date.now()}`,
-            kind: 'followup',
-            input: text,
-            answer: `已收到补充追问：「${text}」。`,
-            ideas: [],
-            selectedIdeaIndex: null,
-            goalCardDrafts: [],
-            sessionId: presetSessionId('secretary'),
-            status: 'completed',
-            createdAt: nowIso,
-            finishedAt: nowIso,
-            references: [],
-          });
-        }
+        const specified = input.requestRoot !== undefined || input.threadId !== undefined || input.round !== undefined;
+        const parentThread = specified ? requestThreadOf(ctx, input) : ctx.requestThreads.at(-1);
+        if (!parentThread) return reject(404, 'not_found', '找不到对应的请求会话');
+        parentThread.rounds.push({
+          queryJobId,
+          runId: 'qrun-' + globalThis.crypto.randomUUID(),
+          kind: 'followup',
+          input: text,
+          answer: `已收到补充追问：「${text}」。`,
+          ideas: [],
+          selectedIdeaIndex: null,
+          goalCardDrafts: [],
+          sessionId: presetSessionId('secretary'),
+          status: 'completed',
+          createdAt: nowIso,
+          finishedAt: nowIso,
+          references: [],
+        });
         const followupRound: QueryJobRef = {
           aggregateType: 'QueryJob',
           projectId: scope.projectId,
@@ -304,8 +299,21 @@ export async function handleRequestsDecisionsRoute(
         return { httpStatus: 200, body: { status: 'queued', followupRound, value: { followupRound } } };
       }
 
-      case 'requests/select-idea':
-        return { httpStatus: 200, body: { status: 'queued', value: { selected: true } } };
+      case 'requests/select-idea': {
+        const thread = requestThreadOf(ctx, input);
+        if (!thread) return reject(404, 'not_found', '找不到对应的请求会话');
+        const qid = asStr(asRec(input.round).queryJobId);
+        const round = qid ? thread.rounds.find(r => r.queryJobId === qid) : thread.rounds.at(-1);
+        const index = input.index;
+        const ideaId = asStr(input.ideaId).trim() || asStr(input.selectedIdeaId).trim();
+        if (index !== undefined && (typeof index !== 'number' || !Number.isSafeInteger(index)
+          || index < 0 || !round?.ideas[index])) return reject(400, 'invalid', '方案序号无效');
+        if (!ideaId && typeof index !== 'number') return reject(400, 'invalid', '缺少方案标识');
+        if (round && typeof index === 'number') round.selectedIdeaIndex = index;
+        thread.selectedIdeaId = ideaId || String(round!.queryJobId) + ':' + String(index);
+        ctx.emitChange(scope.projectId, ['queries']);
+        return { httpStatus: 200, body: { status: 'queued', value: { selected: true, selectedIdeaId: thread.selectedIdeaId } } };
+      }
 
       case 'plans/request-candidate': {
         const gid = asStr(asRec(input.goalRef).goalId);
@@ -384,21 +392,31 @@ export async function handleRequestsDecisionsRoute(
         });
       }
 
-      case 'plans/apply': {
-        const propId = asStr(asRec(input.proposalRef).proposalId);
-        const epicId = propId.startsWith('proposal-') ? propId.slice('proposal-'.length) : '';
-        if (epicId && ctx.rolesEpic) {
-          const epic = ctx.rolesEpic.getEpic(epicId);
-          if (epic && (epic.status === 'draft' || epic.status === 'awaiting_confirm')) {
-            ctx.rolesEpic.confirmEpic(epicId);
-            ctx.emitChange(scope.projectId, ['goals', 'tasks']);
-          }
+      case 'plans/apply':
+      case 'plans/abandon': {
+        const roles = ctx.rolesEpic;
+        if (!roles) return reject(503, 'unavailable', '目标服务不可用');
+        const proposal = asStr(asRec(input.proposalRef).proposalId);
+        const goal = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
+        const goalId = input.proposalRef === undefined ? goal : proposal.replace(/^proposal-/, '');
+        if (!goalId || (goal && goal !== goalId)) return reject(404, 'not_found', '找不到对应的目标提案');
+        const { epic } = ctx.getEpicAndGates(ws, goalId);
+        if (!epic) return reject(404, 'not_found', '找不到对应的目标提案');
+        if (route === 'plans/apply' && (epic.status === 'active' || epic.status === 'done')) {
+          return okCommitted({ applied: true });
         }
+        if (epic.status !== 'draft' && epic.status !== 'awaiting_confirm') {
+          return reject(409, 'conflict', '目标已不处于草案阶段');
+        }
+        if (route === 'plans/abandon') {
+          roles.cancelEpic(goalId);
+          ctx.emitChange(scope.projectId, ['goals', 'tasks']);
+          return okCommitted({ abandoned: true, goalId });
+        }
+        roles.confirmEpic(goalId);
+        ctx.emitChange(scope.projectId, ['goals', 'tasks']);
         return okCommitted({ applied: true });
       }
-
-      case 'plans/abandon':
-        return okCommitted({ abandoned: true });
 
       case 'queries/ask': {
         const nowIso = new Date().toISOString();
@@ -557,9 +575,22 @@ export async function handleRequestsDecisionsRoute(
             ctx.rolesEpic.cancelEpic(epicId);
           }
           ctx.answeredCards.set(`epic-draft:${epicId}`, { optionId, text, respondedAt: nowIso });
-        } else if (kind === 'note_review' && key.startsWith('note-review:') && ctx.workbenchGraph) {
+        } else if (kind === 'note_review') {
+          if (!key.startsWith('note-review:')) return reject(400, 'invalid', '笔记卡标识无效');
+          const graph = ctx.workbenchGraph;
+          if (!graph) return reject(503, 'unavailable', '知识库服务不可用');
           const noteId = key.slice('note-review:'.length);
-          if (optionId === 'verify_note') {
+          if (optionId === 'archive_note') {
+            try {
+              const result = await graph.archiveNote(ws.root, noteId);
+              if (result.status !== 'archived') {
+                const status = result.status === 'not_found' ? 404 : result.status === 'conflict' ? 409 : 400;
+                return reject(status, result.status, result.reason ?? '归档笔记失败');
+              }
+            } catch (error) {
+              return reject(500, 'archive_failed', error instanceof Error ? error.message : '归档笔记失败');
+            }
+          } else if (optionId === 'verify_note') {
             const pins = Array.isArray(src.pins) ? src.pins : [];
             const matchingPin = pins.find((p) => {
               const ref = asRec(asRec(p).ref);
@@ -633,7 +664,7 @@ export async function handleRequestsDecisionsRoute(
             const expectedWriteRev = pinRev;
             let verifyRes;
             try {
-              verifyRes = await ctx.workbenchGraph.verifyNote(ws.root, noteId, {
+              verifyRes = await graph.verifyNote(ws.root, noteId, {
                 actorRole: 'human',
                 updatedBy: 'human',
                 expectedWriteRev,
@@ -776,23 +807,102 @@ export async function handleRequestsDecisionsRoute(
       }
 
       case 'autonomy-rules':
-        return okReady({ set: { revision: 1 }, rules: ctx.rules });
-
       case 'autonomy-rules/create':
       case 'autonomy-rules/update':
-        return okCommitted({ rules: ctx.rules });
-
       case 'autonomy-rules/revoke': {
-        const rid = asStr(asRec(input.ruleRef).ruleId);
-        const rule = ctx.rules.find((r) => r.ruleId === rid);
-        if (rule) rule.state = 'revoked';
-        return okCommitted({ revoked: true });
+        const setRevision = () => 1 + ctx.rules.reduce((sum, rule) => sum + rule.revision, 0);
+        const view = () => ({
+          set: { revision: setRevision() },
+          rules: ctx.rules.map(rule => ({
+            ...rule, status: rule.state,
+            ref: { aggregateType: 'AutonomyRule', projectId: scope.projectId, ruleId: rule.ruleId },
+          })),
+        });
+        if (route === 'autonomy-rules') return okReady(view());
+        const create = route === 'autonomy-rules/create';
+        const revoke = route === 'autonomy-rules/revoke';
+        const ruleId = asStr(input.ruleId) || asStr(asRec(input.ruleRef).ruleId)
+          || (create ? 'rule-' + globalThis.crypto.randomUUID() : '');
+        const previous = ctx.rules.find(rule => rule.ruleId === ruleId);
+        if (!create && !previous) return reject(404, 'not_found', '自治规则不存在');
+        if (create && previous) return reject(409, 'conflict', '自治规则标识已存在');
+        if ((input.expectedSetRevision !== undefined && input.expectedSetRevision !== setRevision())
+          || (input.expectedRevision !== undefined && previous?.revision !== input.expectedRevision)) {
+          return reject(409, 'revision_conflict', '自治规则版本已变化');
+        }
+        const next: AdapterRouteContext['rules'][number] = {
+          ruleId, actions: [], scope: [{ kind: 'project' }], limits: null, expiresAt: null,
+          approvedFrom: null, state: 'active', ...previous, revision: (previous?.revision ?? 0) + 1,
+        };
+        if (revoke) next.state = 'revoked';
+        else {
+          if (input.actions !== undefined) {
+            if (!Array.isArray(input.actions) || !input.actions.every(a => typeof a === 'string' && a.length > 0)) {
+              return reject(400, 'invalid', '规则动作无效');
+            }
+            next.actions = input.actions;
+          }
+          if (input.scope !== undefined) {
+            if (!Array.isArray(input.scope) || !input.scope.length) return reject(400, 'invalid', '规则范围无效');
+            const targets: Array<(typeof next.scope)[number]> = [];
+            for (const value of input.scope) {
+              const target = asRec(value);
+              const goal = asRec(target.goalRef);
+              if (target.kind === 'project') targets.push({ kind: 'project' });
+              else if (target.kind === 'goal' && asStr(goal.goalId) && goal.projectId === scope.projectId) {
+                targets.push({ kind: 'goal', goalRef: { projectId: scope.projectId, goalId: asStr(goal.goalId) } });
+              } else return reject(400, 'invalid', '规则范围无效');
+            }
+            next.scope = targets;
+          }
+          if (input.limits !== undefined) {
+            if (input.limits === null) next.limits = null;
+            else {
+              const open: Record<string, number> = {};
+              for (const [duty, limit] of Object.entries(asRec(asRec(input.limits).open))) {
+                if (!Object.hasOwn(ctx.roleLimits.open, duty) || typeof limit !== 'number'
+                  || !Number.isSafeInteger(limit) || limit < 1) return reject(400, 'invalid', '规则限额无效');
+                open[duty] = limit;
+              }
+              next.limits = { open };
+            }
+          }
+          if (input.expiresAt !== undefined) {
+            if (input.expiresAt !== null && (typeof input.expiresAt !== 'string' || !Number.isFinite(Date.parse(input.expiresAt)))) {
+              return reject(400, 'invalid', '规则有效期无效');
+            }
+            next.expiresAt = input.expiresAt;
+          }
+          if (create && input.approvedFrom != null) {
+            const source = asRec(input.approvedFrom);
+            if (!asStr(source.cardKey) || !source.answerMessageRef) return reject(400, 'invalid', '规则来源无效');
+            next.approvedFrom = { cardKey: asStr(source.cardKey), answerMessageRef: source.answerMessageRef };
+          }
+        }
+        if (previous) ctx.rules[ctx.rules.indexOf(previous)] = next;
+        else ctx.rules.push(next);
+        await ctx.saveLocalState(ws);
+        await Promise.all(ctx.listWorkspaces().filter(peer => peer !== ws && peer.projectId === ws.projectId)
+          .map(peer => ctx.saveLocalState(peer)));
+        ctx.emitChange(scope.projectId, ['project']);
+        return okCommitted({ ...view(), ruleId, ...(revoke ? { revoked: true } : {}) });
       }
 
       // -------------------------------------------------------------------
     default:
       return null;
   }
+}
+
+function requestThreadOf(ctx: AdapterRouteContext, input: Record<string, unknown>): UiRequestThread | undefined {
+  const root = asStr(input.requestRoot) || asStr(asRec(input.requestRoot).queryJobId);
+  const id = asStr(input.threadId);
+  const round = asStr(asRec(input.round).queryJobId);
+  if (!root && !id && !round) return undefined;
+  return ctx.requestThreads.find(thread =>
+    (input.requestRoot === undefined || thread.requestId === root)
+    && (input.threadId === undefined || thread.requestId === id)
+    && (input.round === undefined || thread.rounds.some(r => r.queryJobId === round)));
 }
 
 /** 按当前工作区读取查询记录，禁止跨工作区越权。 */

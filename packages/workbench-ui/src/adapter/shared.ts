@@ -95,6 +95,7 @@ export interface UiRequestRound {
 
 /** 一次完整对话请求树（Main / Plan 页消费）。 */
 export interface UiRequestThread {
+  selectedIdeaId?: string;
   requestId: string;
   goalId: string | null;
   ownerSessionId: string;
@@ -110,7 +111,7 @@ export interface UiRuleRecord {
   scope: readonly ({ kind: 'project' } | { kind: 'goal'; goalRef: { projectId: string; goalId: string } })[];
   limits: { open?: Partial<Record<RoleLineDutyV1, number>> } | null;
   expiresAt: string | null;
-  approvedFrom: null;
+  approvedFrom: { cardKey: string; answerMessageRef: unknown } | null;
   state: 'active' | 'revoked';
 }
 

@@ -144,8 +144,37 @@ export async function handleArchitectureRoute(
         });
       }
 
-      case 'architecture/proposal-batch-files':
-        return okReady({ files: [] });
+      case 'architecture/proposal-batch-files': {
+        const paths = new Set<string>();
+        const epicId = asStr(input.epicId) || asStr(asRec(input.batchRef).epicId) || asStr(asRec(input.goalRef).goalId);
+        const epics = epicId ? [ctx.getEpicAndGates(ws, epicId).epic].filter(epic => epic !== null)
+          : input.batchRef === undefined && ctx.rolesEpic?.dispatcher ? ctx.listEpicsForWorkspace(ws) : [];
+        if (epicId && !epics.length) return reject(404, 'not_found', '目标不在当前工作区');
+        for (const epic of epics) {
+          for (const { batch } of ctx.rolesEpic?.dispatcher?.listScribeBatches?.(epic.id) ?? []) {
+            for (const value of [...(batch.suspectNotes ?? []), ...(batch.observedDrafts ?? []), ...(batch.symbolSignatureDeltas ?? [])]) {
+              const item = asRec(value);
+              for (const file of [item.path, item.filePath, ...(Array.isArray(item.changedPaths) ? item.changedPaths : []),
+                ...(Array.isArray(item.basisPaths) ? item.basisPaths : [])]) {
+                if (typeof file === 'string' && file) paths.add(file);
+              }
+            }
+          }
+        }
+        if (!paths.size) {
+          const report = await ctx.lintSafe(ws);
+          if (!report) return reject(503, 'unavailable', '无法读取批整理文件清单');
+          for (const note of report.p1Drift.changedBasisNotes ?? []) {
+            for (const file of note.changedPaths) paths.add(file);
+          }
+          for (const note of report.p1Drift.unbaselinedBasisNotes ?? []) {
+            for (const file of note.basisPaths) paths.add(file);
+          }
+        }
+        return okReady({ files: [...paths].sort().map(path => ({
+          workspaceId: ws.workspaceId, path, moduleId: null, action: 'modify', source: null, willRevert: false,
+        })) });
+      }
 
       case 'architecture/semantic-flows': {
         if (!ctx.workbenchGraph) return okReady({ items: [], next: null, catalogRevision: 1 });
@@ -249,11 +278,24 @@ export async function handleArchitectureRoute(
         return okReady({ problems });
       }
 
-      case 'knowledge/recovery-items':
-        return okReady({ items: [] });
+      case 'knowledge/recovery-items': {
+        const report = await ctx.lintSafe(ws);
+        if (!report) return reject(503, 'unavailable', '无法读取知识库体检结果');
+        const issues = [...(report.p0Broken.decodeErrors ?? []), ...(report.p0Broken.brokenAnchors ?? [])];
+        return okReady({ items: issues.map((issue, index) => ({ ...issue, itemNo: index + 1, kind: 'unreadable' })) });
+      }
 
-      case 'knowledge/recover':
-        return okReady({ recovered: true });
+      case 'knowledge/recover': {
+        const graph = ctx.workbenchGraph;
+        if (!graph) return reject(503, 'unavailable', '知识库服务不可用');
+        try {
+          const report = await graph.reconcile(ws.root, { trigger: 'manual' });
+          ctx.emitChange(scope.projectId, ['architecture']);
+          return okCommitted(report);
+        } catch (error) {
+          return reject(500, 'reconcile_failed', error instanceof Error ? error.message : '知识库对账失败');
+        }
+      }
 
       case 'knowledge/commit': {
         const msg = asStr(input.message).trim() || 'chore(workbench): commit .workbench knowledge updates';

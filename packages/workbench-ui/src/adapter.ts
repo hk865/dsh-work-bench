@@ -5,7 +5,8 @@
  * 并按业务域将 HTTP 路由分发给 `./adapter/routes-*.ts` 子模块。
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { gitBlobId, type CodeAnalysisService } from '@dsh-workbench/code-analysis';
 import type { GateRunRecord, QualityGateService } from '@dsh-workbench/quality-gate';
@@ -28,7 +29,7 @@ import {
   type UiWorkflowDriverRecord,
   type WorkspaceRegistration,
 } from './adapter/shared.js';
-import type { AdapterRouteContext, SettingsState } from './adapter/route-context.js';
+import type { AdapterRouteContext, SessionState, SettingsState } from './adapter/route-context.js';
 import { handleArchitectureRoute } from './adapter/routes-architecture.js';
 import type { ArchivedSessionsSource } from './adapter/archived-sessions.js';
 import { handleExecutionsRoute } from './adapter/routes-executions.js';
@@ -72,6 +73,47 @@ export interface WorkbenchHostAdapterOptions {
   persistUiState?: boolean;
 }
 
+class WorkspaceUiState {
+  readonly requestThreads: UiRequestThread[] = [];
+  readonly answeredCards = new Map<string, { optionId: string; text: string; respondedAt: string }>();
+  readonly seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>> = {};
+  readonly goalOrderOverride = new Map<string, number>();
+  readonly goalAutonomy = new Map<string, 'every_step' | 'after_plan_confirmation'>();
+  readonly pinnedSessions = new Set<string>();
+  readonly sessionStates = new Map<string, SessionState>();
+}
+
+class ProjectUiState {
+  readonly roleLimits = { revision: 1, ...buildDefaultRoleLimits() };
+  readonly rules: UiRuleRecord[] = [];
+}
+
+function localSnapshot(ws: WorkspaceRegistration, local: WorkspaceUiState, project: ProjectUiState) {
+  return {
+    answeredCards: [...local.answeredCards],
+    seenThrough: local.seenThrough,
+    goalOrderOverride: [...local.goalOrderOverride],
+    goalAutonomy: [...local.goalAutonomy],
+    pinnedSessions: [...local.pinnedSessions],
+    sessionStates: [...local.sessionStates],
+    rules: project.rules,
+    roleLimits: project.roleLimits,
+    workspaceSettings: {
+      [ws.workspaceId]: {
+        revision: ws.revision, writeAllowed: ws.writeAllowed, commandsAllowed: ws.commandsAllowed,
+        knowledgeLocalOnly: ws.knowledgeLocalOnly, withdrawnChecks: ws.withdrawnChecks,
+      },
+    },
+  };
+}
+
+type LocalSnapshot = Partial<ReturnType<typeof localSnapshot>>;
+type LocalDocument = LocalSnapshot & {
+  scopeKey?: string;
+  siblings?: Record<string, LocalSnapshot>;
+  settingsState?: SettingsState;
+};
+
 export class WorkbenchHostAdapter {
   private static readonly READ_CACHE_TTL_MS = 5_000;
   private static readonly MAX_UI_FILE_GRAPH_ENTRIES = 8;
@@ -85,12 +127,10 @@ export class WorkbenchHostAdapter {
   private catalogInFlight = new Map<string, Promise<LoadedArchitectureCatalog | null>>();
   private lintCache = new Map<string, { value: KnowledgeDriftReport | null; at: number }>();
   private lintInFlight = new Map<string, Promise<KnowledgeDriftReport | null>>();
-  private readonly requestThreads: UiRequestThread[] = [];
-  private readonly answeredCards = new Map<string, { optionId: string; text: string; respondedAt: string }>();
-  private readonly seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>> = {};
-  private readonly goalOrderOverride = new Map<string, number>();
-  private readonly goalAutonomy = new Map<string, 'every_step' | 'after_plan_confirmation'>();
-  private readonly pinnedSessions = new Set<string>();
+  private readonly localUi = new WeakMap<WorkspaceRegistration, WorkspaceUiState>();
+  private readonly projectUi = new Map<string, ProjectUiState>();
+  private readonly pendingSaves = new Map<string, Promise<void>>();
+  private settingsRestored = false;
   private readonly commands = new Map<string, UiCommandRun>();
   private readonly queryJobs = new Map<string, UiQueryJobRecord>();
   private readonly workflowDrivers = new Map<string, UiWorkflowDriverRecord>();
@@ -98,8 +138,6 @@ export class WorkbenchHostAdapter {
   private readonly messageBodies = new Map<string, string>();
   private readonly nodeCommitReceipts = new Map<string, NodeCommitReceipt>();
   private readonly nodeCommitLocks = new Map<string, Promise<void>>();
-  private readonly roleLimits = { revision: 1, ...buildDefaultRoleLimits() };
-  private readonly rules: UiRuleRecord[] = [];
   private readonly settingsState: SettingsState = {
     structuralApproval: { proposals: 'ask', repairs: 'ask' },
     commandReviewLine: null,
@@ -176,7 +214,17 @@ export class WorkbenchHostAdapter {
     const key = `${projectId}\0${workspaceId}`;
     const existing = this.workspaceByKey.get(key);
     if (existing) {
-      existing.root = resolvedRoot;
+      if (existing.root !== resolvedRoot) {
+        existing.root = resolvedRoot;
+        existing.writeAllowed = true;
+        existing.commandsAllowed = true;
+        existing.knowledgeLocalOnly = ws.knowledgeLocalOnly === true;
+        existing.checks = (ws.checks ?? [{ checkId: 'chk-test', command: 'pnpm test' }])
+          .map(check => ({ ...check, taskIds: check.taskIds ?? 'all' }));
+        existing.checkApprovals = existing.checks.map(({ checkId }) => ({ checkId }));
+        existing.withdrawnChecks = [];
+        this.loadLocalState(existing);
+      }
       if (ws.name) existing.name = ws.name;
       existing.revision += 1;
       return existing;
@@ -200,6 +248,7 @@ export class WorkbenchHostAdapter {
     };
     this.workspaces.push(created);
     this.workspaceByKey.set(key, created);
+    this.loadLocalState(created);
     return created;
   }
 
@@ -220,7 +269,9 @@ export class WorkbenchHostAdapter {
         if (ws.projectId === projectId) {
           this.fileGraphCache.delete(ws.root);
           this.catalogCache.delete(ws.root);
+          this.catalogInFlight.delete(ws.root);
           this.lintCache.delete(ws.root);
+          this.lintInFlight.delete(ws.root);
         }
       }
     }
@@ -238,8 +289,9 @@ export class WorkbenchHostAdapter {
     const dedup = new Map<string, EpicRecord>();
     for (const e of all) dedup.set(e.id, e);
     return [...dedup.values()].sort((a, b) => {
-      const oa = this.goalOrderOverride.get(a.id);
-      const ob = this.goalOrderOverride.get(b.id);
+      const order = this.localUi.get(ws)!.goalOrderOverride;
+      const oa = order.get(a.id);
+      const ob = order.get(b.id);
       if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
       const activeA = a.status === 'active' || a.status === 'draft' || a.status === 'awaiting_confirm' ? 0 : 1;
       const activeB = b.status === 'active' || b.status === 'draft' || b.status === 'awaiting_confirm' ? 0 : 1;
@@ -327,17 +379,12 @@ export class WorkbenchHostAdapter {
     }
     const pending = inFlight.get(key);
     if (pending) return pending;
-    const job = (async (): Promise<T | null> => {
-      try {
-        const value = await loader();
-        cache.set(key, { value, at: Date.now() });
-        return value;
-      } catch {
-        return null;
-      } finally {
-        inFlight.delete(key);
-      }
-    })();
+    const job: Promise<T | null> = Promise.resolve().then(loader).then(value => {
+      if (inFlight.get(key) === job) cache.set(key, { value, at: Date.now() });
+      return value;
+    }).catch(() => null).finally(() => {
+      if (inFlight.get(key) === job) inFlight.delete(key);
+    });
     inFlight.set(key, job);
     return job;
   }
@@ -373,26 +420,85 @@ export class WorkbenchHostAdapter {
     );
   }
 
-  /** 持久化可选本地 UI 临时状态。 */
+  private readLocalDocument(root: string): LocalDocument {
+    try {
+      return asRec(JSON.parse(readFileSync(path.join(root, '.workbench/local/ui-state.json'), 'utf8'))) as LocalDocument;
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      throw error;
+    }
+  }
+
+  private loadLocalState(ws: WorkspaceRegistration): void {
+    const local = new WorkspaceUiState();
+    this.localUi.set(ws, local);
+    const project = this.projectUi.get(ws.projectId) ?? new ProjectUiState();
+    this.projectUi.set(ws.projectId, project);
+    if (!this.persistUiState) return;
+    const doc = this.readLocalDocument(ws.root);
+    if (!this.settingsRestored && doc.settingsState) {
+      Object.assign(this.settingsState, doc.settingsState);
+      this.qualityGate?.setDefaultReworkCap?.(this.settingsState.automation.autoReworkLimit);
+      this.settingsRestored = true;
+    }
+    const key = JSON.stringify([ws.projectId, ws.workspaceId]);
+    const state = !doc.scopeKey || doc.scopeKey === key ? doc : doc.siblings?.[key];
+    if (!state) return;
+    for (const [id, value] of state.answeredCards ?? []) local.answeredCards.set(id, value);
+    for (const [id, value] of state.goalOrderOverride ?? []) local.goalOrderOverride.set(id, value);
+    for (const [id, value] of state.goalAutonomy ?? []) local.goalAutonomy.set(id, value);
+    for (const id of state.pinnedSessions ?? []) local.pinnedSessions.add(id);
+    for (const [id, value] of state.sessionStates ?? []) local.sessionStates.set(id, value);
+    Object.assign(local.seenThrough, state.seenThrough);
+    if (state.roleLimits && state.roleLimits.revision >= project.roleLimits.revision) {
+      Object.assign(project.roleLimits, state.roleLimits);
+    }
+    for (const rule of state.rules ?? []) {
+      const index = project.rules.findIndex(existing => existing.ruleId === rule.ruleId);
+      if (index < 0) project.rules.push(rule);
+      else if (rule.revision > project.rules[index]!.revision) project.rules[index] = rule;
+    }
+    const saved = state.workspaceSettings?.[ws.workspaceId];
+    if (saved) {
+      ws.revision = saved.revision;
+      ws.writeAllowed = saved.writeAllowed;
+      ws.commandsAllowed = saved.commandsAllowed;
+      ws.knowledgeLocalOnly = saved.knowledgeLocalOnly;
+      ws.withdrawnChecks = saved.withdrawnChecks;
+      const withdrawn = new Set(ws.withdrawnChecks.map(check => check.checkId));
+      ws.checks = ws.checks.filter(check => !withdrawn.has(check.checkId));
+      ws.checkApprovals = ws.checkApprovals.filter(check => !withdrawn.has(check.checkId));
+    }
+  }
+
   async saveLocalState(ws: WorkspaceRegistration): Promise<void> {
     if (!this.persistUiState) return;
-    try {
-      const localDir = path.join(ws.root, '.workbench', 'local');
+    this.settingsRestored = true;
+    const root = ws.root;
+    const key = JSON.stringify([ws.projectId, ws.workspaceId]);
+    const snapshot = localSnapshot(ws, this.localUi.get(ws)!, this.projectUi.get(ws.projectId)!);
+    const localDir = path.join(root, '.workbench/local');
+    const previous = this.pendingSaves.get(root) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      const doc = this.readLocalDocument(root);
+      if (!doc.scopeKey || doc.scopeKey === key) Object.assign(doc, snapshot, { scopeKey: key });
+      else (doc.siblings ??= {})[key] = snapshot;
+      doc.settingsState = this.settingsState;
+      const bytes = JSON.stringify(doc, null, 2);
       await mkdir(localDir, { recursive: true });
-      await writeFile(
-        path.join(localDir, 'ui-state.json'),
-        JSON.stringify(
-          {
-            answeredCards: [...this.answeredCards.entries()],
-            seenThrough: this.seenThrough,
-          },
-          null,
-          2,
-        ),
-        'utf8',
-      );
-    } catch {
-      // 只读或权限受限时静默降级到内存态
+      const temp = path.join(localDir, 'ui-state-' + randomBytes(12).toString('hex') + '.tmp');
+      try {
+        await writeFile(temp, bytes, { flag: 'wx', mode: 0o600 });
+        await rename(temp, path.join(localDir, 'ui-state.json'));
+      } finally {
+        await rm(temp, { force: true });
+      }
+    });
+    this.pendingSaves.set(root, write);
+    try {
+      await write;
+    } finally {
+      if (this.pendingSaves.get(root) === write) this.pendingSaves.delete(root);
     }
   }
 
@@ -483,16 +589,14 @@ export class WorkbenchHostAdapter {
   }
 
 
-  private asRouteContext(): AdapterRouteContext {
+  private asRouteContext(ws = this.workspaces[0]): AdapterRouteContext {
     const adapter = this;
+    const local = ws ? this.localUi.get(ws)! : new WorkspaceUiState();
+    const project = ws ? this.projectUi.get(ws.projectId)! : new ProjectUiState();
     return {
+      ...local,
+      listWorkspaces: () => this.workspaces,
       fileGraphCache: this.fileGraphCache,
-      requestThreads: this.requestThreads,
-      answeredCards: this.answeredCards,
-      seenThrough: this.seenThrough,
-      goalOrderOverride: this.goalOrderOverride,
-      goalAutonomy: this.goalAutonomy,
-      pinnedSessions: this.pinnedSessions,
       commands: this.commands,
       queryJobs: this.queryJobs,
       workflowDrivers: this.workflowDrivers,
@@ -500,8 +604,8 @@ export class WorkbenchHostAdapter {
       messageBodies: this.messageBodies,
       nodeCommitReceipts: this.nodeCommitReceipts,
       nodeCommitLocks: this.nodeCommitLocks,
-      roleLimits: this.roleLimits,
-      rules: this.rules,
+      roleLimits: project.roleLimits,
+      rules: project.rules,
       settingsState: this.settingsState,
       get codeAnalysis() { return adapter.codeAnalysis; },
       get workbenchGraph() { return adapter.workbenchGraph; },
@@ -551,7 +655,7 @@ export class WorkbenchHostAdapter {
     const input = requestEnvelope ? asRec(requestEnvelope.input) : asRec(rec.input);
     const meta = requestEnvelope ? asRec(requestEnvelope.meta) : asRec(rec.meta);
 
-    const ctx = this.asRouteContext();
+    const ctx = this.asRouteContext(ws);
     const handlers = [
       handleGoalsTasksRoute,
       handleArchitectureRoute,
@@ -560,7 +664,10 @@ export class WorkbenchHostAdapter {
     ];
     for (const handler of handlers) {
       const res = await handler(ctx, scope, ws, route, input, meta);
-      if (res !== null) return res;
+      if (res !== null) {
+        if (route === 'lines/pin' && res.httpStatus === 200) await ctx.saveLocalState(ws);
+        return res;
+      }
     }
     return reject(404, 'not_found', `未实现的核心路由 ${route}`);
   }
