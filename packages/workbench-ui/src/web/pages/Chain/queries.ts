@@ -156,7 +156,7 @@ export function useChainRead(goalId: string | null, requested: SessionRef | null
   const histories = historiesQ.map((query) => query.data);
   const record = recordId === null ? null
     : histories.flatMap((history) => history?.items ?? []).find((entry) => entry.recordId === recordId) ?? null;
-  const artifact = record === null || 'encoding' in record.body ? null : record;
+  const artifact = record === null || !record.body || typeof record.body !== 'object' || 'encoding' in record.body ? null : record;
   const [bodyQ] = useCoreQueries<{ body?: unknown }>('materials/open', scope === null || artifact === null ? []
     : [{ scope, input: { ref: artifact.body, usage: 'historical_explanation' }, final: true }]);
 

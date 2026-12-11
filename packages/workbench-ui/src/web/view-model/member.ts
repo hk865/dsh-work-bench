@@ -814,7 +814,7 @@ export function traceOf(history: SessionHistoryEntry[] | null): MemberTraceRow[]
   if (history === null) return [];
   return history.map((entry) => {
     const body = entry.body;
-    const text = 'encoding' in body ? body.text : '';
+    const text = body != null && typeof body === 'object' && 'encoding' in body ? body.text : '';
     return {
       recordId: entry.recordId,
       at: localShortAt(entry.recordedAt),

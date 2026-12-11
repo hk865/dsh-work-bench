@@ -463,23 +463,26 @@ function chainTraceOf(source: ChainSource): ChainTraceRecord[] {
     if (history === undefined) continue;
     const ordinal = source.runs.indexOf(run) + 1;
     const byPosition = stepKinds(run.run.ref.runId);
-    for (const entry of history.items) {
+    for (const [idx, entry] of history.items.entries()) {
       const body = entry.body;
-      const json = 'encoding' in body;
-      const step = byPosition.get(entry.source.position) ?? null;
+      const hasEncoding = body != null && typeof body === 'object' && 'encoding' in body;
+      const position = entry.source?.position ?? 0;
+      const recordedAt = entry.recordedAt ?? run.run.startedAt ?? '';
+      const step = byPosition.get(position) ?? null;
       records.push({
         attemptOrdinal: ordinal,
         runId: run.run.ref.runId,
-        position: entry.source.position,
-        recordId: entry.recordId,
-        recordedAt: entry.recordedAt,
-        time: localClockOf(entry.recordedAt, true),
+        position,
+        recordId: entry.recordId ?? `${run.run.ref.runId}-${idx}`,
+        recordedAt,
+        time: localClockOf(recordedAt, true),
         kind: entry.kind,
         stepKind: step === null ? null : step.kind,
         summary: step === null ? RECORD_KIND_WORD[entry.kind] ?? '过程记录' : step.summary,
         mono: step === null ? '' : step.mono,
-        bodyKind: json ? 'json' : 'artifact',
-        bodyText: json ? body.text : body.digest,
+        bodyKind: hasEncoding ? 'json' : 'artifact',
+        bodyText: hasEncoding ? (body.text ?? '')
+          : (body && typeof body === 'object' && 'digest' in body ? String(body.digest ?? '') : ''),
       });
     }
   }

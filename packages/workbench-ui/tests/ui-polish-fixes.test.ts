@@ -171,6 +171,25 @@ describe('执行详情、历史文件与并行分支阶段', () => {
     ],
   };
 
+  it('executions/history 返回历史记录字段并按运行引用筛选', async () => {
+    const adapter = new WorkbenchHostAdapter({
+      workspaces: [{ ...scope, root: tmpdir() }],
+      rolesEpic: { listEpics: () => [epic] } as RolesEpicService,
+    });
+    const history = (input: Record<string, unknown>) => adapter.handleCorePost('executions/history', { scope, input });
+    await expect(history({})).resolves.toMatchObject({ body: { value: { items: [
+      { runRef: { runId: first.runId }, recordedAt: first.finishedAt, kind: 'run_failed' },
+      { runRef: { runId: second.runId }, recordedAt: second.startedAt, kind: 'run_started' },
+    ] } } });
+    await expect(history({ runRef: { runId: second.runId } })).resolves.toMatchObject({ body: { value: { items: [{
+      runRef: { runId: second.runId },
+      recordId: `rec-${second.runId}-${second.attempt}`,
+      recordedAt: second.startedAt,
+      source: { position: second.attempt },
+      body: { encoding: 'utf8', text: '分支 B (running)' },
+    }] } } });
+  });
+
   it('executions/read 按 runId 读取对应尝试及工作区与计划，旧引用回退到最近尝试', async () => {
     const adapter = new WorkbenchHostAdapter({
       workspaces: [{ ...scope, root: tmpdir() }],

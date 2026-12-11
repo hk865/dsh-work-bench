@@ -459,11 +459,18 @@ export async function handleExecutionsRoute(
       }
 
       case 'executions/history': {
+        const runId = asRec(input.runRef).runId ?? input.runId;
         const items: Array<Record<string, unknown>> = [];
         for (const epic of ctx.listEpicsForWorkspace(ws)) {
           for (const node of epic.nodes) {
             for (const run of node.attempts ?? []) {
+              if (runId != null && run.runId !== runId) continue;
               items.push({
+                recordId: `rec-${run.runId}-${run.attempt}`,
+                recordedAt: run.finishedAt ?? run.startedAt,
+                kind: run.status === 'passed' ? 'run_finished' : run.status === 'failed' ? 'run_failed' : 'run_started',
+                source: { position: run.attempt },
+                body: { encoding: 'utf8', text: run.summary || `${node.title} (${run.status})` },
                 runRef: { aggregateType: 'Run', projectId: scope.projectId, goalId: epic.id, runId: run.runId },
                 taskId: node.id,
                 sessionId: run.sessionId,
