@@ -217,7 +217,7 @@ export function TokenBlockView({ budget, raw, refusal, busy, error, saved, onInp
       <Notes items={['保存后下一次领取生效；已经在跑的执行保留领取时的上限。']} />
       <div className="blk-foot">
         {/* 表二 8: the typed value equal to the stored one (empty and null both mean the default) keeps 保存 off. */}
-        <button className="btn btn-sm btn-line" type="button" disabled={busy || parsed === budget.saved} onClick={onSave}>保存</button>
+        <button className="btn btn-sm btn-primary" type="button" disabled={busy || parsed === budget.saved} onClick={onSave}>保存</button>
         <SavedLine className="tok-saved" state={saved} onRetry={onRetry} />
         <span className="err">{refusal || error}</span>
       </div>
@@ -309,7 +309,7 @@ function CapsBlock({ data }: { data: SettingsData }) {
       <Notes items={['改了以后，之后启动的命令用新值；已经在跑的命令不变。', '上限不能关，要放宽就调大。']} />
       <div className="blk-foot">
         {/* 表二 8: both cells equal to the stored values (empty and null both mean the default) keep 保存 off. */}
-        <button className="btn btn-sm btn-line" type="button" disabled={state.busy || (valueOf(memory) === caps.memoryMaxMiB && valueOf(tasks) === caps.tasksMax)}
+        <button className="btn btn-sm btn-primary" type="button" disabled={state.busy || (valueOf(memory) === caps.memoryMaxMiB && valueOf(tasks) === caps.tasksMax)}
           onClick={submit}>保存</button>
         <button className="btn-text" type="button" onClick={() => { drafts.fill({ memory: '', tasks: '' }); save.reset(); }}>填回默认值</button>
         <SavedLine className="cap-saved" state={state} onRetry={() => send(state.pending)} />
@@ -350,7 +350,7 @@ function ReviewBlock({ data }: { data: SettingsData }) {
         </span>
       </div>
       <div className="blk-foot">
-        <button className="btn btn-sm btn-line" type="button" disabled={state.busy || (typed === '' ? null : Number(typed)) === review.saved} onClick={submit}>保存</button>
+        <button className="btn btn-sm btn-primary" type="button" disabled={state.busy || (typed === '' ? null : Number(typed)) === review.saved} onClick={submit}>保存</button>
         <SavedLine className="lim-saved" state={state} onRetry={() => send(state.pending)} />
         <span className="err">{drafts.refusal || state.error}</span>
       </div>

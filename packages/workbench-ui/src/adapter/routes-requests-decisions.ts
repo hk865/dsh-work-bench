@@ -79,6 +79,8 @@ export async function handleRequestsDecisionsRoute(
               runId: r.runId,
             },
             runSteps: null,
+            createdAt: r.createdAt,
+            finishedAt: r.finishedAt,
             kind: r.kind,
             input: r.input,
             references: r.references,
@@ -162,7 +164,7 @@ export async function handleRequestsDecisionsRoute(
           requests,
           cards: q.waitingAnswer,
           pendingSourceRequests: 0,
-          nodeReceipts: nodeReceipts.slice(0, 10),
+          nodeReceipts: nodeReceipts.slice(-10),
           next: null,
         });
       }
@@ -185,7 +187,14 @@ export async function handleRequestsDecisionsRoute(
         const epics = ctx.listEpicsForWorkspace(ws);
         if (ctx.rolesEpic && epics.length > 0) {
           const targetEpic = (goalId ? epics.find((e) => e.id === goalId) : epics[0]) ?? epics[0]!;
-          replyAnswer = `当前焦点目标「${targetEpic.title}」（${targetEpic.status}），共 ${targetEpic.nodes.length} 个任务节点，最新进度：${targetEpic.nodes.map((n) => `${n.title}[${n.status}]`).join('、')}。`;
+          const graph = projectEpicToTaskGraph(scope, targetEpic, ctx.collectGatesForEpic(targetEpic));
+          const gates = graph.tasks.filter((task) => task.definition.taskKind === 'gate').length;
+          const words: Record<string, string> = {
+            active: '进行中', done: '已完成', pending: '待执行', blocked: '受阻', failed: '失败',
+            verifying: '验证中', awaiting_decision: '待决定', draft: '草稿', ready: '就绪', awaiting_confirm: '待确认', cancelled: '已取消', paused: '已暂停',
+          };
+          const progress = targetEpic.nodes.map((n) => `${n.title}（${words[n.status] ?? '状态待确认'}）`).join('、');
+          replyAnswer = `当前目标「${targetEpic.title}」（${words[targetEpic.status] ?? '状态待确认'}），共 ${graph.tasks.length - gates} 个执行任务、${gates} 个质量门禁。` + (progress ? `最新进度：${progress}。` : '');
         } else {
           const loaded = await ctx.loadCatalogSafe(ws);
           if (loaded?.status === 'ready') {

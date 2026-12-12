@@ -139,7 +139,22 @@ export function buildView(c: Ctx, s: ArchUi, h: ViewHooks, canvasWidth?: number)
     read: readLines(c, lid, L, view, lay, s.semOn) };
   /* references that leave this level */
   const EB = c.map.edges(lid, 'sem');
-  const bitem = (it: { lid: string; mine: string; other: string; n: number }, out: boolean): BoundItem => ({ name: nodeOf(it.other)!.name, n: fmt(it.n),
+  const evidence = new Map<string, Set<string>>();
+  for (const { from, to } of D.repo.fileReferences ?? []) {
+    const a = R.anc(from); const b = R.anc(to);
+    const out = a.includes(lid);
+    if (out === b.includes(lid)) continue;
+    const path = byId[from]!.path;
+    for (const other of (out ? b : a)) {
+      const key = String(out) + other;
+      const paths = evidence.get(key) ?? new Set<string>();
+      paths.add(path);
+      evidence.set(key, paths);
+    }
+  }
+  const bitem = (it: { lid: string; mine: string; other: string; n: number }, out: boolean): BoundItem => ({
+    name: boundaryName(nodeOf(it.other)!.name, out, evidence.get(String(out) + it.other)),
+    n: it.n ? fmt(it.n) + ' 条引用' : '引用次数未知',
     go: () => set({ aroot: it.other, view: 'sem', asel: 'E|' + it.lid + '|' + (out ? it.mine + '|' + it.other : it.other + '|' + it.mine), hover: null, hoverE: null }) });
   const bound = { ins: EB.bin.map((it) => bitem(it, false)), outs: EB.bout.map((it) => bitem(it, true)) };
   const qlist = D.qlist.map((x): QRow => {
@@ -149,12 +164,12 @@ export function buildView(c: Ctx, s: ArchUi, h: ViewHooks, canvasWidth?: number)
   const workFiles = R.workCounts ? R.workCounts.files : R.work.length;
   const workMods: Record<string, boolean> = {}; R.work.forEach((f) => { const a = R.anc(f)[1]; if (a) workMods[a] = true; });
   const workModules = R.workCounts ? R.workCounts.modules : Object.keys(workMods).length;
-  const intro = { name: L.name, count: lid === 'SYS' ? nodeCount(c, L) + (R.workCounts ? ' · 正在处理 ' + workFiles + ' 个' : '') : countLine(c, L),
+  const intro = { name: L.name, count: lid === 'SYS' ? nodeCount(c, L) + (R.workCounts && workFiles ? ' · 正在处理 ' + workFiles + ' 个文件' : '') : countLine(c, L),
     lines: [] as string[] };
   let out: ArchView = {
     lid, view, crumbs, firstHit: D.qlist[0]?.id ?? (hits[0]?.id ?? null),
     qNote: q ? D.qNote : '', qlist, qMore: D.hasQMore ? D.qMore : null,
-    workNote: work ? '只看当前工作：正在处理 ' + workFiles + ' 个文件，在 ' + workModules + ' 个模块，其余变淡' : null,
+    workNote: work ? (workFiles || workModules ? '当前工作涉及 ' + workModules + ' 个模块、' + workFiles + ' 个文件，其余变淡' : '当前没有正在处理的文件') : null,
     cap, vsw: lid === WG, bound, stage, graph, files, card, det, sem, intro, legend,
   };
   if (D.empty === 'no_catalog') {
@@ -364,3 +379,9 @@ function readLines(c: Ctx, lid: string, L: ArchNode, view: 'sem' | 'dir', lay: G
   return lines;
 }
 
+
+export function boundaryName(module: string, out: boolean, sources?: Set<string>): string {
+  const files = sources?.size ? [...sources].slice(0, 4).join('、') + (sources.size > 4 ? '等 ' + sources.size + ' 个文件' : '') : '';
+  if (out) return (files || '本层') + ' 引用 ' + module;
+  return module + (files ? ' 中的 ' + files : '') + ' 引用本层';
+}

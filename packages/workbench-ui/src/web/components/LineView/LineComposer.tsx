@@ -69,6 +69,7 @@ export function LineComposer({ lineId, name, mode, onMode, actOff, ended, canSen
         onChange={(event) => write(event.target.value)}
         onKeyDown={(event) => { if (keyIs('send', event.nativeEvent)) { event.preventDefault(); send(); } }} />
       <div className="composer-foot">
+        <span className="to">Ctrl / ⌘ + Enter 发送，Enter 换行</span>
         <span className="to">{foot}</span>
         <Tip text={label} keys="send">
           <button className={'send' + (off ? ' is-off' : '')} type="button" onClick={send} aria-label={label} aria-disabled={off}>

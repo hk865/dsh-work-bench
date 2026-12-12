@@ -12,7 +12,7 @@
 :where([data-page="tasks"]) .tm-canvas { flex: 999 1 35rem; min-width: 0; overflow: auto; padding: 0.875rem 2rem 2.5rem; display: flex; flex-direction: column; gap: 0.75rem; }
 /* the DAG scrolls in its own box (`.dg-scroll`); the canvas around it and the track dock only clips */
 :where([data-page="tasks"]) .tm-canvas.is-dag { overflow: clip; padding: 0; gap: 0; }
-:where([data-page="tasks"]) .tm-canvas .tree.g-outline .tr { max-width: 37.5rem; }
+:where([data-page="tasks"]) .tm-canvas .tree.g-outline .tr { width: 100%; }
 :where([data-page="tasks"]) .tm-canvas .tr.fold { --sqn: 0.5rem; }
 :where([data-page="tasks"]) .tm-side { flex: 0 0 clamp(15rem, var(--side-w), min(40rem, 50%)); min-width: 0; overflow-y: auto; display: flex; flex-direction: column; background: var(--side); border-left: 1px solid var(--line); }
 :where([data-page="tasks"]) .tm-side > .detail.is-page { flex: none; overflow: visible; }

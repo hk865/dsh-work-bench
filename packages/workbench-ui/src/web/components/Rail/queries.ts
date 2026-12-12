@@ -11,6 +11,7 @@ import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { usePageQuery } from '../../api/hooks.js';
 import type { WorkbenchPageName } from '../../api/query-keys.js';
+import { goalCandidatesOf } from '../../view-model/nav.js';
 import { isFinishedGoalDisplayPhase, type GoalDisplayPhaseCode } from '../../view-model/task-map.js';
 import { adaptNav, type NavData, type NavReads } from '../../view-model/nav.js';
 import { asRecord, asText } from '../../view-model/values.js';
@@ -69,8 +70,7 @@ async function allPages<T extends { nextCursor?: string | null }>(read: (cursor:
 }
 
 /**
- * The navigation read. A Goal asked for is read in its own workspace; without one the first Goal whose display is
- * not finished is chosen (a Goal whose display is `not_found` is skipped). A failed adviser queue or inbox read
+ * 优先显式选择，其次为最近更新的未结束目标，最后回退到最近的历史目标。 A failed adviser queue or inbox read
  * hides only its own part (logged); a Goal without an adopted Plan has no task graph (`not_found` is `null`).
  */
 export async function readNav(client: HostClient, goalId: string | null, signal: AbortSignal): Promise<NavRead | null> {
@@ -87,11 +87,12 @@ export async function readNav(client: HostClient, goalId: string | null, signal:
     let shown: unknown = null;
     if (selected !== null) shown = await display(selected);
     else {
-      for (const entry of goals.goals) {
+      for (const entry of goalCandidatesOf(goals.goals)) {
         const id = asText(asRecord(entry.ref).goalId);
         if (id === '') continue;
         try {
           const answer = await display(id);
+          if (selected === null) { selected = id; shown = answer; }
           if (!isFinishedGoalDisplayPhase(answer.display.phase as GoalDisplayPhaseCode)) { selected = id; shown = answer; break; }
         } catch (error) {
           if (!(error instanceof RouteError) || error.code !== 'not_found') throw error;

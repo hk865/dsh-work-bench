@@ -1099,7 +1099,7 @@ function lineReasonWordOf(reason: unknown, ctx: LineStatusContext): string {
     case 'occupancy_unexplained': return '占用来源待核对';
     case 'done_tasks': {
       const count = typeof params.count === 'number' ? params.count : 0;
-      return (count > 0 ? '做完了：' + String(count) + ' 个任务' : '做完了') + '；还能接新任务';
+      return (count > 0 ? '做完了：' + String(count) + ' 个任务' : '做完了');
     }
     case 'done_unproven': return '做过的任务读不全，不能确定是不是都做完了';
     case 'retired_turn_open': return '上一轮没有正常结束；原历史可读，可以问一问';

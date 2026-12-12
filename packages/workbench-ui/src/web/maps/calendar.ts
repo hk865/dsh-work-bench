@@ -137,8 +137,9 @@ export function hourCalendar(A: Acts, Cal: TrackWindow, now: number, o: {
 function sumLine(winWord: string, used: readonly ActCell[], C: TaskMapCalendarData | null): string {
   const S = used.reduce((a, c) => ({ st: a.st + c.st, ed: a.ed + c.ed, ck: a.ck + c.ck }), { st: 0, ed: 0, ck: 0 });
   const complete = used.length > 0 && used.every((c) => c.complete);
-  return winWord + '：' + (complete ? '步骤 ' + S.st + ' · 编辑 ' + S.ed + ' · 检查 ' + S.ck + ' 次'
-    : unknownText(used) + (C && C.uncountedWhy ? '（' + C.uncountedWhy + '）' : ''));
+  const counts = '步骤 ' + S.st + ' · 编辑 ' + S.ed + ' · 检查 ' + S.ck + ' 次';
+  const partial = S.st || S.ed || S.ck ? '已记录' + counts + '（部分活动未上报）' : unknownText(used);
+  return winWord + '：' + (complete ? counts : partial + (C?.uncountedWhy ? '（' + C.uncountedWhy + '）' : ''));
 }
 
 export type YearDay = { key: string; on: boolean; cls: string; tip: string; pickable: boolean; picked: boolean };

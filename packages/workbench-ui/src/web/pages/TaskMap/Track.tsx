@@ -133,6 +133,7 @@ export function Track(p: TrackProps) {
   return (
     <div className={'wl-block ' + (full ? 'is-full' : 'is-dock')}>
       <div className="tl-tools wl-tools">
+        {full ? <span className="t3">步骤含工具调用和对话轮次，编辑只计成功操作，统计包含已归档工作线。</span> : null}
         {p.fold ? <Button kind="icon" size="xs" icon="chevDown" aria-label="收起轨道" title="收起轨道" aria-expanded onClick={p.fold.toggle} /> : null}
         <div className="seg" role="group" aria-label="工作线按什么分组">
           {(['role', 'module', 'task'] as const).map((k) => (

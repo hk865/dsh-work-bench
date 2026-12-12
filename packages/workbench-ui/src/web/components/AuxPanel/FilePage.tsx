@@ -36,6 +36,7 @@ const selectedText = (a: number, b: number) => (a === b ? '已选第 ' + a + ' �
  * into the draft, save; a save the disk has overtaken draws the conflict bar.
  */
 export function FilePage({ path, file, readNote, draft, after, write, quoted, on }: FilePageProps) {
+  const [wrap, setWrap] = useState(true);
   const [editing, setEditing] = useState(false);
   /* one per page: two panes can edit a file each */
   const editId = useId();
@@ -114,7 +115,7 @@ export function FilePage({ path, file, readNote, draft, after, write, quoted, on
             onChange={(event) => on.edit(event.target.value)} onSelect={onSelect} />
         </div>
       ) : (
-        <div className="fcode" aria-label="文件内容">
+        <div className={wrap ? 'fcode is-wrap' : 'fcode'} aria-label="文件内容">
           {readNote !== '' ? <p className="pnote">{readNote}</p> : null}
           {known ? lines.map((text, k) => {
             const no = k + 1;
@@ -129,6 +130,7 @@ export function FilePage({ path, file, readNote, draft, after, write, quoted, on
         </div>
       )}
       <div className="fp-bar">
+        {!isEditing && <button className="btn btn-sm" type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{wrap ? '取消换行' : '自动换行'}</button>}
         <span className="t">{barText}</span>
         {sel !== null ? <button className="btn btn-sm" type="button" onClick={() => setSel(null)}>清除选择</button> : null}
         {on.quote === undefined ? null : (

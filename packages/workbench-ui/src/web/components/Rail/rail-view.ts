@@ -108,7 +108,7 @@ export type RailOptions = {
   decideCount?: { n: number; text: string } | undefined;
 };
 
-const ARCHIVED_TIP = '执行者的工作线在任务已满足超过一天后归档；点一下列出它们';
+const ARCHIVED_TIP = '查看已归档的工作线，历史记录只读';
 
 /**
  * A line's state word colour (DESIGN §4, Main `lvTx`): the dot's family, the stops in red, 等你决定 yellow. The

@@ -57,6 +57,15 @@ export function changesNoteOf(changes: WorkspaceChanges): string {
   return '工作区 · 改动 ' + changes.diff.rows.length + ' 个文件' + checkedNoteOf(changes);
 }
 
+/** 未提交的改动和历史交付是两种范围。加载中、非 Git 和局部检查不能宣称整个工作区干净。 */
+export function emptyDiffNoteOf(changes: WorkspaceChanges): string {
+  if (changes.error || !changes.diff || changes.diff.files?.repository === 'not_git') return changesNoteOf(changes);
+  const summary = changes.diff.rows.length ? '所选文件没有未提交的改动。'
+    : changes.diff.checkedFirst !== null ? '已检查的前 ' + changes.diff.checkedFirst + ' 个文件没有未提交的改动。'
+    : '当前工作区没有未提交的改动。';
+  return summary + '这里仅对比工作区与最近一次提交。已提交的改动请在目标的“查看交付”中查看文件列表，或用 git show <提交编号> 查看具体差异。';
+}
+
 /** S36: " · 只核对了前 n 个文件" when the changed-files read did not check every file. */
 export function checkedNoteOf(changes: WorkspaceChanges): string {
   const n = changes.diff?.checkedFirst;

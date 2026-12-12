@@ -34,7 +34,7 @@ function Bound({ items, out }: { items: BoundItem[]; out: boolean }) {
   if (items.length === 0) return null;
   return (
     <div className={'ov-bound' + (out ? ' is-out' : '')} aria-label={out ? '这一层引用外部' : '外部引用这一层'}>
-      <span>{out ? '这一层 → 外部' : '外部 → 这一层'}</span>
+      <span>{out ? '外部依赖' : '外部引用'}</span>
       {items.map((b, i) => <button key={i} className="ov-bi" type="button" onClick={b.go}>{b.name}<span className="num">{b.n}</span></button>)}
     </div>
   );

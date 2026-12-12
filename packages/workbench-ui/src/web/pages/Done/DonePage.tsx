@@ -226,7 +226,7 @@ function DoneCentre({ read, ui, set, report, onReport, aux, patchMap }: CentrePr
               ask: { onAsk: () => set({ problem: false, ask: card.askRef }) },
               acts: card.actions.map((act) => ({ label: act.label, tip: act.tip, off: act.off || (act.key === 'review' && writes.review.busy),
                 onClick: () => { if (act.off) return; if (act.key === 'review') review(); else set({ problem: true, ask: card.askRef, draft: '' }); } })),
-              primary: { label: card.primary.label, tip: card.primaryTip, off: card.primary.off || writes.ack.busy, onClick: ack },
+              primary: card.acked ? null : { label: card.primary.label, tip: card.primaryTip, off: card.primary.off || writes.ack.busy, onClick: ack },
             }} />
         ) : null}
         {composerOpen ? (

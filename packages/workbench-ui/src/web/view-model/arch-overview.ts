@@ -104,6 +104,7 @@ export type ArchRepoModel = {
   rootId: 'SYS';
   nodes: ArchRepoNode[];
   edges: ArchRepoEdge[];
+  fileReferences?: Array<{ from: string; to: string }>;
   workPaths: string[];
   /** `architecture/work-scope`'s own header counts; null when the read is off. */
   workCounts: { files: number; modules: number } | null;
@@ -1190,11 +1191,9 @@ export function adaptArchOverview(source: ArchOverviewSource, ui: ArchOverviewUi
     sys.possible = possible;
   }
 
-  /* Only module-to-module edges have a public read (`architecture/query`'s
-     module nodes); file-to-file imports have none, so the page never invents
-     them (its file details say they are not listed). Inside one module, B1 also
-     reports `interface_uses` between interface groups, keyed by the group id. */
   const edges: ArchRepoEdge[] = [];
+  // 文件边只提供证据。模块边已经汇总引用次数，不能重复计数。
+  const fileReferences: NonNullable<ArchRepoModel['fileReferences']> = [];
   const endpointOf = (nodeId: string): string | null => {
     if (nodeId.startsWith('module:')) {
       const id = nodeId.slice('module:'.length);
@@ -1207,6 +1206,12 @@ export function adaptArchOverview(source: ArchOverviewSource, ui: ArchOverviewUi
     return null;
   };
   for (const edge of source.observed?.edges ?? []) {
+    if (edge.fromNode.startsWith('file:') && edge.toNode.startsWith('file:')) {
+      const from = fileNodes.get(edge.fromNode.slice(5));
+      const to = fileNodes.get(edge.toNode.slice(5));
+      if (from && to && !duplicates.has(from.path) && !duplicates.has(to.path)) fileReferences.push({ from: from.id, to: to.id });
+      continue;
+    }
     const from = endpointOf(asText(edge.fromNode));
     const to = endpointOf(asText(edge.toNode));
     if (from === null || to === null) continue;
@@ -1239,7 +1244,7 @@ export function adaptArchOverview(source: ArchOverviewSource, ui: ArchOverviewUi
   return {
     scope: { projectId: source.scope.projectId, workspaceId: source.scope.workspaceId },
     repo: {
-      rootId: 'SYS', nodes, edges,
+      rootId: 'SYS', nodes, edges, fileReferences,
       workPaths: source.work?.files.map((file) => file.path) ?? [],
       workCounts: source.work === null ? null : {
         files: source.work.counts.files, modules: source.work.counts.modules,

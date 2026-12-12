@@ -22,8 +22,8 @@ export type GoalLocal = {
   note: string;
   /** A send is in flight: 在对话里修改 waits for it. */
   sending: boolean;
-  pending: PendingBubble[];
-  control: LocalSysLine[];
+  pending: (PendingBubble & { at: number })[];
+  control: (LocalSysLine & { at: number })[];
   /** The card the card slot shows (a folded card's 打开, an inbox row, 需要你决定 n, `?review=1`), or null: shut. */
   card: string | null;
   /** Each round's Run block as the person opened or shut it; absent follows the density's default. */

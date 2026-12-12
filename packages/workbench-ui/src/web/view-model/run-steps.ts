@@ -158,9 +158,11 @@ export function runStepsOf(read: RunStepsReadV1): RunStepView[] {
 
 /** 头行：`用时 n 分，已读取 a 个文件、编辑 b 个文件、运行命令 c 次`。 */
 export function runStepsHeadOf(summary: RunStepsSummaryV1): string {
-  const minutes = Math.max(1, Math.round((Date.parse(summary.lastAt) - Date.parse(summary.startedAt)) / 60000));
+  const elapsed = Math.max(0, Date.parse(summary.lastAt) - Date.parse(summary.startedAt));
+  const duration = elapsed < 60000 ? (elapsed < 1000 ? '不足 1 秒' : Math.floor(elapsed / 1000) + ' 秒')
+    : Math.floor(elapsed / 60000) + ' 分' + (elapsed % 60000 >= 1000 ? ' ' + Math.floor(elapsed % 60000 / 1000) + ' 秒' : '');
   const more = summary.changedFiles.possible > 0 || summary.changedFiles.possiblyIncomplete ? RUN_STEP_MORE_TEXT : '';
-  return '用时 ' + String(minutes) + ' 分，已读取 ' + String(summary.reads) + ' 个文件、编辑 '
+  return '用时 ' + duration + '，已读取 ' + String(summary.reads) + ' 个文件、编辑 '
     + String(summary.changedFiles.definite) + ' 个文件、运行命令 ' + String(summary.commands) + ' 次' + more;
 }
 

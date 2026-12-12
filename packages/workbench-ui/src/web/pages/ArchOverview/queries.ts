@@ -14,13 +14,14 @@ import { RouteError, readyValue, type HostClient } from '../../api/client.js';
 import { logReadError, pageTextOf } from '../../api/error-text.js';
 import { useMemo } from 'react';
 import { useCoreQuery, usePageQuery } from '../../api/hooks.js';
+import { goalCandidatesOf } from '../../view-model/nav.js';
 import { ArchMap } from '../../maps/arch-layout.js';
 import {
   adaptArchOverview, SEMANTIC_CHECK_FAIL_WORD, type ArchCatalogRead, type ArchNoteRead, type ArchObservedRead, type ArchOperationRow,
   type ArchOverviewData, type ArchOverviewSource, type ArchSemanticRead,
 } from '../../view-model/arch-overview.js';
 import type { TaskMapGoalRead } from '../../view-model/task-map.js';
-import { asText } from '../../view-model/values.js';
+import { asRecord, asText } from '../../view-model/values.js';
 
 const PAGE = 'ArchOverview' as const;
 const ready = <T>(reply: unknown, route: string) => readyValue<T>(reply as Parameters<typeof readyValue>[0], route);
@@ -33,7 +34,7 @@ export type ArchScope = {
 };
 
 /** `?goal=` in the first workspace that has it (not_found, forbidden: the next one); without it, the first
- * workspace and no Goal. `null`: no workspace. */
+ * workspace and its current Goal. `null`: no workspace. */
 async function readScope(client: HostClient, goalId: string | null, signal: AbortSignal): Promise<ArchScope | null> {
   const boot = await client.bootstrap(signal);
   const done = (scope: CoreScope, goal: { ref: GoalRef; read: TaskMapGoalRead } | null): ArchScope => ({
@@ -42,7 +43,19 @@ async function readScope(client: HostClient, goalId: string | null, signal: Abor
     projectName: boot.workspaces.find((entry) => entry.scope.workspaceId === scope.workspaceId)?.name ?? '',
     workspaces: boot.workspaces.filter((entry) => entry.scope.projectId === scope.projectId).map((entry) => ({ scope: entry.scope, name: entry.name })),
   });
-  if (goalId === null) { const first = boot.workspaces[0]; return first === undefined ? null : done(first.scope, null); }
+  if (goalId === null) {
+    const first = boot.workspaces[0];
+    if (!first) return null;
+    const { scope } = first;
+    const list = ready<{ goals: Record<string, unknown>[] }>(
+      await client.post('goals/list', scope, { workspace: scope }, signal), 'goals/list');
+    const current = goalCandidatesOf(list.goals)[0];
+    const id = asText(asRecord(current?.ref).goalId);
+    if (!id) return done(scope, null);
+    const ref: GoalRef = { aggregateType: 'Goal', projectId: scope.projectId, goalId: id };
+    const read = await orNull(async () => ready<TaskMapGoalRead>(await client.post('goals/read', scope, ref, signal), 'goals/read'));
+    return done(scope, read ? { ref, read } : null);
+  }
   let denied: RouteError | null = null; let missing: RouteError | null = null;
   for (const { scope } of boot.workspaces) {
     const ref: GoalRef = { aggregateType: 'Goal', projectId: scope.projectId, goalId };

@@ -71,10 +71,10 @@ function initState(params: URLSearchParams): TmState {
   return {
     view, sel: task ? 'task:' + task : null, pins: [], q: '', att: null, legend: false, crit: false, dropOpen: false,
     dHover: null, eHover: null, relHover: null, hover: null, open: {}, ofold: {}, nowOpen: false, moreOpen: false,
-    t: null, wlBy: 'role', wlWin: 'today', wlCell: null, wlDay: null, wlClosed: {}, wlArch: false, wlAttn: false, wlSort: 0, wlSel: null, wHover: null,
+    t: null, wlBy: 'role', wlWin: 'today', wlCell: null, wlDay: null, wlClosed: {}, wlArch: true, wlAttn: false, wlSort: 0, wlSel: null, wHover: null,
     stopConfirm: null, stopBusy: {}, stopError: null, holdBusy: {}, holdError: null, gateBusy: {},
     dispConfirm: null, dispNote: '', dispBusy: {}, dispError: null, backfillBusy: false, backfillError: null, pinError: null, openerKey: null,
-    demand: { ...FIRST_DEMAND, detailTaskId: task, executions: view === 'lanes' },
+    demand: { ...FIRST_DEMAND, archive: view !== 'outline', detailTaskId: task, executions: view === 'lanes' },
   };
 }
 

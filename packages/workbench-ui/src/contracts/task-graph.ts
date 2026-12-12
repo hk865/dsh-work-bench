@@ -62,7 +62,7 @@ export type TaskUnknownCallReview =
     };
 
 export type TaskRow = { ref: TaskTriple; definition: RuntimeTask; effectivePhase: Phase;
-  disposition: Disposition; currentAttempt: TaskAttemptRef | null; execution: RunRef | null;
+  disposition: Disposition; currentAttempt: TaskAttemptRef | null; execution: RunRef | null; attemptRuns?: RunRef[];
   eligibilityScope: 'task_state'; eligibility: TaskEligibility;
   /** Advisory links only; they do not grant material access or block candidacy. */
   relations: TaskRelationV2[];

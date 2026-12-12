@@ -65,7 +65,7 @@ function ChecksBlock({ rows, editor }: { rows: readonly SettingsWorkspaceRow[]; 
   const [open, setOpen] = useState<Readonly<Record<string, boolean>>>({});
   return (
     <div className="blk">
-      <BlockHead name="检查和已撤回" scope="每个工作区" />
+      <BlockHead name="当前检查与已撤回的检查" scope="每个工作区" />
       <p className="blk-desc">启动配置里的检查在启动配置里改；这里列的是在平台里装上的检查。</p>
       {rows.map((row) => {
         const keyOf = (checkId: string) => row.key + '\u0000' + checkId;

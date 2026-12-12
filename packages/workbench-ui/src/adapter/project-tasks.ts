@@ -229,7 +229,12 @@ export function projectEpicToTaskGraph(
       relations: [],
       inputRequirements: [],
       legacyDependencies: [],
-      ...(attempts.length > 0 ? { attemptOrdinal: attempts.length } : {}),
+      ...(attempts.length > 0 ? {
+        attemptOrdinal: attempts.length,
+        attemptRuns: attempts.filter((a) => a.runId).map(({ runId }) => ({
+          aggregateType: 'Run' as const, projectId, goalId: epic.id, runId,
+        })),
+      } : {}),
       ...(attempts.length >= 2
         ? {
             rework: {
@@ -463,7 +468,7 @@ function makeLineStatus(
     markers: [],
     bucket,
     archivedTag: bucket === 'archived' ? 'done' : null,
-    readOnly: false,
+    readOnly: bucket === 'archived',
   };
 }
 
@@ -725,7 +730,7 @@ export function projectWorkLinesList(
         chainSessions: [key],
         pinned: pinnedSessions.has(sid),
         pinnedBy: [],
-        lastActivityAt: lastAttempt?.finishedAt ?? lastAttempt?.startedAt ?? epic.updatedAt,
+        lastActivityAt: lastAttempt?.finishedAt ?? (isDone ? epic.updatedAt : lastAttempt?.startedAt ?? epic.updatedAt),
         sortKey: `${bucket === 'working' ? '0' : '1'}-${sid}`,
         wokenBy: null,
         controls: [

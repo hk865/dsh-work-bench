@@ -13,7 +13,7 @@ import { FilePage, type FileQuote } from './FilePage.js';
 import { FilesTab } from './FilesTab.js';
 import { useCommandWrites, useSaveFile } from './actions.js';
 import {
-  changesNoteOf, checkedNoteOf, useCommandRun, useDiffView, useFilePageRead, useInstalledChecks, useWorkspaceChanges,
+  changesNoteOf, checkedNoteOf, emptyDiffNoteOf, useCommandRun, useDiffView, useFilePageRead, useInstalledChecks, useWorkspaceChanges,
   type InstalledCheck,
 } from './queries.js';
 import type { AuxState } from './useAuxState.js';
@@ -298,7 +298,7 @@ function DiffBody({ aux, scope }: { aux: AuxState; scope: CoreScope | null }) {
   /* READS-3: a failed read writes its text here; a row whose read is on its way shows no old rows or note */
   let note = '';
   let lines = view !== null && view.path === row?.path && view.hunks !== null ? diffRowsOf(view.hunks, false) : [];
-  if (changes.error !== null || row === null) note = changesNoteOf(changes);
+  if (changes.error !== null || row === null) note = emptyDiffNoteOf(changes);
   else if (view !== null && view.hunks !== null) note = view.note === '' ? checked.replace(/^ · /, '') : checked === '' ? view.note : view.note + checked;
   else if (view !== null) note = view.note + checked;
   if (changes.error !== null) lines = [];

@@ -78,7 +78,7 @@ export function MainPage({ big }: { big?: BigPaneSlot | undefined } = {}) {
   const [density, setDensity] = useDensity();
   const [snapshot, setSnapshot] = useState<{ value: unknown; failed: boolean } | null>(null);
   const [nodeGoal, setNodeGoal] = useState<string | null>(null);
-  const [reports, setReports] = useState<Readonly<Record<string, readonly string[]>>>({});
+  const [reports, setReports] = useState<Readonly<Record<string, readonly { text: string; at: number }[]>>>({});
   const [ask, setAskState] = useState<MapAsk>(NO_ASK);
   const setAsk = useCallback((change: Partial<MapAsk>) => setAskState((was) => ({ ...was, ...change })), []);
   /* `#flow=` (B9-M3): each arrival on it (the navigation's key) turns the semantic layer on with that flow; the panel
@@ -160,10 +160,10 @@ export function MainPage({ big }: { big?: BigPaneSlot | undefined } = {}) {
   const { reopen } = useCardDetailTab(aux, slotDetail === null ? null : slotRow!.key);
 
   const report = useMemo(() => ({
-    add: (goalId: string, text: string) => setReports((was) => ({ ...was, [goalId]: [...(was[goalId] ?? []), text] })),
+    add: (goalId: string, text: string) => setReports((was) => ({ ...was, [goalId]: [...(was[goalId] ?? []), { text, at: Date.now() }] })),
     drop: (goalId: string, text: string) => setReports((was) => {
       const list = [...(was[goalId] ?? [])];
-      const at = list.lastIndexOf(text);
+      const at = list.findLastIndex((entry) => entry.text === text);
       if (at >= 0) list.splice(at, 1);
       return { ...was, [goalId]: list };
     }),
@@ -276,7 +276,7 @@ type CentreProps = {
   closeLine(): void;
   aux: AuxState;
   draft: ReturnType<typeof useMainDraft>;
-  reports: readonly string[];
+  reports: readonly { text: string; at: number }[];
   report: CardSlotPage['report'];
   setAsk(change: Partial<MapAsk>): void;
   jump: Jump;

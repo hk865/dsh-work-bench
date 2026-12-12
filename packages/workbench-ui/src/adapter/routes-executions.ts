@@ -49,6 +49,10 @@ export async function handleExecutionsRoute(
   input: Record<string, unknown>,
   _meta: Record<string, unknown> = {},
 ): Promise<AdapterResponse | null> {
+  const recordedTotals = (id: string, root: string) => {
+    const entry = ctx.runStepStore.getEntry(id, root || ws.root);
+    return entry ? { steps: entry.steps.length, edits: entry.summary.changedFiles.definite } : null;
+  };
   switch (route) {
       // Work Lines / Members / Sessions / Controls / Messages
       // -------------------------------------------------------------------
@@ -704,7 +708,12 @@ export async function handleExecutionsRoute(
         const lastReturned = page.at(-1)?.position ?? null;
         const next = filtered.length > limit && lastReturned !== null ? lastReturned : null;
         const nowIso = new Date().toISOString();
-        const summary: RunStepsSummaryV1 = recorded?.summary ?? {
+        const summary: RunStepsSummaryV1 = recorded && matchedAttempt ? {
+          ...recorded.summary,
+          startedAt: matchedAttempt.run.startedAt,
+          lastAt: matchedAttempt.run.finishedAt ?? recorded.summary.lastAt,
+          live: matchedAttempt.run.status === 'running',
+        } : recorded?.summary ?? {
           startedAt: matchedAttempt?.run.startedAt ?? nowIso,
           lastAt: matchedAttempt?.run.finishedAt ?? matchedAttempt?.run.startedAt ?? nowIso,
           live: matchedAttempt?.run.status === 'running',
@@ -1111,6 +1120,7 @@ export async function handleExecutionsRoute(
             epic,
             gateRuns: gates,
             requests: ctx.requestThreads,
+            recordedTotals,
             from,
             to,
           }).track,
@@ -1133,6 +1143,7 @@ export async function handleExecutionsRoute(
             epic,
             gateRuns: gates,
             requests: ctx.requestThreads,
+            recordedTotals,
             from,
             to,
             granularity: gran,
@@ -1143,19 +1154,18 @@ export async function handleExecutionsRoute(
       case 'activity/runs': {
         const refs = Array.isArray(input.runRefs) ? input.runRefs : [];
         return okReady({
-          runs: refs.map((r) => ({
-            runRef: r,
-            status: 'unknown',
-            reason: 'no_history_locator',
-            readings: {
-              usage: {
-                tokens: null,
-                complete: false,
-                growth: { tokens: null, complete: false },
-                reason: 'no_history_locator',
-              },
-            },
-          })),
+          runs: refs.map((r) => {
+            const ref = asRec(r);
+            const found = ctx.findAttemptByRunId(ws, asStr(ref.runId));
+            const metrics = found && found.epic.id === ref.goalId && ref.projectId === scope.projectId
+              ? found.run.metrics : undefined;
+            const usage = attemptUsage(metrics);
+            const reason = usage.tokens === null ? 'no_history_locator' : null;
+            return {
+              runRef: r, status: reason ? 'unknown' : 'counted', reason,
+              readings: { usage: { ...usage, growth: { tokens: null, complete: false }, reason } },
+            };
+          }),
         });
       }
 
@@ -1654,5 +1664,18 @@ function controlSnapshotOf(record: UiControlRecord): Record<string, unknown> {
     requestedBy: { kind: 'human' },
     revision: 1,
     status: record.status,
+  };
+}
+
+/** 优先使用总量。缓存命中已计入输入，不再相加。 */
+export function attemptUsage(metrics?: Record<string, number>) {
+  const read = (...keys: string[]) => keys.map((key) => metrics?.[key])
+    .find((n): n is number => n !== undefined && Number.isSafeInteger(n) && n >= 0);
+  const total = read('totalTokens', 'total_tokens', 'tokens');
+  const input = read('inputTokens', 'input_tokens', 'prompt_tokens', 'promptTokens');
+  const output = read('outputTokens', 'output_tokens', 'completion_tokens', 'completionTokens');
+  return {
+    tokens: total ?? (input === undefined && output === undefined ? null : (input ?? 0) + (output ?? 0)),
+    complete: total !== undefined || (input !== undefined && output !== undefined),
   };
 }

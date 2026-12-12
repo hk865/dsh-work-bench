@@ -121,7 +121,7 @@ function AutoBlock({ data }: { data: SettingsData }) {
         <span className="fld-hint">同一个任务没过检查，平台自动返工最多几次，到了出卡问你；0 是不自动返工。</span>
       </div>
       <div className="blk-foot">
-        <button className="btn btn-sm btn-line" type="button" disabled={state.busy || unchanged} onClick={submit}>保存</button>
+        <button className="btn btn-sm btn-primary" type="button" disabled={state.busy || unchanged} onClick={submit}>保存</button>
         <SavedLine className="auto-saved" state={state} onRetry={() => send(state.pending)} />
         <span className="err">{refusal || state.error}</span>
       </div>
@@ -131,7 +131,7 @@ function AutoBlock({ data }: { data: SettingsData }) {
 
 export function AutomationSection({ data, editor, onRetryRules }: { data: SettingsData; editor: EditorSlot; onRetryRules(): void }) {
   return (
-    <Section id="g-auto" title="自动化与规则" lead="平台什么时候不问你、直接做。没人答的卡平台不会自己放行；只有这里设成“自动”的和你存下的规则才直接做。">
+    <Section id="g-auto" title="自动化与规则" lead="平台什么时候不问你、直接做。如果无人回复，平台不会自动放行；只有这里设成“自动”的和你存下的规则才直接做。">
       <StructuralBlock data={data} />
       <AutoBlock data={data} />
       <RulesBlock data={data} editor={editor} onRetry={onRetryRules} />

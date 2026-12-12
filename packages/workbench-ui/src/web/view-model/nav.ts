@@ -275,7 +275,7 @@ export function lineNameOfSession(lines: readonly NavLine[], ref: SessionRef | n
 /** The line-card fields both pages draw: the name, its state word, the reason
  * under it, who is responsible now, the last activity instant and the message
  * that woke it. */
-export type RailCardLine = Pick<NavLine, 'name' | 'st' | 'word' | 'why' | 'responsibleNow' | 'lastActivityAt' | 'wokenBy'>;
+export type RailCardLine = Pick<NavLine, 'name' | 'st' | 'word' | 'why' | 'responsibleNow' | 'lastActivityAt' | 'wokenBy'> & Partial<Pick<NavLine, 'archived' | 'duty' | 'status'>>;
 
 /** One line card: the head words and its rows; Member adds `建它的` through
  * `extra`, after the four shared rows. */
@@ -306,14 +306,17 @@ export function wakeByTextOf(wake: NavWakeBy | null): string {
 /** Both rails' card (§2.8): 负责 · 正在做 · 最近一步 · 叫醒; a time is written
  * as the browser-local MM-DD HH:mm, never an ISO string (design §4). */
 export function railCardOf(line: RailCardLine, extra: Array<{ k: string; v: string }> = []): RailCard {
+  const responsible = line.archived && line.duty ? dutyWordOf(line.duty) : line.responsibleNow.join('、') || '未分配';
+  const archiveReason = line.status === 'done' ? '已完成并归档（历史记录只读）' : '已归档（历史记录只读）';
+  const doing = !line.archived && line.st === 'doing';
   return {
     name: line.name,
     word: line.word,
     rows: [
-      { k: '负责', v: line.responsibleNow.length === 0 ? '未分配' : line.responsibleNow.join('、') },
+      { k: '负责', v: responsible },
       /* S4: 冻结原型的卡 (Member.dc.html:153-156) 是“负责 · 正在做 / 原因 · 最近一步”；
          a line that is not doing says why instead of repeating its word. */
-      { k: line.st === 'doing' ? '正在做' : '原因', v: line.st === 'doing' ? line.word : line.why },
+      { k: doing ? '正在做' : '原因', v: line.archived ? archiveReason : doing ? line.word : line.why },
       { k: '最近一步', v: line.lastActivityAt === '' ? '没有记录' : localShortAt(line.lastActivityAt) },
       { k: '叫醒', v: wakeByTextOf(line.wokenBy) },
       ...extra,
@@ -352,7 +355,7 @@ function navLineOf(entry: unknown, archived: boolean, ctx: LineStatusContext): N
     attention: view.attention,
     dot: view.dot,
     why: view.why,
-    recent: '',
+    recent: asText(row.lastActivityAt) ? localShortAt(asText(row.lastActivityAt)) : '',
     short: task,
     task: task === '' ? null : task,
     goalId: asText(asRecord(nameRow.goalRef).goalId),
@@ -632,7 +635,7 @@ export function adaptNav(
     archived,
     archivedText: archivedTextOf(archivedCount),
     head: '工作中 ' + String(working) + ' · 待命 ' + String(standby),
-    headTip: '工作中：有执行、检查、咨询或对话正在进行；待命：其余没有归档的工作线；已归档：任务已满足超过一天的执行者工作线。一条工作线是一个工作记录，加上中断后接着它的工作记录；执行者每个任务开一条',
+    headTip: '工作中：有执行、检查、咨询或对话正在进行；待命：其余没有归档的工作线；已归档：已结束并归档的工作线。一条工作线是一个工作记录，加上中断后接着它的工作记录；执行者每个任务开一条',
     counts: { working, standby, archived: archivedCount },
     inbox: {
       decideN, decideText, noticeN, noticeText,
@@ -680,4 +683,16 @@ export function lineHref(file: string, goalId: string | null, key: LineKey): str
   query.set('lineProject', key.projectId);
   query.set('lineSession', key.sessionId);
   return file + '?' + query.toString();
+}
+
+/** 选择工作区的默认目标时不改变侧栏中的人工排序。 */
+export function goalCandidatesOf(goals: readonly Record<string, unknown>[]) {
+  const priority = (entry: Record<string, unknown>) => {
+    const phase = asText(asRecord(entry.display).phase) as GoalDisplayPhaseCode;
+    if (phase === 'CANCELLED') return 3;
+    if (isFinishedGoalDisplayPhase(phase)) return 2;
+    return phase === 'PLANNING' ? 1 : 0;
+  };
+  const updated = (entry: Record<string, unknown>) => Date.parse(asText(entry.updatedAt)) || 0;
+  return [...goals].sort((a, b) => priority(a) - priority(b) || updated(b) - updated(a));
 }

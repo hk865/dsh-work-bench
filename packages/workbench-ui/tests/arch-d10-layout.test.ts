@@ -9,6 +9,9 @@
  * 3. `maxNodesPerRow` 与带 `canvasWidth` 的布局：480/759/1200 三档下每行节点数不超过上限，
  *    且 759px 时节点不越过画布右边界（首屏无横向溢出）。
  */
+import { nodeDetail } from '../src/web/pages/ArchOverview/facts.js';
+import { buildView } from '../src/web/pages/ArchOverview/view.js';
+import { projectEpicToTaskGraph } from '../src/adapter/project-tasks.js';
 import { describe, expect, it } from 'vitest';
 import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import type { LoadedArchitectureCatalog, ModuleFileV1 } from '@dsh-workbench/workbench-graph';
@@ -483,4 +486,34 @@ describe('D10 R2：4 项 P2 细节收敛', () => {
     expect(E.scc['B']!.size).toBe(1);
     expect(E.scc['A']!.id).not.toBe(E.scc['B']!.id);
   });
+});
+
+it('C++ 模块详情展示双向依赖、关联任务和中文核验状态，下钻可追溯到文件', () => {
+  const loaded = loadedCatalogOf([moduleFileOf('src', 'src', ['src']), moduleFileOf('include', 'include', ['include'])]);
+  const paths = ['src/main.cpp', 'include/api.h'];
+  const projected = projectFileGraphToObserved(SCOPE, cachedGraphOf(paths, [{ from: paths[0]!, to: paths[1]!, count: 1 }]), loaded)!;
+  const source = overviewSourceOf(loaded, projected, paths);
+  source.notes['module:src'] = { items: [{ label: '入口 · verified', sections: { status: 'verified' } }] };
+  source.goal = { id: 'g', ordinal: 1, objective: '探索' };
+  source.tasks = projectEpicToTaskGraph(SCOPE, {
+    id: 'g', title: '探索', repoKey: SCOPE.projectId, rootTicketId: null, status: 'done', mode: 'execute', contracts: [],
+    nodes: [{ id: 'n', title: '整理入口', status: 'done', dependsOn: [], ticketId: null, claimPaths: ['src/main.cpp'] }],
+    createdAt: '2026-12-12T07:09:00Z', updatedAt: '2026-12-12T07:13:00Z',
+  }, []);
+  const data = adaptArchOverview(source, { level: 'SYS', view: 'sem', selected: null, hover: null, q: '', workOnly: false, legend: false, theme: 'dark' });
+  const ctx = { data, map: new ArchMap(data.repo) };
+  const noop = () => undefined;
+  const nav = { set: noop, show: () => noop, deepen: noop };
+  const detail = (id: string) => nodeDetail(ctx, nav, id, 'SYS', { busy: {}, failed: {} })!;
+  expect(detail('src').sem).toBe('入口；已验证');
+  expect(detail('src').rel.find((r) => r.k === '依赖')?.items).toMatchObject([{ name: 'include', num: '1 条引用' }]);
+  expect(detail('include').rel.find((r) => r.k === '被依赖')?.items).toMatchObject([{ name: 'src' }]);
+  expect(detail('src').rel.find((r) => r.k === '任务')?.spans).toMatchObject([{ name: '整理入口' }]);
+  expect(detail('include').rel.find((r) => r.k === '任务')?.text).toBe('暂无关联任务');
+  const view = buildView(ctx, {
+    aroot: 'src', asel: null, hover: null, hoverE: null, q: '', workOnly: false, legend: false, view: 'sem',
+    exploreBusy: {}, exploreFailed: {}, deepenBusy: {}, deepenFailed: {}, commitOpen: null, commitDraft: null, commitBusy: false, commitError: '',
+    semOn: false, semPick: undefined, semPair: null, semFlow: null, semHover: null, semBusy: null, semError: '', semErrorFor: null, semRemoved: false, semStale: false,
+  }, { nav, sem: { set: noop, check: noop, reload: noop, mainHref: '/' } });
+  expect(view.bound.outs).toMatchObject([{ name: 'src/main.cpp 引用 include', n: '1 条引用' }]);
 });

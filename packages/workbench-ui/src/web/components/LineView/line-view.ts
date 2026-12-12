@@ -88,20 +88,19 @@ export function lineViewOf({ row, archivedBucket, line, branched, record }: Line
   const task = line !== null ? line.taskRef?.taskId ?? null : row.task;
   const isExec = task !== null && task !== '';
   const short = line?.task ? line.task.name : row.short || row.name;
-  const archived = line !== null ? line.readOnly || row.st === 'archived' : row.st === 'archived';
+  const archived = archivedBucket || row.archived || line?.readOnly === true || row.st === 'archived';
   const ended = archived || (isExec && row.word === '已做完');
   const liveRun = R.entries.some((e) => e.kind === 'run' && e.live);
   const liveCheck = R.entries.some((e) => e.kind === 'check' && e.live);
   const state: LineState = liveRun ? 'working' : liveCheck ? 'checking' : row.attention === 'decide' ? 'decide' : 'idle';
   const attempt = R.attempt || 1;
-  const last = row.recent || '没有记录';
+  const last = row.recent || R.last || '没有记录';
   const why = ended ? { k: '最近一步', v: last }
     : { k: row.word === '已暂停' && row.why !== '你暂停了目标' ? '原因' : '正在做', v: row.why };
   const facts = isExec ? [{ k: '尝试', v: line === null ? '—' : line.attempt.text }] : [];
-  facts.push({ k: '工作记录', v: (R.sessions > 1 ? String(R.sessions) + ' 段，' : '') + (ended ? spanOf(R.first, R.last) : R.first + ' 起') });
-  /* Ruling 16: only a line of the archived bucket says 已归档…超过一天; an ended line elsewhere is read-only. */
+  facts.push({ k: '工作记录', v: (R.sessions > 1 ? String(R.sessions) + ' 段，' : '') + (ended ? (R.first ? spanOf(R.first, row.recent || R.last) : last) : R.first + ' 起') });
   const banner = !ended ? '' : !archivedBucket ? '只读：这条线已结束'
-    : archived ? '已归档：任务“' + short + '”在 ' + R.last + ' 已满足，超过一天。只能问一问（只读）：副本从它保存的工作记录回答，不会重新打开它。'
+    : archived ? '已归档：任务“' + short + '”已结束，历史记录只读。只能问一问（只读）：副本从它保存的工作记录回答，不会重新打开它。'
       : '工作已结束：任务“' + short + '”在 ' + R.last + ' 已满足。只能问一问（只读）；要改它做完的东西，在主对话里交给秘书。';
   const localLive = state === 'working' || state === 'checking';
   return {

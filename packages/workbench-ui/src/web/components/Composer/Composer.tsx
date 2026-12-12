@@ -52,6 +52,7 @@ export function Composer({ id, label, placeholder, draft, onDraft, modeRow, to, 
           if (!send.off) send.onSend();
         }}></textarea>
       <div className="composer-foot">
+        <span className="to">Ctrl / ⌘ + Enter 发送，Enter 换行</span>
         {notes.map((note, index) => <span className="to" key={index}>{note}</span>)}
         {alert ? <span className="tx-failed" role="alert">{alert}</span> : null}
         <Tip text={sendLabel} keys="send">

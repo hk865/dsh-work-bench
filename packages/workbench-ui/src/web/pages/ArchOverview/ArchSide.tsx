@@ -83,7 +83,7 @@ function SemPanelView({ p, reload }: { p: SemPanel; reload(): void }) {
       {p.loading ? <><p className="d-line">正在读联系和流程…</p><p className="d-line">读完就画上；分组和引用照常。</p></> : null}
       {p.empty ? (
         <><p className="ov-intro-t">这个项目还没有写下的联系和流程</p>
-          <p className="d-line">Agent 遇到代码里看不出来的联系（按名字调用、注入、回调、消息、共用的数据、起进程）会写下来，写了就出现在这里。新项目刚开始时这里是空的。</p></>
+          <p className="d-line">记录回调、消息传递或数据共享等语义联系后，可在这里查看。</p></>
       ) : null}
       {p.error ? (
         <><p><span className="tx-failed">没读出来：{p.errorText}</span></p><p className="d-line">分组和引用照常。</p>

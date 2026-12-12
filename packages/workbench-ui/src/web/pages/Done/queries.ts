@@ -48,6 +48,7 @@ function runRefsOf(nav: NavData, projectId: string): RunRef[] {
   const seen = new Set<string>();
   const add = (ref: RunRef | null | undefined) => { if (ref && !seen.has(ref.runId)) { seen.add(ref.runId); out.push(ref); } };
   for (const row of nav.tasks?.tasks ?? []) {
+    for (const ref of row.attemptRuns ?? []) add(ref);
     for (const entry of row.rework?.entries ?? []) add(entry.afterRunRef);
     if (row.requeueRef !== undefined) add({ aggregateType: 'Run', projectId, goalId: row.ref.goalId, runId: row.requeueRef.afterRunId });
     add(row.execution);
@@ -164,7 +165,7 @@ export function useDoneRead(goalId: string | null, report: string | null): DoneR
   /* the usage is read once every Run answered: chunks built from a half-read list would be read again as it grows */
   const chunks: RunRef[][] = [];
   if (runQs.every((q) => !q.isPending)) for (let at = 0; at < runs.length; at += 200) chunks.push(runs.slice(at, at + 200).map((record) => record.run.ref));
-  const activityQs = useCoreQueries<DoneRunActivity[]>('activity/runs', on ? chunks.map((runRefs) => ({ scope, input: { runRefs } })) : []);
+  const activityQs = useCoreQueries<DoneRunActivity[] | { runs: DoneRunActivity[] }>('activity/runs', on ? chunks.map((runRefs) => ({ scope, input: { runRefs } })) : []);
 
   /* ⑪ Only a digest the shown round really carries is read. */
   const wanted: ArtifactRef | null = report === null ? null : roundQ?.data?.delivery.requirements.flatMap((r) => r.checks)
@@ -214,7 +215,7 @@ export function useDoneRead(goalId: string | null, report: string | null): DoneR
       deliveryState: gateState === 'ready' && roundQ?.data === null ? 'no_round' : gateState,
       round: roundQ?.data ?? null, policy: null, changeScope: changeQ.data ?? EMPTY_SCOPE(projectId, goal),
       taskFiles, taskFilesIncomplete: partial, files, runs: blank ? [] : runs, briefs,
-      activity: activityQs.flatMap((q) => q.data ?? []),
+      activity: activityQs.flatMap((q) => Array.isArray(q.data) ? q.data : q.data?.runs ?? []),
       delivery: deliveryQ?.data ?? null, deliveryError,
       reports: wanted !== null && reportQ?.data !== undefined ? { [wanted.digest]: reportQ.data.body } : {},
       reportError: reportQ?.error ? pageTextOf(reportQ.error) : null,

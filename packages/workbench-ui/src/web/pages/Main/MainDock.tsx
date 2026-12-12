@@ -8,7 +8,7 @@ import { Dock } from '../../components/Dock/index.js';
 import { GoalBarContainer } from '../../components/GoalBar/index.js';
 import { useSubmitRequest } from '../../components/Composer/index.js';
 import { cardCountOf } from '../../view-model/decide.js';
-import type { GoalLocal, GoalLocalPatch } from './local.js';
+import type { GoalLocal, GoalLocalPatch, LocalSysLine } from './local.js';
 import { cardRowsOf, MainCardSlot, type CardSlotPage } from './MainCardSlot.js';
 import type { MainRead } from './queries.js';
 
@@ -56,7 +56,7 @@ export function MainDock({ read, local, patch, goalParam, draft, page, reopenDet
      queue's partial count is a lower bound (121-146/U4) */
   const goalRows = rows.filter((row) => row.level === 'decide' && row.goalId === shown);
   const partial = data?.decisions?.counts.complete === false;
-  const onReport = useCallback((lines: GoalLocal['control']) => patch({ control: lines }), [patch]);
+  const onReport = useCallback((lines: LocalSysLine[]) => patch({ control: lines.map((line) => ({ ...line, at: Date.now() })) }), [patch]);
   const onCardChange = useCallback((open: boolean) => patch({ goalCard: open }), [patch]);
   const slotShown = !local.goalCard && local.card !== null && rows.some((row) => row.key === local.card);
   const scope = nav?.scope ?? null;
@@ -123,7 +123,7 @@ function MainComposer({ read, local, patch, draft }: Omit<MainDockProps, 'goalPa
       patch((was) => (was.goalId === sent.goalId ? { sending: false, note: done.error.message } : {}));
       return;
     }
-    const bubble = done.value;
+    const bubble = { ...done.value, at: Date.now() };
     patch((was) => (was.goalId !== sent.goalId ? {} : {
       sending: false, pending: [...was.pending, bubble],
       ...(was.ask === sent.ask && was.editingRound === sent.editing ? { ask: null, editingRound: null } : {}),

@@ -7,7 +7,7 @@
 :where([data-page="settings"]) .st-back { margin-left: -0.5rem; margin-right: 0.25rem; }
 :where([data-page="settings"]) .st-nav { background: var(--side); border-right: 1px solid var(--line); padding: 0.75rem 0.5rem; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
 :where([data-page="settings"]) .st-body { overflow-y: auto; min-width: 0; }
-:where([data-page="settings"]) .st-col { max-width: 45rem; margin: 0 auto; padding: 1.75rem 2.5rem 7.5rem; display: flex; flex-direction: column; gap: 3rem; }
+:where([data-page="settings"]) .st-col { max-width: min(100%, 1000px); margin: 0 auto; padding: 1.75rem 2.5rem 7.5rem; display: flex; flex-direction: column; gap: 3rem; }
 :where([data-page="settings"]) .sx { display: flex; flex-direction: column; gap: 1.75rem; scroll-margin-top: 1.25rem; }
 :where([data-page="settings"]) .sx-head { display: flex; flex-direction: column; gap: 0.375rem; }
 :where([data-page="settings"]) .sx-title { margin: 0; font-size: 1rem; line-height: 1.5rem; font-weight: 500; color: var(--text-strong); }
@@ -88,3 +88,5 @@
   :where([data-page="settings"]) .lim { grid-template-columns: 4rem 5.75rem 5.75rem minmax(0, 1fr); column-gap: 0.5rem; }
   :where([data-page="settings"]) .fld { grid-template-columns: minmax(0, 1fr); }
 }
+
+:where([data-page="settings"]) .btn-primary:disabled { background: var(--surface); color: var(--text-3); }

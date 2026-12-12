@@ -195,7 +195,7 @@ export type DoneDelivery = {
 
 export type DoneDeliveryCard = {
   key: 'delivery';
-  level: '请知悉';
+  level: '请知悉' | '已确认';
   title: string;
   line: string;
   path: string;
@@ -207,7 +207,7 @@ export type DoneDeliveryCard = {
   acked: boolean;
   /** K1/K2: `off` and `tip` are the read's own answer, never the page's guess. */
   actions: { key: 'review' | 'problem'; label: string; off: boolean; tip: string }[];
-  primary: { key: 'ack'; label: '知道了'; off: boolean };
+  primary: { key: 'ack'; label: '知道了' | '已确认'; off: boolean };
   primaryTip: string;
 };
 
@@ -483,16 +483,20 @@ function reworkSectionOf(source: DoneSource, tasks: readonly TaskRow[]): DoneRew
   };
 }
 
-function usageSectionOf(source: DoneSource): DoneUsageSection {
+export function usageSectionOf(source: Pick<DoneSource, 'activity' | 'runs'>): DoneUsageSection {
   const roleOfRun = new Map<string, string>();
   for (const record of source.runs) roleOfRun.set(record.run.ref.runId, record.run.roleBinding.templateId);
   const byRole = new Map<string, { tokens: number; complete: boolean }>();
   let counted = 0;
   let uncounted = 0;
+  const seen = new Set<string>();
   for (const view of source.activity) {
-    if (view.status !== 'counted') { uncounted += 1; continue; }
+    if (seen.has(view.runRef.runId)) continue;
+    seen.add(view.runRef.runId);
+    if (view.status !== 'counted' || view.readings.usage.tokens === null) { uncounted += 1; continue; }
     counted += 1;
-    const who = roleOfRun.get(view.runRef.runId) ?? '';
+    const role = roleOfRun.get(view.runRef.runId);
+    const who = role === 'worker' ? '执行者' : role ?? '未知角色';
     const tokens = view.readings.usage.tokens;
     const previous = byRole.get(who) ?? { tokens: 0, complete: true };
     byRole.set(who, {
@@ -504,9 +508,9 @@ function usageSectionOf(source: DoneSource): DoneUsageSection {
     who, tokens: reading.tokens, complete: reading.complete,
   }));
   const totalTokens = rows.reduce((sum, row) => sum + row.tokens, 0);
-  const counts = [counted === 0 ? '没有计数的执行' : '', uncounted > 0 ? String(uncounted) + ' 次执行没有计数' : ''].filter((part) => part !== '');
+  const counts = [counted === 0 ? '暂无执行用量数据' : '', uncounted > 0 ? String(uncounted) + ' 次执行未上报用量' : ''].filter((part) => part !== '');
   const note = [...counts, '请求数和工作时长没有读口，还没接通'].join('；');
-  const tokens = fmtCount(totalTokens) + ' token';
+  const tokens = !counted ? '未上报' : fmtCount(totalTokens) + ' token' + (uncounted || rows.some((r) => !r.complete) ? '（部分上报）' : '');
   return { sum: '模型请求 — · ' + tokens, rows, totalTokens, note, wired: { sum: tokens, note: counts.join('；') } };
 }
 
@@ -560,16 +564,15 @@ function doneCard(source: DoneSource, delivery: DoneDelivery | null, ordinal: nu
     facts.push({ k: '确认', v: localShortAt(acceptance.acceptedAt) + ' 你点了“知道了”，这不等于审查过' });
   }
   const lines = [
-    '知道了：记下你看过这次交付，这不等于审查过。',
+    acceptance ? '这次交付已经确认过。' : '知道了：记下你看过这次交付，这不等于审查过。',
     '我要审查：请秘书审查实现、改动和规格是否一致，回答在秘书的工作线里。',
     '有问题：说说哪里不对。目标已经完成，秘书会先请你确认一个接续的新目标。',
   ];
   if (errorTip !== '') lines.push('现在点不了：交付暂时读不到。');
   else if (secretaryTip !== '') lines.push('现在发不出去：这个工作区还没有秘书。');
-  if (acceptance !== null) lines.push('这次交付已经确认过。');
   return {
     key: 'delivery',
-    level: '请知悉',
+    level: acceptance ? '已确认' : '请知悉',
     title: '交付：目标' + number,
     line: lines.join('\n'),
     path: '目标' + number + ' / 交付',
@@ -581,7 +584,7 @@ function doneCard(source: DoneSource, delivery: DoneDelivery | null, ordinal: nu
       { key: 'review', label: '我要审查', off: errorTip !== '' || secretaryTip !== '', tip: errorTip || secretaryTip },
       { key: 'problem', label: '有问题', off: errorTip !== '' || secretaryTip !== '', tip: errorTip || secretaryTip },
     ],
-    primary: { key: 'ack', label: '知道了', off: errorTip !== '' || acceptance !== null },
+    primary: { key: 'ack', label: acceptance ? '已确认' : '知道了', off: errorTip !== '' || acceptance !== null },
     primaryTip: errorTip || (acceptance !== null ? '已经确认过这次交付' : ''),
   };
 }

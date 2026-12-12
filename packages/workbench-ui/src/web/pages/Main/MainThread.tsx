@@ -10,6 +10,7 @@ import { densityFlags, type Density } from '../../components/RunBlock/index.js';
 import { ConnectionNote } from '../../components/status/ConnectionNote.js';
 import { PageLoading } from '../../components/status/PageStates.js';
 import type { MainData, MainFoldAct, MainFoldRow, MainLogRow } from '../../view-model/main.js';
+import { localShortAt } from '../../view-model/task-map.js';
 import type { NavLine } from '../../view-model/nav.js';
 import { useSelectIdea } from './actions.js';
 import { IdeasCard } from './IdeasCard.js';
@@ -27,7 +28,7 @@ export type MainThreadProps = {
   openLine(line: NavLine): void;
   onOpenPath(path: string): void;
   /** The node review card's own receipt lines for this Goal. */
-  reports: readonly string[];
+  reports: readonly { text: string; at: number }[];
   /** An example of the empty conversation put into the composer (not sent): the draft as it becomes from what it was. */
   onExample(put: (was: string) => string): void;
 };
@@ -108,27 +109,39 @@ export function MainThread({ read, local, patch, density, openLine, onOpenPath, 
         open={open} density={density} onOpenPath={onOpenPath}
         onToggle={() => patch((was) => ({ runOpen: { ...was.runOpen, [key]: !open } }))} />;
     }
-    if (row.isAgent) return <AgentProse key={index} text={row.text} from={row.hasFrom ? row.from : undefined} />;
+    if (row.isAgent) return <AgentProse key={index} text={row.text} time={row.t} from={row.hasFrom ? row.from : row.t ? '秘书' : undefined} />;
     /* the platform's own round (`isSys`): one quiet line, nobody's words (polish.md R7) */
     return <SysLine key={index} text={row.text} time={row.t} />;
   };
 
   const conversation = data?.conversation ?? [];
   const roots = new Set(conversation.map((row) => row.root));
-  const log: ReactNode[] = [];
+  // 回执和本地即时反馈也按时间插入，不能让历史事件留在最新回答下方。
+  const timeline: Array<{ at: number; node: ReactNode }> = [];
+  const stamp = (at: number) => localShortAt(new Date(at).toISOString());
+  const lastRow = new Map(conversation.map((row, i) => [row.root, i]));
   conversation.forEach((row, index) => {
-    log.push(rowOf(row, index));
-    if (conversation[index + 1]?.root !== row.root) log.push(...(data?.cardLines[row.root] ?? []).map(fold));
+    const at = row.at ?? 0;
+    timeline.push({ at, node: rowOf(row, index) });
+    if (lastRow.get(row.root) === index) {
+      for (const card of data?.cardLines[row.root] ?? []) timeline.push({ at, node: fold(card) });
+    }
   });
-  for (const receipt of data?.receipts ?? []) log.push(<SysLine key={receipt.key} icon="check" text={receipt.text} time={receipt.time} />);
-  /* 截图审裁定乙 5: this Goal's rework receipts and 已经审过了 lines, after the ledger's receipts (page state, ruling 17) */
-  reports.forEach((text, index) => log.push(<SysLine key={'report-' + String(index)} icon="check" text={text} time="" />));
-  local.pending.filter((bubble) => !roots.has(bubble.root)).forEach((bubble, index) => {
-    log.push(<UserBubble key={'pending-' + String(index)} text={bubble.input} time="" />);
-    if (bubble.answer !== null) log.push(<AgentProse key={'pending-a-' + String(index)} text={bubble.answer} />);
-  });
-  local.control.forEach((line, index) => log.push(
-    <SysLine key={'control-' + String(index)} icon={line.tick ? 'check' : undefined} text={line.text} time="" />));
+  for (const receipt of data?.receipts ?? []) {
+    timeline.push({ at: receipt.at ?? 0, node: <SysLine key={receipt.key} icon="check" text={receipt.text} time={receipt.time} /> });
+  }
+  reports.forEach(({ text, at }, index) => timeline.push({ at,
+    node: <SysLine key={'report-' + index} icon="check" text={text} time={stamp(at)} /> }));
+  for (const bubble of local.pending) {
+    if (roots.has(bubble.root)) continue;
+    const at = bubble.at;
+    timeline.push({ at, node: <UserBubble key={'pending-' + bubble.root} text={bubble.input} time={stamp(at)} /> });
+    if (bubble.answer !== null) timeline.push({ at,
+      node: <AgentProse key={'pending-a-' + bubble.root} from="秘书" time={stamp(at)} text={bubble.answer} /> });
+  }
+  local.control.forEach(({ text, tick, at }, index) => timeline.push({ at,
+    node: <SysLine key={'control-' + index} icon={tick ? 'check' : undefined} text={text} time={stamp(at)} /> }));
+  const log = timeline.sort((a, b) => a.at - b.at).map((entry) => entry.node);
 
   const feedback = data?.requestFeedback && roots.has(data.requestFeedback.root) ? data.requestFeedback : null;
   const ideaRow = [...conversation].reverse().find((row) => row.hasIdeas && row.ideas.length > 0) ?? null;

@@ -108,7 +108,9 @@ export function noteTextOf(c: Ctx, id: string): string {
   const key = n.kind === 'file' ? 'file:' + n.path : 'module:' + String(n.id).split('#')[0];
   const item = c.data.notes[key]?.items[0]; if (!item) return '';
   const S = item.sections || {};
-  return [item.label, S['status'], S['decided'], S['open'], S['next'], S['risks']].filter(Boolean).join('；');
+  const states: Record<string, string> = { verified: '已验证', needs_verification: '待验证', unchecked: '未核验', broken: '已失效', unverifiable: '无法验证', stale: '待复核' };
+  const status = String(S['status'] ?? '');
+  return [(item.label ?? '').replace(/ · (verified|needs_verification|unchecked|broken|unverifiable|stale)$/, ''), states[status] ?? status, S['conclusion'], S['decided'], S['open'], S['next'], S['risks']].filter(Boolean).join('；');
 }
 
 /** A file has no semantics until its anchor note is read. */
@@ -180,7 +182,7 @@ function taskRel(c: Ctx, n: ArchNode): DetailGroup {
   const known = taskIds.filter((t) => tm.byId[t]);
   /* Planned files are not an actual-change aggregate; do not word them as 改动. */
   return grp('任务', { spans: known.slice(0, 8).map((t) => ({ name: tm.byId[t]!.name, sq: 'sq z8 ' + sqAt(tm.byId[t]!.st) })),
-    text: !known.length ? (c.data.hasGoal ? '没有任务计划改这里' : '') : known.length > 8 ? '另有 ' + (known.length - 8) + ' 个任务' : null });
+    text: !known.length ? ('暂无关联任务') : known.length > 8 ? '另有 ' + (known.length - 8) + ' 个任务' : null });
 }
 
 export function nodeDetail(c: Ctx, nav: Nav, id: string, lid: string, deepen: { busy: Record<string, boolean>; failed: Record<string, string> }, canvasWidth?: number): DetailView | null {
@@ -193,13 +195,13 @@ export function nodeDetail(c: Ctx, nav: Nav, id: string, lid: string, deepen: { 
     const par = R.byId[n.parent]!; const parLay = c.map.layout(par.id, 'sem', canvasWidth);
     const kindOf = (e: LevelEdge): EdgeKind => (parLay.mode === 'graph' ? edgeKindOf(parLay, e) : e.kind ?? 'none');
     const PE = c.map.edges(par.id, 'sem');
-    const outs = PE.list.filter((e) => e.from === id && !e.decl).sort((a, b) => b.n - a.n);
-    const ins = PE.list.filter((e) => e.to === id && !e.decl).sort((a, b) => b.n - a.n);
-    const it = (e: LevelEdge, other: string): DetailItem => ({ name: c.map.node(other)!.name, num: fmt(e.n), sq: null,
+    const outs = PE.list.filter((e) => e.from === id).sort((a, b) => b.n - a.n);
+    const ins = PE.list.filter((e) => e.to === id).sort((a, b) => b.n - a.n);
+    const it = (e: LevelEdge, other: string): DetailItem => ({ name: c.map.node(other)!.name, num: e.decl ? '已声明' : e.noCount ? '引用次数未知' : fmt(e.n) + ' 条引用', sq: null,
       go: () => nav.set({ aroot: n.parent!, view: 'sem', asel: e.id, hover: null, hoverE: null }) });
-    if (n.kind !== 'band' && n.code > 0) {
-      const fo = outs.filter((e) => kindOf(e) === 'fwd'); const ko = outs.filter((e) => kindOf(e) === 'back');
-      const fi = ins.filter((e) => kindOf(e) !== 'back'); const ki = ins.filter((e) => kindOf(e) === 'back');
+    if (n.kind !== 'band' || outs.length || ins.length) {
+      const fo = outs; const ko = outs.filter((e) => kindOf(e) === 'back');
+      const fi = ins; const ki = ins.filter((e) => kindOf(e) === 'back');
       rel.push(grp('依赖', { items: fo.map((e) => it(e, e.to)), text: fo.length ? null : '不引用同一层的其它节点' }));
       rel.push(grp('被依赖', { items: fi.map((e) => it(e, e.from)), text: fi.length ? null : '同一层没有节点引用它' }));
       if (ko.length || ki.length) {
@@ -247,7 +249,7 @@ export function folderDetail(c: Ctx, nav: Nav, fid: string, canvasWidth?: number
   const crumbs = [R.byId['SYS']!, R.byId[WG]!].map((x) => ({ name: x.name, current: false, go: () => nav.set({ aroot: x.id === 'SYS' ? 'SYS' : WG, asel: null, hover: null }) }))
     .concat([{ name: n.name + '（目录）', current: true, go: () => undefined }]);
   const outs = E.list.filter((e) => e.from === fid).sort((a, b) => b.n - a.n); const ins = E.list.filter((e) => e.to === fid).sort((a, b) => b.n - a.n);
-  const it = (e: LevelEdge, other: string): DetailItem => ({ name: c.map.node(other)!.name, num: fmt(e.n), sq: null, go: () => nav.set({ asel: e.id, hover: null, hoverE: null }) });
+  const it = (e: LevelEdge, other: string): DetailItem => ({ name: c.map.node(other)!.name, num: e.decl ? '已声明' : e.noCount ? '引用次数未知' : fmt(e.n) + ' 条引用', sq: null, go: () => nav.set({ asel: e.id, hover: null, hoverE: null }) });
   const rel: DetailGroup[] = [];
   rel.push(grp('依赖', { items: outs.map((e) => it(e, e.to)), text: outs.length ? null : '不引用别的目录' }));
   rel.push(grp('被依赖', { items: ins.map((e) => it(e, e.from)), text: ins.length ? null : '没有目录引用它' }));

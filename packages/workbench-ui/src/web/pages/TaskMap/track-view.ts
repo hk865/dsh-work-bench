@@ -82,7 +82,7 @@ export function trackRows(I: TrackRowInput, frozen: { current: Frozen }): TrackR
       const x = X(Wn.mode === 'span' ? Math.max(b.s0, Wn.w0) : b.s0); const x2 = X(Wn.mode === 'span' ? Math.min(b.e0, Wn.w1) : b.e0);
       return { id: b.id, unit: u.id, x: r1(x), w: r1(Math.max(0, x2 - x)),
         cls: 'tl-b k-' + b.kind + ' ' + R[1] + ' w' + rowOf.get(b.id) + (b.live ? ' is-live' : '') + on + (u.id === selUnit ? ' is-sel' : ''),
-        tip: barName(b, std) + '，' + R[0] + '，' + hm(b.s0) + '–' + (b.live ? '现在' : hm(b.e0)) };
+        tip: (u.archived ? '已归档 · ' : '') + barName(b, std) + '，' + R[0] + '，' + hm(b.s0) + '–' + (b.live ? '现在' : hm(b.e0)) };
     });
     const links: Strip[] = []; const marks: Mark[] = [];
     for (const b of mine) {
@@ -212,7 +212,7 @@ export function trackRows(I: TrackRowInput, frozen: { current: Frozen }): TrackR
   const b = hovRun ? M.byId.get(hovRun) : undefined;
   if (b && drawn.has(b.id)) {
     const R = resultOf(M, b); const L = WL.byId.get(WL.lineOfRun.get(b.id) ?? '');
-    const rowsC: Array<{ k: string; v: string }> = [{ k: '工作线', v: L ? L.name : '' }];
+    const rowsC: Array<{ k: string; v: string }> = [{ k: '工作线', v: L ? L.name + (L.archived ? '（已归档）' : '') : '' }];
     const segI = L && (L.sessions ?? 0) > 1 ? L.chainSessions.indexOf(b.sref) : -1;
     if (L && segI >= 0) rowsC.push({ k: '记录', v: '工作记录第 ' + (L.sessions! - segI) + ' 段，共 ' + L.sessions + ' 段' });
     if (b.kind === 'check') { if (b.round !== null) rowsC.push({ k: '尝试', v: '第 ' + b.round + ' 轮正式检查' }); }
@@ -224,7 +224,7 @@ export function trackRows(I: TrackRowInput, frozen: { current: Frozen }): TrackR
     if (b.checksBegun !== null) rowsC.push({ k: '检查', v: '已启动 ' + b.checksBegun + ' 项' });
     if (b.pauses.length) rowsC.push({ k: '暂停', v: b.pauses.some((p) => !p.to) ? '进行中' : String(b.pauses.length) + ' 次' });
     const act = [b.n.st ? '步骤 ' + b.n.st : '', b.n.ed ? '编辑 ' + b.n.ed : '', b.n.ck ? '检查 ' + b.n.ck + ' 项' : ''].filter(Boolean).join(' · ');
-    if (act) rowsC.push({ k: '活动', v: act });
+    if (act || b.kind === 'run') rowsC.push({ k: '活动', v: act || '暂无步骤记录' });
     card = { sq: 'sq z10 ' + R[1], name: barName(b, std), word: R[0], tx: R[2],
       why: b.why ? '：' + b.why : '', rows: rowsC,
       hint: selUnit === U.unitOfRun.get(b.id) ? '再点一次取消选中' : by === 'task' ? '点一下选中这个任务，看详情' : '点一下选中这条工作线和它的任务' };

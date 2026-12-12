@@ -22,7 +22,8 @@ const OPTIONS = [
  * package 3); the files this map does not hold are said apart. */
 export function workNoteOf(work: Pick<ArchitectureWorkScopeV1, 'files' | 'counts'>, onMap: (path: string) => boolean): string {
   const off = work.files.filter((file) => !onMap(file.path)).length;
-  return '正在处理 ' + String(work.counts.files) + ' 个文件，在 ' + String(work.counts.modules) + ' 个模块'
+  if (!work.counts.files && !work.counts.modules) return '当前没有正在处理的文件';
+  return '当前工作涉及 ' + String(work.counts.modules) + ' 个模块、' + String(work.counts.files) + ' 个文件'
     + (off > 0 ? '，其中 ' + String(off) + ' 个不在架构图里' : '');
 }
 

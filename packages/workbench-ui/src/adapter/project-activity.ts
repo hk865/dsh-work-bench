@@ -28,6 +28,7 @@ export function projectActivityForEpic(params: {
   requests: readonly UiRequestThread[];
   from: string;
   to: string;
+  recordedTotals?: (runId: string, root: string) => { steps: number; edits: number } | null;
   granularity?: 'hour' | 'day';
 }) {
   const { scope, epic, gateRuns, requests, from, to, granularity = 'hour' } = params;
@@ -63,6 +64,7 @@ export function projectActivityForEpic(params: {
     for (const att of fallbackRuns) {
       const startMs = Date.parse(att.startedAt);
       if (Number.isNaN(startMs)) continue;
+      const totals = params.recordedTotals?.(att.runId, node.workspaceRoot ?? '');
       bars.push({
         kind: 'run',
         runRef: {
@@ -72,7 +74,7 @@ export function projectActivityForEpic(params: {
           runId: att.runId || `run-${epic.id}-${node.id}-${att.attempt}`,
         },
         taskId: node.id,
-        sessionRef: { projectId: scope.projectId, sessionId: att.sessionId || sid },
+        sessionRef: { projectId: scope.projectId, sessionId: node.sessionId || node.lineRef || att.sessionId || sid },
         startAt: att.startedAt,
         endAt: att.finishedAt,
         result: outcomeWordForRun(att),
@@ -85,14 +87,12 @@ export function projectActivityForEpic(params: {
           requeue: null,
         },
         activity: {
-          totals: {
-            steps: att.status === 'passed' ? 4 : 2,
-            edits: (node.claimPaths ?? []).length,
-          },
+          totals: totals ?? { steps: 0, edits: 0 },
+          complete: totals != null,
           changedFiles: {
-            definite: (node.claimPaths ?? []).length,
+            definite: totals?.edits ?? 0,
             possible: 0,
-            possiblyIncomplete: false,
+            possiblyIncomplete: totals == null,
           },
         },
       });
@@ -151,6 +151,7 @@ export function projectActivityForEpic(params: {
       steps: number;
       edits: number;
       checks: number;
+      unknownRuns: number;
       sessions: Set<string>;
       tasks: Map<string, { goalId: string; taskId: string }>;
     }
@@ -159,7 +160,7 @@ export function projectActivityForEpic(params: {
   for (const bar of bars) {
     const startAt = String(bar.startAt);
     const ms = Date.parse(startAt);
-    if (Number.isNaN(ms) || ms < fromMs - 86_400_000 || ms > toMs + 86_400_000) continue;
+    if (Number.isNaN(ms) || ms < fromMs || ms >= toMs) continue;
     const d = new Date(ms);
     const localDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     const localHour = granularity === 'hour' ? d.getHours() : undefined;
@@ -180,14 +181,16 @@ export function projectActivityForEpic(params: {
         steps: 0,
         edits: 0,
         checks: 0,
+        unknownRuns: 0,
         sessions: new Set<string>(),
         tasks: new Map(),
       };
       cellMap.set(cellKey, cell);
     }
 
-    const act = bar.activity as { totals?: { steps?: number; edits?: number } } | undefined;
-    cell.steps += act?.totals?.steps ?? 1;
+    const act = bar.activity as { complete?: boolean; totals?: { steps?: number; edits?: number } } | undefined;
+    if (act?.complete === false) cell.unknownRuns += 1;
+    cell.steps += act?.totals?.steps ?? 0;
     cell.edits += act?.totals?.edits ?? 0;
     if (bar.kind === 'check') cell.checks += 1;
     const sr = bar.sessionRef as { projectId: string; sessionId: string } | undefined;
@@ -205,7 +208,7 @@ export function projectActivityForEpic(params: {
     steps: c.steps,
     edits: c.edits,
     checks: c.checks,
-    complete: true,
+    complete: c.unknownRuns === 0,
     future: false,
     tasks: [...c.tasks.values()].map((t) => ({ ref: { projectId: scope.projectId, ...t } })),
     moreTasks: 0,
@@ -214,7 +217,8 @@ export function projectActivityForEpic(params: {
       return { projectId: pid, sessionId: sid };
     }),
     moreSessions: 0,
-    unknown: { runs: 0, queries: 0, checks: 0 },
+    uncountedRuns: c.unknownRuns,
+    unknown: { runs: c.unknownRuns, queries: 0, checks: 0 },
   }));
 
   return {
@@ -230,6 +234,12 @@ export function projectActivityForEpic(params: {
     calendar: {
       granularity,
       cells,
+      totals: {
+        steps: cells.reduce((sum, cell) => sum + cell.steps, 0),
+        edits: cells.reduce((sum, cell) => sum + cell.edits, 0),
+        checks: cells.reduce((sum, cell) => sum + cell.checks, 0),
+        complete: cells.every((cell) => cell.complete),
+      },
       windows: [{ granularity, from, to }],
     },
   };

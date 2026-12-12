@@ -248,7 +248,7 @@ export function DeliveryCard(props: DeliveryCardProps) {
               <span role="cell">{u.who}</span><span className="r" role="cell">{fmtCount(u.tokens) + (u.complete ? '' : '（不完整）')}</span>
             </div>
           ))}
-          <div className="dv-ur tot" role="row"><span role="cell">合计</span><span className="r" role="cell">{fmtCount(U?.totalTokens ?? 0)}</span></div>
+          <div className="dv-ur tot" role="row"><span role="cell">合计</span><span className="r" role="cell">{U?.rows.length ? fmtCount(U.totalTokens) : '未上报'}</span></div>
         </div>
         <p className="dv-note">{U?.wired.note ?? ''}</p>
       </Section>

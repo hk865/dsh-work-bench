@@ -556,7 +556,7 @@ function archivedRowOf(row: LineRowV1, selected: SessionRef | null, nav: NavData
     chainSessions: row.chainSessions,
     pinned: row.pinned,
     current: sameSessionRef(selected, row.key),
-    card: railCardOf({ name, st: view.st, word: view.word, why: view.why, responsibleNow: responsible,
+    card: railCardOf({ name, duty: row.duty, status: row.status.own, archived: row.status.bucket === 'archived', st: view.st, word: view.word, why: view.why, responsibleNow: responsible,
       lastActivityAt: row.lastActivityAt, wokenBy: wakeBy }),
   };
 }

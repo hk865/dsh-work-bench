@@ -70,6 +70,8 @@ export type MainRunSteps = {
   /** A2: each step's Kernel position, parallel to `steps`; the trace row with
    * the same position is that step's raw record. */
   positions: number[];
+  startedAt?: string;
+  lastAt?: string;
   head: string;
   time: string;
   live: boolean;
@@ -106,6 +108,7 @@ export function mainRunStepsOf(read: RunStepsReadV1): MainRunSteps {
     callIds: read.kind === 'steps'
       ? read.steps.map((step) => step.kind === 'think' ? '' : step.callId) : [],
     positions: read.kind === 'steps' ? read.steps.map((step) => step.position) : [],
+    ...(summary ? { startedAt: summary.startedAt, lastAt: summary.lastAt } : {}),
     head: summary === null ? runStepsSentenceOf(read) : runStepsHeadOf(summary),
     time: summary === null ? '' : runStepsTimeOf(summary),
     live: summary !== null && summary.live,
@@ -135,8 +138,8 @@ export type MainLogRow = {
   isSys: boolean; isUser: boolean; isAgent: boolean; isRun: boolean;
   /** Empty for a run row; the fixed words live in the template. */
   text: string;
-  /** A round has no public time; this stays empty and `since` is not shown. */
-  t: '';
+  t: string;
+  at?: number;
   from: string; hasFrom: boolean;
   /** M1: the request's first user row says where it went (`交给 秘书 N`), and
    * `toKey` is the line it opens; `''` means the sentence is not a link. */
@@ -237,14 +240,14 @@ export type MainLineRecord = {
 };
 
 /** 121-173: one node review receipt as the conversation draws it. */
-export type MainReceiptRow = { key: string; text: string; time: string };
+export type MainReceiptRow = { at?: number; key: string; text: string; time: string };
 
 export type MainData = NavData & {
   /** This read's queue; null = the queue read failed and only the cards hide. */
   decisions: DecideData | null;
   /** Time order, oldest first (the prototype draws the newest at the bottom). */
   conversation: MainLogRow[];
-  /** 121-173: the Goal's node review receipts, oldest first, drawn after the
+  /** 121-173: the Goal's node review receipts, oldest first, interleaved with the
    * conversation; `[]` also when the read carried none. */
   receipts: MainReceiptRow[];
   /** The main read carried no receipt field (no node review owner): the node
@@ -301,6 +304,8 @@ export type MainRequestFeedback = {
 /** One read round, the fields §2.4 draws (`RequestRoundViewV1`). The plan page
  * extends this shape beside it; `ref` is the round's own identity. */
 export type MainRoundRead = {
+  createdAt?: string;
+  finishedAt?: string | null;
   ref: QueryJobRef;
   /** P1：这一轮的 QueryRun；路由轮是 null，那一轮不画 Run 块。 */
   runRef: QueryRunRef | null;
@@ -563,9 +568,7 @@ const ROUTING_ROUND_TEXT = '平台内部路由：这条请求转交或归入目�
 /** An absorbed follow-up's line: the platform handed it to the round it was running. */
 const ABSORBED_ROUND_TEXT = '这条追问并进了正在进行的一轮，一起回答';
 
-/** §2.4: pages are newest first and so are their requests; dedupe by request
- * root, then reverse once so the oldest request draws first. A round is one
- * user line, an optional run line, then its answer or its failure line. */
+/** 按请求去重，再按每条消息的时间稳定排序，追问可以跨请求交错。 */
 export function conversationOf(pages: readonly MainPageV1[], nav: NavData): MainLogRow[] {
   const seen = new Set<string>();
   const requests: MainRequestRead[] = [];
@@ -578,32 +581,42 @@ export function conversationOf(pages: readonly MainPageV1[], nav: NavData): Main
     }
   }
   const rows: MainLogRow[] = [];
-  for (const request of requests.reverse()) {
+  // 老宿主的无时间分页按最新请求优先返回。同一时刻保留写入顺序。
+  if (!requests.some((r) => r.rounds.some((round) => round.createdAt))) requests.reverse();
+  for (const request of requests) {
     const root = request.requestRoot;
     const lastAnswered = lastAnsweredRoundOf(request);
     const to = toOf(request, nav);
     let firstRow = true;
     for (const round of request.rounds) {
+      const append = (row: MainLogRow) => {
+        const stamp = (row.isAgent ? round.finishedAt : null) ?? round.createdAt;
+        if (stamp && Number.isFinite(Date.parse(stamp))) {
+          row.at = Date.parse(stamp);
+          row.t = localShortAt(stamp);
+        }
+        rows.push(row);
+      };
       if (round.kind === 'routing') {
         /* polish.md R7: a routing round repeats the request's words and closes with a code; it is the platform's
            hand-off or Goal attribution, so it is one quiet line, never a bubble or the secretary's answer */
-        rows.push(logRowOf(root, { text: ROUTING_ROUND_TEXT, isSys: true, round: round.ref }));
+        append(logRowOf(root, { text: ROUTING_ROUND_TEXT, isSys: true, round: round.ref }));
         continue;
       }
       const selectable = lastAnswered !== null && lastAnswered.queryJobId === round.ref.queryJobId;
-      rows.push(logRowOf(root, {
+      append(logRowOf(root, {
         text: round.input, isUser: true, round: round.ref, selectable, quotes: round.references.map(quoteOf),
         ...(firstRow ? to : {}),
       }));
       firstRow = false;
       /* an absorbed follow-up's Run never started (it closed with the round it joined): no Run block */
       if (round.runRef !== null && round.absorbedInto === null) {
-        rows.push(logRowOf(root, {
+        append(logRowOf(root, {
           text: '', isRun: true, round: round.ref, selectable, run: round.runSteps,
         }));
       }
       if (round.answer !== null) {
-        rows.push(logRowOf(root, {
+        append(logRowOf(root, {
           text: round.answer,
           isAgent: true,
           round: round.ref,
@@ -613,11 +626,11 @@ export function conversationOf(pages: readonly MainPageV1[], nav: NavData): Main
       } else if (round.absorbedInto !== null) {
         /* the same rule as a routing round (polish.md R7): the absorbed close's code is the platform's, not the secretary's
            words, so one quiet line under the person's own follow-up */
-        rows.push(logRowOf(root, { text: ABSORBED_ROUND_TEXT, isSys: true, round: round.ref }));
+        append(logRowOf(root, { text: ABSORBED_ROUND_TEXT, isSys: true, round: round.ref }));
       } else if (round.status === 'ended' && round.closeMessage !== null) {
         /* §2.4: a failed secretary round is still the secretary's line, never a
            system line; the page shows the message alone, the code stays in logs. */
-        rows.push(logRowOf(root, {
+        append(logRowOf(root, {
           text: round.closeMessage,
           isAgent: true,
           round: round.ref,
@@ -626,7 +639,7 @@ export function conversationOf(pages: readonly MainPageV1[], nav: NavData): Main
       }
     }
   }
-  return rows;
+  return rows.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 }
 
 /** 121-173: the node review receipts in the conversation's own words, oldest
@@ -642,7 +655,7 @@ export function receiptRowsOf(receipts: readonly MainNodeReceipt[] | undefined):
       ? '已提交「' + name + '」：' + files + '，提交 ' + shortCommitOf(receipt.sha ?? '') + '，没有推送'
       : '已认可「' + name + '」：' + files + '和最近一次提交一样，不用再提交';
     return { key: receipt.taskRef.taskId + ':' + receipt.reviewedAt + ':' + String(index),
-      text, time: localShortAt(receipt.reviewedAt) };
+      at: Date.parse(receipt.reviewedAt), text, time: localShortAt(receipt.reviewedAt) };
   });
 }
 
@@ -781,10 +794,18 @@ export function lvRecordOf(f: {
   const byTime = (a: { ms: number | null }, b: { ms: number | null }) => (a.ms ?? -Infinity) - (b.ms ?? -Infinity) || 0;
   entries.sort(byTime);
   acts.sort(byTime);
-  const times = entries.map((entry) => entry.start).filter((value) => value !== '');
+  const times = entries.flatMap((entry) => entry.ms === null ? [] : [entry.ms]);
+  for (const entry of entries) {
+    if (entry.kind !== 'run' || !entry.runSteps) continue;
+    for (const at of [entry.runSteps.startedAt, entry.runSteps.lastAt]) {
+      if (at && Number.isFinite(Date.parse(at))) times.push(Date.parse(at));
+    }
+  }
+  times.sort((a, b) => a - b);
+  const stamp = (ms?: number) => ms === undefined ? '' : localShortAt(new Date(ms).toISOString());
   return {
     entries, acts, segs: [], attempt: line.attempt.ordinal, sessions: 1,
-    first: times[0] ?? '', last: times[times.length - 1] ?? '',
+    first: stamp(times[0]), last: stamp(times.at(-1)),
   };
 }
 
