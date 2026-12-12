@@ -39,6 +39,7 @@ export interface SessionState {
 }
 
 export interface AdapterRouteContext {
+  readonly exploration?: { current?: { cancelled: boolean } };
   readonly sessionStates: Map<string, SessionState>;
   listWorkspaces(): readonly WorkspaceRegistration[];
   readonly fileGraphCache: Map<string, CachedFileGraph>;

@@ -274,6 +274,10 @@ export async function handleRequestsDecisionsRoute(
         const specified = input.requestRoot !== undefined || input.threadId !== undefined || input.round !== undefined;
         const parentThread = specified ? requestThreadOf(ctx, input) : ctx.requestThreads.at(-1);
         if (!parentThread) return reject(404, 'not_found', '找不到对应的请求会话');
+        if (!text) return reject(400, 'invalid', '追问内容不能为空');
+        if (input.references !== undefined && !Array.isArray(input.references)) {
+          return reject(400, 'invalid', '追问引用格式无效');
+        }
         parentThread.rounds.push({
           queryJobId,
           runId: 'qrun-' + globalThis.crypto.randomUUID(),
@@ -287,7 +291,7 @@ export async function handleRequestsDecisionsRoute(
           status: 'completed',
           createdAt: nowIso,
           finishedAt: nowIso,
-          references: [],
+          references: Array.isArray(input.references) ? input.references as UiRequestRound['references'] : [],
         });
         const followupRound: QueryJobRef = {
           aggregateType: 'QueryJob',
@@ -304,13 +308,33 @@ export async function handleRequestsDecisionsRoute(
         if (!thread) return reject(404, 'not_found', '找不到对应的请求会话');
         const qid = asStr(asRec(input.round).queryJobId);
         const round = qid ? thread.rounds.find(r => r.queryJobId === qid) : thread.rounds.at(-1);
+        if (!round) return reject(404, 'not_found', '找不到对应的请求轮次');
         const index = input.index;
         const ideaId = asStr(input.ideaId).trim() || asStr(input.selectedIdeaId).trim();
+        if (input.ideaId !== undefined && input.selectedIdeaId !== undefined
+          && asStr(input.ideaId).trim() !== asStr(input.selectedIdeaId).trim()) {
+          return reject(400, 'invalid', '方案标识不一致');
+        }
         if (index !== undefined && (typeof index !== 'number' || !Number.isSafeInteger(index)
-          || index < 0 || !round?.ideas[index])) return reject(400, 'invalid', '方案序号无效');
+          || index < 0 || index >= round.ideas.length || round.ideas[index] == null)) {
+          return reject(400, 'invalid', '方案序号无效');
+        }
         if (!ideaId && typeof index !== 'number') return reject(400, 'invalid', '缺少方案标识');
-        if (round && typeof index === 'number') round.selectedIdeaIndex = index;
-        thread.selectedIdeaId = ideaId || String(round!.queryJobId) + ':' + String(index);
+        const knownIds = round.ideas.map(idea => {
+          const record = asRec(idea);
+          return asStr(record.ideaId).trim() || asStr(record.id).trim();
+        });
+        const selected = typeof index === 'number' ? index : knownIds.findIndex((id, i) =>
+          id === ideaId || round.queryJobId + ':' + String(i) === ideaId);
+        if (ideaId && selected >= 0 && knownIds[selected] && knownIds[selected] !== ideaId
+          && round.queryJobId + ':' + String(selected) !== ideaId) {
+          return reject(400, 'invalid', '方案标识与序号不一致');
+        }
+        if (selected < 0 && knownIds.length && knownIds.every(Boolean)) {
+          return reject(404, 'not_found', '找不到对应的方案');
+        }
+        round.selectedIdeaIndex = selected >= 0 ? selected : null;
+        thread.selectedIdeaId = ideaId || knownIds[selected] || round.queryJobId + ':' + String(selected);
         ctx.emitChange(scope.projectId, ['queries']);
         return { httpStatus: 200, body: { status: 'queued', value: { selected: true, selectedIdeaId: thread.selectedIdeaId } } };
       }
@@ -396,9 +420,18 @@ export async function handleRequestsDecisionsRoute(
       case 'plans/abandon': {
         const roles = ctx.rolesEpic;
         if (!roles) return reject(503, 'unavailable', '目标服务不可用');
-        const proposal = asStr(asRec(input.proposalRef).proposalId);
-        const goal = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
-        const goalId = input.proposalRef === undefined ? goal : proposal.replace(/^proposal-/, '');
+        const proposal = asStr(asRec(input.proposalRef).proposalId).trim();
+        const referencedGoal = asStr(asRec(input.goalRef).goalId).trim();
+        const directGoal = asStr(input.goalId).trim();
+        if ((input.goalRef !== undefined && !referencedGoal) || (input.goalId !== undefined && !directGoal)
+          || (referencedGoal && directGoal && referencedGoal !== directGoal)) {
+          return reject(400, 'invalid', '目标引用无效或不一致');
+        }
+        if (input.proposalRef !== undefined && (!proposal.startsWith('proposal-') || proposal === 'proposal-')) {
+          return reject(404, 'not_found', '找不到对应的目标提案');
+        }
+        const goal = referencedGoal || directGoal;
+        const goalId = input.proposalRef === undefined ? goal : proposal.slice('proposal-'.length);
         if (!goalId || (goal && goal !== goalId)) return reject(404, 'not_found', '找不到对应的目标提案');
         const { epic } = ctx.getEpicAndGates(ws, goalId);
         if (!epic) return reject(404, 'not_found', '找不到对应的目标提案');
@@ -579,14 +612,17 @@ export async function handleRequestsDecisionsRoute(
           if (!key.startsWith('note-review:')) return reject(400, 'invalid', '笔记卡标识无效');
           const graph = ctx.workbenchGraph;
           if (!graph) return reject(503, 'unavailable', '知识库服务不可用');
-          const noteId = key.slice('note-review:'.length);
+          const noteId = key.slice('note-review:'.length).trim();
+          if (!noteId) return reject(400, 'invalid', '缺少笔记标识');
           if (optionId === 'archive_note') {
+            if (!ws.writeAllowed) return reject(403, 'forbidden', '当前工作区不允许归档笔记');
             try {
               const result = await graph.archiveNote(ws.root, noteId);
               if (result.status !== 'archived') {
                 const status = result.status === 'not_found' ? 404 : result.status === 'conflict' ? 409 : 400;
                 return reject(status, result.status, result.reason ?? '归档笔记失败');
               }
+              ctx.emitChange(scope.projectId, ['architecture']);
             } catch (error) {
               return reject(500, 'archive_failed', error instanceof Error ? error.message : '归档笔记失败');
             }
@@ -821,8 +857,13 @@ export async function handleRequestsDecisionsRoute(
         if (route === 'autonomy-rules') return okReady(view());
         const create = route === 'autonomy-rules/create';
         const revoke = route === 'autonomy-rules/revoke';
-        const ruleId = asStr(input.ruleId) || asStr(asRec(input.ruleRef).ruleId)
-          || (create ? 'rule-' + globalThis.crypto.randomUUID() : '');
+        const directId = asStr(input.ruleId).trim();
+        const referencedId = asStr(asRec(input.ruleRef).ruleId).trim();
+        if ((input.ruleId !== undefined && !directId) || (input.ruleRef !== undefined && !referencedId)
+          || (directId && referencedId && directId !== referencedId)) {
+          return reject(400, 'invalid', '自治规则引用无效或不一致');
+        }
+        const ruleId = directId || referencedId || (create ? 'rule-' + globalThis.crypto.randomUUID() : '');
         const previous = ctx.rules.find(rule => rule.ruleId === ruleId);
         if (!create && !previous) return reject(404, 'not_found', '自治规则不存在');
         if (create && previous) return reject(409, 'conflict', '自治规则标识已存在');
@@ -830,6 +871,11 @@ export async function handleRequestsDecisionsRoute(
           || (input.expectedRevision !== undefined && previous?.revision !== input.expectedRevision)) {
           return reject(409, 'revision_conflict', '自治规则版本已变化');
         }
+        if (previous?.state === 'revoked') {
+          if (revoke) return okCommitted({ ...view(), ruleId, revoked: true });
+          return reject(409, 'conflict', '已撤销的自治规则不能修改');
+        }
+        if (create && input.actions === undefined) return reject(400, 'invalid', '缺少规则动作');
         const next: AdapterRouteContext['rules'][number] = {
           ruleId, actions: [], scope: [{ kind: 'project' }], limits: null, expiresAt: null,
           approvedFrom: null, state: 'active', ...previous, revision: (previous?.revision ?? 0) + 1,
@@ -837,10 +883,11 @@ export async function handleRequestsDecisionsRoute(
         if (revoke) next.state = 'revoked';
         else {
           if (input.actions !== undefined) {
-            if (!Array.isArray(input.actions) || !input.actions.every(a => typeof a === 'string' && a.length > 0)) {
+            if (!Array.isArray(input.actions) || !input.actions.length
+              || !input.actions.every(a => typeof a === 'string' && a.trim().length > 0)) {
               return reject(400, 'invalid', '规则动作无效');
             }
-            next.actions = input.actions;
+            next.actions = [...new Set(input.actions.map(action => action.trim()))];
           }
           if (input.scope !== undefined) {
             if (!Array.isArray(input.scope) || !input.scope.length) return reject(400, 'invalid', '规则范围无效');
@@ -848,8 +895,10 @@ export async function handleRequestsDecisionsRoute(
             for (const value of input.scope) {
               const target = asRec(value);
               const goal = asRec(target.goalRef);
-              if (target.kind === 'project') targets.push({ kind: 'project' });
-              else if (target.kind === 'goal' && asStr(goal.goalId) && goal.projectId === scope.projectId) {
+              if (target.kind === 'project' && (target.projectId === undefined || target.projectId === scope.projectId)) {
+                targets.push({ kind: 'project' });
+              } else if (target.kind === 'goal' && asStr(goal.goalId).trim() && goal.projectId === scope.projectId
+                && (goal.workspaceId === undefined || goal.workspaceId === scope.workspaceId)) {
                 targets.push({ kind: 'goal', goalRef: { projectId: scope.projectId, goalId: asStr(goal.goalId) } });
               } else return reject(400, 'invalid', '规则范围无效');
             }
@@ -858,8 +907,13 @@ export async function handleRequestsDecisionsRoute(
           if (input.limits !== undefined) {
             if (input.limits === null) next.limits = null;
             else {
+              const rawLimits = asRec(input.limits);
+              if (typeof input.limits !== 'object' || Array.isArray(input.limits)
+                || rawLimits.open === null || typeof rawLimits.open !== 'object' || Array.isArray(rawLimits.open)) {
+                return reject(400, 'invalid', '规则限额格式无效');
+              }
               const open: Record<string, number> = {};
-              for (const [duty, limit] of Object.entries(asRec(asRec(input.limits).open))) {
+              for (const [duty, limit] of Object.entries(asRec(rawLimits.open))) {
                 if (!Object.hasOwn(ctx.roleLimits.open, duty) || typeof limit !== 'number'
                   || !Number.isSafeInteger(limit) || limit < 1) return reject(400, 'invalid', '规则限额无效');
                 open[duty] = limit;

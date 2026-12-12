@@ -146,12 +146,30 @@ export async function handleArchitectureRoute(
 
       case 'architecture/proposal-batch-files': {
         const paths = new Set<string>();
-        const epicId = asStr(input.epicId) || asStr(asRec(input.batchRef).epicId) || asStr(asRec(input.goalRef).goalId);
+        const batchRef = asRec(input.batchRef);
+        const epicIds = [asStr(input.epicId), asStr(batchRef.epicId), asStr(asRec(input.goalRef).goalId)]
+          .map(id => id.trim()).filter(Boolean);
+        if (new Set(epicIds).size > 1) return reject(400, 'invalid', '批次目标引用不一致');
+        const epicId = epicIds[0] ?? '';
+        const batchId = (asStr(batchRef.batchId) || asStr(input.batchId) || asStr(input.batchRef)).trim();
+        const scoped = input.batchRef !== undefined || input.batchId !== undefined
+          || input.goalRef !== undefined || input.epicId !== undefined;
+        if (scoped && !epicId && !batchId) return reject(400, 'invalid', '缺少批次或目标标识');
+        const dispatcher = ctx.rolesEpic?.dispatcher;
+        if (scoped && !ctx.rolesEpic) return reject(503, 'unavailable', '目标服务不可用');
         const epics = epicId ? [ctx.getEpicAndGates(ws, epicId).epic].filter(epic => epic !== null)
-          : input.batchRef === undefined && ctx.rolesEpic?.dispatcher ? ctx.listEpicsForWorkspace(ws) : [];
+          : dispatcher ? ctx.listEpicsForWorkspace(ws) : [];
         if (epicId && !epics.length) return reject(404, 'not_found', '目标不在当前工作区');
+        if (batchId && !dispatcher?.listScribeBatches) return reject(503, 'unavailable', '批次服务不可用');
+        let matched = false;
         for (const epic of epics) {
-          for (const { batch } of ctx.rolesEpic?.dispatcher?.listScribeBatches?.(epic.id) ?? []) {
+          for (const entry of dispatcher?.listScribeBatches?.(epic.id) ?? []) {
+            const { batch } = entry;
+            const record = asRec(entry);
+            const data = asRec(batch);
+            const id = asStr(record.batchId) || asStr(data.batchId) || asStr(record.id) || asStr(data.id);
+            if (batchId && id !== batchId) continue;
+            matched = true;
             for (const value of [...(batch.suspectNotes ?? []), ...(batch.observedDrafts ?? []), ...(batch.symbolSignatureDeltas ?? [])]) {
               const item = asRec(value);
               for (const file of [item.path, item.filePath, ...(Array.isArray(item.changedPaths) ? item.changedPaths : []),
@@ -161,7 +179,8 @@ export async function handleArchitectureRoute(
             }
           }
         }
-        if (!paths.size) {
+        if (batchId && !matched) return reject(404, 'not_found', '找不到对应的整理批次');
+        if (!scoped && !paths.size) {
           const report = await ctx.lintSafe(ws);
           if (!report) return reject(503, 'unavailable', '无法读取批整理文件清单');
           for (const note of report.p1Drift.changedBasisNotes ?? []) {
@@ -281,13 +300,17 @@ export async function handleArchitectureRoute(
       case 'knowledge/recovery-items': {
         const report = await ctx.lintSafe(ws);
         if (!report) return reject(503, 'unavailable', '无法读取知识库体检结果');
-        const issues = [...(report.p0Broken.decodeErrors ?? []), ...(report.p0Broken.brokenAnchors ?? [])];
-        return okReady({ items: issues.map((issue, index) => ({ ...issue, itemNo: index + 1, kind: 'unreadable' })) });
+        const issues = [
+          ...(report.p0Broken.decodeErrors ?? []).map(issue => ({ ...issue, kind: 'unreadable', issueKind: 'decode_error' })),
+          ...(report.p0Broken.brokenAnchors ?? []).map(issue => ({ ...issue, kind: 'other', issueKind: 'broken_anchor' })),
+        ];
+        return okReady({ items: issues.map((issue, index) => ({ ...issue, itemNo: index + 1 })) });
       }
 
       case 'knowledge/recover': {
         const graph = ctx.workbenchGraph;
         if (!graph) return reject(503, 'unavailable', '知识库服务不可用');
+        if (!ws.writeAllowed) return reject(403, 'forbidden', '当前工作区不允许知识库对账');
         try {
           const report = await graph.reconcile(ws.root, { trigger: 'manual' });
           ctx.emitChange(scope.projectId, ['architecture']);
@@ -299,8 +322,11 @@ export async function handleArchitectureRoute(
 
       case 'knowledge/commit': {
         const msg = asStr(input.message).trim() || 'chore(workbench): commit .workbench knowledge updates';
-        await execGit(ws.root, ['add', '--', '.workbench']);
-        const res = await execGit(ws.root, ['commit', '-m', msg]);
+        if (!ws.writeAllowed || !ws.commandsAllowed) return reject(403, 'forbidden', '当前工作区不允许提交知识库');
+        const paths = ['.workbench', ':(exclude).workbench/local', ':(exclude).workbench/local/**'];
+        const staged = await execGit(ws.root, ['add', '--', ...paths]);
+        if (!staged.ok) return reject(409, 'git_error', staged.stderr || '暂存知识目录失败');
+        const res = await execGit(ws.root, ['commit', '--only', '-m', msg, '--', ...paths]);
         const head = (await execGit(ws.root, ['rev-parse', 'HEAD'])).stdout.trim();
         const branch = (await execGit(ws.root, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
         if (!res.ok && !res.stdout.includes('nothing to commit')) {
@@ -310,33 +336,47 @@ export async function handleArchitectureRoute(
         return okReady({ commit: head || 'HEAD', branch: branch || 'main', files: 1 });
       }
 
-      case 'workspaces/exploration/deepen': {
-        if (ctx.workbenchGraph) {
-          const nestedInput = asRec(input.input);
-          const modObj = asRec(nestedInput.module);
-          const moduleId = asStr(modObj.moduleId) || asStr(input.moduleId) || undefined;
-          await ctx.workbenchGraph.deepenArchitecture(ws.root, {
-            ...(moduleId ? { moduleId } : {}),
-          });
-          ctx.fileGraphCache.delete(ws.root);
-          await ctx.getOrCaptureFileGraph(ws);
-          ctx.emitChange(scope.projectId, ['architecture']);
-        }
-        return okCommitted({ explored: true, deepened: true });
-      }
-
+      case 'workspaces/exploration/deepen':
       case 'workspaces/exploration/continue': {
-        if (ctx.workbenchGraph) {
-          await ctx.workbenchGraph.bootstrapArchitecture(ws.root, {});
-          ctx.fileGraphCache.delete(ws.root);
-          await ctx.getOrCaptureFileGraph(ws);
+        const graph = ctx.workbenchGraph;
+        if (!graph) return reject(503, 'unavailable', '架构探索服务不可用');
+        if (!ws.writeAllowed) return reject(403, 'forbidden', '当前工作区不允许更新架构');
+        const exploration = ctx.exploration ?? {};
+        if (exploration.current) return reject(409, 'conflict', '当前工作区已有探索任务正在执行或停止');
+        const job = { cancelled: false };
+        const root = ws.root;
+        const deepen = route === 'workspaces/exploration/deepen';
+        exploration.current = job;
+        try {
+          if (deepen) {
+            const nestedInput = asRec(input.input);
+            const modObj = asRec(nestedInput.module);
+            const moduleId = asStr(modObj.moduleId) || asStr(input.moduleId) || undefined;
+            await graph.deepenArchitecture(root, { ...(moduleId ? { moduleId } : {}) });
+          } else {
+            await graph.bootstrapArchitecture(root, {});
+          }
+          ctx.fileGraphCache.delete(root);
           ctx.emitChange(scope.projectId, ['architecture']);
+          if (job.cancelled || ws.root !== root) return okCommitted({ explored: false, cancelled: true });
+          await ctx.getOrCaptureFileGraph(ws);
+          if (job.cancelled || ws.root !== root) return okCommitted({ explored: false, cancelled: true });
+          return okCommitted({ explored: true, ...(deepen ? { deepened: true } : {}) });
+        } catch (error) {
+          if (job.cancelled) return okCommitted({ explored: false, cancelled: true });
+          return reject(500, 'exploration_failed', error instanceof Error ? error.message : '架构探索失败');
+        } finally {
+          if (exploration.current === job) delete exploration.current;
         }
-        return okCommitted({ explored: true });
       }
 
-      case 'workspaces/exploration/stop':
-        return okCommitted({ stopped: true });
+      case 'workspaces/exploration/stop': {
+        const job = ctx.exploration?.current;
+        if (!job || job.cancelled) return okCommitted({ stopped: false, active: false });
+        // 底层调用结束后跳过后续探索步骤。
+        job.cancelled = true;
+        return okCommitted({ stopped: true, active: false, cancellationRequested: true });
+      }
 
       case 'workspaces/registration':
         return okReady({

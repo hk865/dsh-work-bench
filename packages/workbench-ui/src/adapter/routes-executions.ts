@@ -240,8 +240,6 @@ export async function handleExecutionsRoute(
       }
 
       case 'sessions/facts':
-        return okReady({ waits: [], wait: null });
-
       case 'sessions/history':
       case 'sessions/read':
       case 'sessions/archive-line':
@@ -249,9 +247,21 @@ export async function handleExecutionsRoute(
       case 'sessions/archive-continue':
       case 'sessions/reactivate':
       case 'secretaries/handoff': {
-        const source = asRec(input.sessionRef ?? input.session ?? input.fromSessionRef ?? input);
-        const sessionId = (asStr(source.sessionId) || asStr(input.fromSessionId)).trim();
+        const rawSource = input.sessionRef ?? input.session ?? input.fromSessionRef ?? input;
+        const sourceRecord = asRec(rawSource);
+        const source = sourceRecord.ref === undefined ? sourceRecord : asRec(sourceRecord.ref);
+        const sessionId = (asStr(source.sessionId) || asStr(rawSource) || asStr(input.fromSessionId)).trim();
+        if (!sessionId && route === 'sessions/facts' && input.sessionRef === undefined
+          && input.session === undefined && input.fromSessionRef === undefined) {
+          return okReady({ waits: [], wait: null });
+        }
         if (!sessionId) return reject(400, 'invalid', '缺少会话标识');
+        for (const candidate of [input.sessionId, input.fromSessionId, asRec(input.sessionRef).sessionId,
+          asRec(input.session).sessionId, asRec(input.fromSessionRef).sessionId]) {
+          if (candidate !== undefined && asStr(candidate).trim() !== sessionId) {
+            return reject(400, 'invalid', '来源会话标识不一致');
+          }
+        }
         if ((source.projectId !== undefined && source.projectId !== scope.projectId)
           || (source.workspaceId !== undefined && source.workspaceId !== scope.workspaceId)) {
           return reject(404, 'not_found', '会话不属于当前工作区');
@@ -261,20 +271,37 @@ export async function handleExecutionsRoute(
         const now = new Date().toISOString();
         const current = ctx.sessionStates.get(key) ?? { revision: 1, lifecycle: 'active' as const, updatedAt: now, handoffs: [] };
         if (route === 'sessions/read') {
-          ctx.sessionStates.set(key, current);
           const record = { ref, ...current };
           return okReady({ ...record, record, links: [] });
         }
+        if (route === 'sessions/facts') return okReady({ waits: [], wait: null, lifecycle: current.lifecycle, revision: current.revision });
         if (route === 'sessions/history') return okReady({ items: current.handoffs });
+        if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
+          return reject(409, 'revision_conflict', '会话版本已变化');
+        }
         const next = { ...current, revision: current.revision + 1, updatedAt: now };
         if (route === 'secretaries/handoff') {
-          const target = input.targetSessionRef ?? input.targetSessionId ?? input.handedOffTo ?? input.toSessionId ?? input.to ?? input.target;
-          const targetRef = asRec(target);
+          const target = input.targetSessionRef ?? input.toSessionRef ?? input.targetSessionId ?? input.handedOffTo ?? input.toSessionId ?? input.to ?? input.target;
+          const targetRecord = asRec(target);
+          const targetRef = targetRecord.ref === undefined ? targetRecord : asRec(targetRecord.ref);
+          for (const candidate of [input.targetSessionRef, input.toSessionRef, input.target, input.to]) {
+            const candidateRef = asRec(candidate);
+            if ((candidateRef.projectId !== undefined && candidateRef.projectId !== scope.projectId)
+              || (candidateRef.workspaceId !== undefined && candidateRef.workspaceId !== scope.workspaceId)) {
+              return reject(400, 'invalid', '交接目标不属于当前工作区');
+            }
+          }
           const generate = target === undefined && input.session !== undefined;
           const to = generate ? 'secretary-' + randomUUID() : (asStr(target) || asStr(targetRef.sessionId)).trim();
           if (!to || to === sessionId || (targetRef.projectId !== undefined && targetRef.projectId !== scope.projectId)
             || (targetRef.workspaceId !== undefined && targetRef.workspaceId !== scope.workspaceId)) {
             return reject(400, 'invalid', '需要当前工作区内不同的交接目标');
+          }
+          for (const candidate of [input.targetSessionId, input.toSessionId, input.handedOffTo,
+            asRec(input.targetSessionRef).sessionId, asRec(input.toSessionRef).sessionId]) {
+            if (candidate !== undefined && asStr(candidate).trim() !== to) {
+              return reject(400, 'invalid', '交接目标标识不一致');
+            }
           }
           const successorKey = scopedRecordKey(scope.projectId, scope.workspaceId, to);
           const successor = ctx.sessionStates.get(successorKey);
@@ -286,6 +313,7 @@ export async function handleExecutionsRoute(
           next.lifecycle = 'archived';
         } else {
           next.lifecycle = route === 'sessions/reactivate' || route === 'sessions/archive-release' ? 'active' : 'archived';
+          if (next.lifecycle === 'active') delete next.handedOffTo;
         }
         ctx.sessionStates.set(key, next);
         await ctx.saveLocalState(ws);

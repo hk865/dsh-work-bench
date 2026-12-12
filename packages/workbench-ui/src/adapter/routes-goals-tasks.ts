@@ -343,12 +343,25 @@ export async function handleGoalsTasksRoute(
         if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) {
           return reject(400, 'invalid', '草稿序号无效');
         }
-        const goalId = asStr(asRec(input.goalRef).goalId) || asStr(input.goalId);
-        const qid = asStr(asRec(input.round).queryJobId);
+        const referencedGoal = asStr(asRec(input.goalRef).goalId).trim();
+        const directGoal = asStr(input.goalId).trim();
+        if ((input.goalRef !== undefined && !referencedGoal) || (input.goalId !== undefined && !directGoal)
+          || (referencedGoal && directGoal && referencedGoal !== directGoal)) {
+          return reject(400, 'invalid', '目标引用无效或不一致');
+        }
+        const goalId = referencedGoal || directGoal;
+        const qid = asStr(asRec(input.round).queryJobId).trim();
+        if (input.round !== undefined && goalId) return reject(400, 'invalid', '不能同时指定轮次草稿与已有目标');
+        if (input.index !== undefined && input.round === undefined) return reject(400, 'invalid', '草稿序号需要对应轮次');
         const round = qid ? ctx.requestThreads.flatMap(t => t.rounds).find(r => r.queryJobId === qid) : undefined;
         const item = round?.goalCardDrafts[index];
         if (input.round !== undefined && !item) return reject(404, 'not_found', '找不到指定轮次的草稿');
-        if (item?.confirmedGoalRef) return okCommitted({ confirmed: true, goalRef: item.confirmedGoalRef });
+        if (item?.confirmedGoalRef) {
+          const existing = ctx.getEpicAndGates(ws, item.confirmedGoalRef.goalId).epic;
+          if (!existing) return reject(404, 'not_found', '已确认的目标不存在');
+          return okCommitted({ confirmed: true, goalRef: item.confirmedGoalRef });
+        }
+        if (item && !item.draft.objective.trim()) return reject(400, 'invalid', '草稿目标不能为空');
         const objective = item?.draft.objective.trim() || asStr(input.objective).trim();
         const title = item?.draft.objective.trim() || asStr(input.title).trim() || objective;
         let epic: EpicRecord;

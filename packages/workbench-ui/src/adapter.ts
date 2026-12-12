@@ -5,7 +5,7 @@
  * 并按业务域将 HTTP 路由分发给 `./adapter/routes-*.ts` 子模块。
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { gitBlobId, type CodeAnalysisService } from '@dsh-workbench/code-analysis';
@@ -73,7 +73,71 @@ export interface WorkbenchHostAdapterOptions {
   persistUiState?: boolean;
 }
 
+class ReceiptStore extends Map<string, NodeCommitReceipt> {
+  revision = 0;
+  savedRevision = 0;
+
+  override set(key: string, value: NodeCommitReceipt): this {
+    this.revision += 1;
+    return super.set(key, value);
+  }
+
+  override delete(key: string): boolean {
+    const deleted = super.delete(key);
+    if (deleted) this.revision += 1;
+    return deleted;
+  }
+
+  override clear(): void {
+    if (this.size) this.revision += 1;
+    super.clear();
+  }
+}
+
+function isUiRecord(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validUiRevision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function validUiDate(value: unknown): boolean {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+function validUiScope(key: unknown): key is string {
+  if (typeof key !== 'string') return false;
+  try {
+    const pair: unknown = JSON.parse(key);
+    return Array.isArray(pair) && pair.length === 2
+      && pair.every(part => typeof part === 'string' && part.length > 0)
+      && JSON.stringify(pair) === key;
+  } catch {
+    return false;
+  }
+}
+
+function uiPairs<T>(entries: Array<[string, T]> | undefined): Array<[string, T]> {
+  if (!Array.isArray(entries)) return [];
+  return entries.filter(entry => Array.isArray(entry) && entry.length === 2
+    && typeof entry[0] === 'string' && entry[0].length > 0);
+}
+
+function assertUiStatePath(root: string): void {
+  for (const relative of ['.workbench', '.workbench/local', '.workbench/local/ui-state.json']) {
+    const info = lstatSync(path.join(root, relative), { throwIfNoEntry: false });
+    if (!info) return;
+    const file = relative.endsWith('.json');
+    if (info.isSymbolicLink() || (file ? !info.isFile() || info.nlink > 1 : !info.isDirectory())) {
+      throw new Error('本地状态路径不是安全的普通文件或目录');
+    }
+  }
+}
+
 class WorkspaceUiState {
+  readonly nodeCommitReceipts = new ReceiptStore();
+  readonly exploration: { current?: { cancelled: boolean } } = {};
   readonly requestThreads: UiRequestThread[] = [];
   readonly answeredCards = new Map<string, { optionId: string; text: string; respondedAt: string }>();
   readonly seenThrough: Partial<Record<NoticeCategoryV1, NoticePositionV1>> = {};
@@ -90,6 +154,8 @@ class ProjectUiState {
 
 function localSnapshot(ws: WorkspaceRegistration, local: WorkspaceUiState, project: ProjectUiState) {
   return {
+    nodeCommitReceipts: [...local.nodeCommitReceipts],
+    requestThreads: local.requestThreads,
     answeredCards: [...local.answeredCards],
     seenThrough: local.seenThrough,
     goalOrderOverride: [...local.goalOrderOverride],
@@ -112,6 +178,7 @@ type LocalDocument = LocalSnapshot & {
   scopeKey?: string;
   siblings?: Record<string, LocalSnapshot>;
   settingsState?: SettingsState;
+  settingsRevision?: number;
 };
 
 export class WorkbenchHostAdapter {
@@ -129,14 +196,15 @@ export class WorkbenchHostAdapter {
   private lintInFlight = new Map<string, Promise<KnowledgeDriftReport | null>>();
   private readonly localUi = new WeakMap<WorkspaceRegistration, WorkspaceUiState>();
   private readonly projectUi = new Map<string, ProjectUiState>();
-  private readonly pendingSaves = new Map<string, Promise<void>>();
-  private settingsRestored = false;
+  private static readonly pendingSaves = new Map<string, Promise<void>>();
+  private readonly legacyOwners = new Map<string, string>();
+  private settingsRevision = -1;
+  private settingsBytes = '';
   private readonly commands = new Map<string, UiCommandRun>();
   private readonly queryJobs = new Map<string, UiQueryJobRecord>();
   private readonly workflowDrivers = new Map<string, UiWorkflowDriverRecord>();
   private readonly controlRecords = new Map<string, UiControlRecord>();
   private readonly messageBodies = new Map<string, string>();
-  private readonly nodeCommitReceipts = new Map<string, NodeCommitReceipt>();
   private readonly nodeCommitLocks = new Map<string, Promise<void>>();
   private readonly settingsState: SettingsState = {
     structuralApproval: { proposals: 'ask', repairs: 'ask' },
@@ -420,12 +488,125 @@ export class WorkbenchHostAdapter {
     );
   }
 
-  private readLocalDocument(root: string): LocalDocument {
+  private readLocalDocument(root: string, damaged?: (raw: string) => void): LocalDocument {
+    assertUiStatePath(root);
+    let raw: string;
     try {
-      return asRec(JSON.parse(readFileSync(path.join(root, '.workbench/local/ui-state.json'), 'utf8'))) as LocalDocument;
+      raw = readFileSync(path.join(root, '.workbench/local/ui-state.json'), 'utf8');
     } catch (error) {
-      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
       throw error;
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isUiRecord(parsed)) {
+        damaged?.(raw);
+        return {};
+      }
+      const doc = parsed as LocalDocument;
+      if (doc.scopeKey !== undefined && !validUiScope(doc.scopeKey)) {
+        damaged?.(raw);
+        return {};
+      }
+      if (doc.siblings !== undefined) {
+        const siblings: Record<string, LocalSnapshot> = {};
+        if (isUiRecord(doc.siblings)) {
+          for (const [key, state] of Object.entries(doc.siblings)) {
+            if (validUiScope(key) && key !== doc.scopeKey && isUiRecord(state)) siblings[key] = state;
+          }
+        }
+        doc.siblings = siblings;
+      }
+      return doc;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      damaged?.(raw);
+      return {};
+    }
+  }
+
+  private restoreSettings(doc: LocalDocument): void {
+    const saved = doc.settingsState;
+    const revision = validUiRevision(doc.settingsRevision) ? doc.settingsRevision : 0;
+    if (!saved || !isUiRecord(saved) || revision <= this.settingsRevision) return;
+    const target = this.settingsState;
+    let restored = false;
+    const structural = saved.structuralApproval;
+    if (structural && isUiRecord(structural)) {
+      for (const field of ['proposals', 'repairs'] as const) {
+        const value = structural[field];
+        if (value === 'auto' || value === 'ask') {
+          target.structuralApproval[field] = value;
+          restored = true;
+        }
+      }
+    }
+    const automation = saved.automation;
+    if (automation && isUiRecord(automation)) {
+      const limit = automation.autoReworkLimit;
+      if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= 0) {
+        target.automation.autoReworkLimit = limit;
+        restored = true;
+      }
+      const resume = automation.resumeOnStartup;
+      if (resume === 'auto' || resume === 'ask' || resume === 'off') {
+        target.automation.resumeOnStartup = resume;
+        restored = true;
+      }
+    }
+    for (const field of ['commandReviewLine', 'workRunTokenBudget'] as const) {
+      const value = saved[field];
+      if (value === null || validUiRevision(value)) {
+        target[field] = value;
+        restored = true;
+      }
+    }
+    if (saved.resourceCaps && isUiRecord(saved.resourceCaps)) {
+      for (const field of ['memoryMaxMiB', 'tasksMax'] as const) {
+        const value = saved.resourceCaps[field];
+        if (value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)) {
+          target.resourceCaps[field] = value;
+          restored = true;
+        }
+      }
+    }
+    if (!restored) return;
+    this.settingsRevision = revision;
+    this.settingsBytes = JSON.stringify(target);
+    this.qualityGate?.setDefaultReworkCap?.(target.automation.autoReworkLimit);
+  }
+
+  private restoreProjectState(projectId: string, project: ProjectUiState, state: LocalSnapshot): void {
+    const limits = state.roleLimits;
+    if (limits && validUiRevision(limits.revision) && limits.revision >= project.roleLimits.revision
+      && isUiRecord(limits.open) && isUiRecord(limits.running)) {
+      const valid = (['open', 'running'] as const).every(field =>
+        Object.keys(project.roleLimits[field]).every(duty => validUiRevision(asRec(limits[field])[duty])));
+      if (valid) {
+        for (const field of ['open', 'running'] as const) {
+          const target = project.roleLimits[field];
+          for (const duty of Object.keys(target) as Array<keyof typeof target>) target[duty] = limits[field][duty];
+        }
+        project.roleLimits.revision = limits.revision;
+      }
+    }
+    if (!Array.isArray(state.rules)) return;
+    for (const rule of state.rules) {
+      if (!rule || !isUiRecord(rule) || typeof rule.ruleId !== 'string' || !rule.ruleId.trim()
+        || !validUiRevision(rule.revision) || (rule.state !== 'active' && rule.state !== 'revoked')
+        || !Array.isArray(rule.actions) || !rule.actions.every(action => typeof action === 'string' && action.trim())
+        || !Array.isArray(rule.scope) || !rule.scope.length
+        || !rule.scope.every(target => target && (target.kind === 'project'
+          || (target.kind === 'goal' && target.goalRef?.projectId === projectId
+            && typeof target.goalRef.goalId === 'string' && target.goalRef.goalId.length > 0)))
+        || (rule.expiresAt !== null && !validUiDate(rule.expiresAt))) continue;
+      if (rule.limits !== null && (!isUiRecord(rule.limits)
+        || (rule.limits.open !== undefined && (!isUiRecord(rule.limits.open)
+          || !Object.entries(rule.limits.open).every(([duty, limit]) =>
+            Object.hasOwn(project.roleLimits.open, duty) && validUiRevision(limit)))))) continue;
+      const index = project.rules.findIndex(existing => existing.ruleId === rule.ruleId);
+      if (index < 0) project.rules.push(rule);
+      else if (rule.revision > project.rules[index]!.revision) project.rules[index] = rule;
     }
   }
 
@@ -436,35 +617,82 @@ export class WorkbenchHostAdapter {
     this.projectUi.set(ws.projectId, project);
     if (!this.persistUiState) return;
     const doc = this.readLocalDocument(ws.root);
-    if (!this.settingsRestored && doc.settingsState) {
-      Object.assign(this.settingsState, doc.settingsState);
-      this.qualityGate?.setDefaultReworkCap?.(this.settingsState.automation.autoReworkLimit);
-      this.settingsRestored = true;
-    }
+    this.restoreSettings(doc);
     const key = JSON.stringify([ws.projectId, ws.workspaceId]);
-    const state = !doc.scopeKey || doc.scopeKey === key ? doc : doc.siblings?.[key];
-    if (!state) return;
-    for (const [id, value] of state.answeredCards ?? []) local.answeredCards.set(id, value);
-    for (const [id, value] of state.goalOrderOverride ?? []) local.goalOrderOverride.set(id, value);
-    for (const [id, value] of state.goalAutonomy ?? []) local.goalAutonomy.set(id, value);
-    for (const id of state.pinnedSessions ?? []) local.pinnedSessions.add(id);
-    for (const [id, value] of state.sessionStates ?? []) local.sessionStates.set(id, value);
-    Object.assign(local.seenThrough, state.seenThrough);
-    if (state.roleLimits && state.roleLimits.revision >= project.roleLimits.revision) {
-      Object.assign(project.roleLimits, state.roleLimits);
+    const root = path.resolve(ws.root);
+    if (!doc.scopeKey && !this.legacyOwners.has(root)) this.legacyOwners.set(root, key);
+    const owner = doc.scopeKey ?? this.legacyOwners.get(root);
+    if (doc.scopeKey && JSON.parse(doc.scopeKey)[0] === ws.projectId) {
+      this.restoreProjectState(ws.projectId, project, doc);
     }
-    for (const rule of state.rules ?? []) {
-      const index = project.rules.findIndex(existing => existing.ruleId === rule.ruleId);
-      if (index < 0) project.rules.push(rule);
-      else if (rule.revision > project.rules[index]!.revision) project.rules[index] = rule;
+    for (const [peerKey, peer] of Object.entries(doc.siblings ?? {})) {
+      if (JSON.parse(peerKey)[0] === ws.projectId) this.restoreProjectState(ws.projectId, project, peer);
     }
-    const saved = state.workspaceSettings?.[ws.workspaceId];
-    if (saved) {
-      ws.revision = saved.revision;
-      ws.writeAllowed = saved.writeAllowed;
-      ws.commandsAllowed = saved.commandsAllowed;
-      ws.knowledgeLocalOnly = saved.knowledgeLocalOnly;
-      ws.withdrawnChecks = saved.withdrawnChecks;
+    const state = owner === key ? doc : doc.siblings?.[key];
+    if (!state || !isUiRecord(state)) return;
+    for (const [id, value] of uiPairs(state.answeredCards)) {
+      if (value && typeof value.optionId === 'string' && typeof value.text === 'string'
+        && validUiDate(value.respondedAt)) local.answeredCards.set(id, value);
+    }
+    if (state.seenThrough && isUiRecord(state.seenThrough)) {
+      for (const [category, position] of Object.entries(state.seenThrough)) {
+        if (category === '__proto__' || category === 'prototype' || category === 'constructor') continue;
+        if (position !== null && position !== undefined) {
+          Object.defineProperty(local.seenThrough, category, {
+            value: position, enumerable: true, configurable: true, writable: true,
+          });
+        }
+      }
+    }
+    // 旧格式只包含答复卡片和通知位置。
+    if (!doc.scopeKey && state === doc) return;
+    for (const [id, value] of uiPairs(state.nodeCommitReceipts)) {
+      if (isUiRecord(value)) local.nodeCommitReceipts.set(id, value);
+    }
+    local.nodeCommitReceipts.savedRevision = local.nodeCommitReceipts.revision;
+    if (Array.isArray(state.requestThreads)) {
+      for (const thread of state.requestThreads) {
+        if (!thread || typeof thread.requestId !== 'string' || !thread.requestId
+          || typeof thread.ownerSessionId !== 'string' || !Array.isArray(thread.rounds)
+          || !thread.rounds.every(round => round && typeof round.queryJobId === 'string'
+            && typeof round.runId === 'string' && typeof round.input === 'string'
+            && Array.isArray(round.ideas) && Array.isArray(round.references)
+            && Array.isArray(round.goalCardDrafts) && round.goalCardDrafts.every(item =>
+              item?.draft && typeof item.draft.objective === 'string' && Array.isArray(item.draft.completion)
+              && item.draft.completion.every(line => typeof line === 'string')
+              && (!item.confirmedGoalRef || item.confirmedGoalRef.projectId === ws.projectId)))) continue;
+        if (!local.requestThreads.some(existing => existing.requestId === thread.requestId)) {
+          local.requestThreads.push(thread);
+        }
+      }
+    }
+    for (const [id, value] of uiPairs(state.goalOrderOverride)) {
+      if (Number.isSafeInteger(value) && value >= 0) local.goalOrderOverride.set(id, value);
+    }
+    for (const [id, value] of uiPairs(state.goalAutonomy)) {
+      if (value === 'every_step' || value === 'after_plan_confirmation') local.goalAutonomy.set(id, value);
+    }
+    if (Array.isArray(state.pinnedSessions)) {
+      for (const id of state.pinnedSessions) if (typeof id === 'string' && id) local.pinnedSessions.add(id);
+    }
+    for (const [id, value] of uiPairs(state.sessionStates)) {
+      if (!value || !validUiRevision(value.revision) || !validUiDate(value.updatedAt)
+        || (value.lifecycle !== 'active' && value.lifecycle !== 'archived')
+        || (value.handedOffTo !== undefined && typeof value.handedOffTo !== 'string')
+        || !Array.isArray(value.handoffs) || !value.handoffs.every(entry =>
+          entry && typeof entry.to === 'string' && entry.to.length > 0 && validUiDate(entry.at))) continue;
+      local.sessionStates.set(id, value);
+    }
+    const settings = state.workspaceSettings;
+    const saved = settings && isUiRecord(settings) && Object.hasOwn(settings, ws.workspaceId)
+      ? settings[ws.workspaceId] : undefined;
+    if (saved && isUiRecord(saved)) {
+      if (validUiRevision(saved.revision)) ws.revision = saved.revision;
+      if (typeof saved.writeAllowed === 'boolean') ws.writeAllowed = saved.writeAllowed;
+      if (typeof saved.commandsAllowed === 'boolean') ws.commandsAllowed = saved.commandsAllowed;
+      if (typeof saved.knowledgeLocalOnly === 'boolean') ws.knowledgeLocalOnly = saved.knowledgeLocalOnly;
+      ws.withdrawnChecks = Array.isArray(saved.withdrawnChecks) ? saved.withdrawnChecks.filter(check =>
+        check && typeof check.checkId === 'string' && check.checkId.length > 0 && validUiDate(check.withdrawnAt)) : [];
       const withdrawn = new Set(ws.withdrawnChecks.map(check => check.checkId));
       ws.checks = ws.checks.filter(check => !withdrawn.has(check.checkId));
       ws.checkApprovals = ws.checkApprovals.filter(check => !withdrawn.has(check.checkId));
@@ -473,32 +701,68 @@ export class WorkbenchHostAdapter {
 
   async saveLocalState(ws: WorkspaceRegistration): Promise<void> {
     if (!this.persistUiState) return;
-    this.settingsRestored = true;
-    const root = ws.root;
+    const root = path.resolve(ws.root);
     const key = JSON.stringify([ws.projectId, ws.workspaceId]);
-    const snapshot = localSnapshot(ws, this.localUi.get(ws)!, this.projectUi.get(ws.projectId)!);
+    const local = this.localUi.get(ws)!;
+    const receiptRevision = local.nodeCommitReceipts.revision;
+    const snapshot = structuredClone(localSnapshot(ws, local, this.projectUi.get(ws.projectId)!));
+    const settingsBytes = JSON.stringify(this.settingsState);
+    if (settingsBytes !== this.settingsBytes) {
+      this.settingsBytes = settingsBytes;
+      this.settingsRevision = Math.max(1, this.settingsRevision + 1);
+    }
+    const settingsRevision = this.settingsRevision;
+    const settings = structuredClone(this.settingsState);
     const localDir = path.join(root, '.workbench/local');
-    const previous = this.pendingSaves.get(root) ?? Promise.resolve();
+    const queue = WorkbenchHostAdapter.pendingSaves;
+    const previous = queue.get(root) ?? Promise.resolve();
     const write = previous.catch(() => {}).then(async () => {
-      const doc = this.readLocalDocument(root);
-      if (!doc.scopeKey || doc.scopeKey === key) Object.assign(doc, snapshot, { scopeKey: key });
+      let damaged: string | undefined;
+      const doc = this.readLocalDocument(root, raw => { damaged = raw; });
+      if (!doc.scopeKey) {
+        const owner = this.legacyOwners.get(root) ?? key;
+        const legacyCards = doc.answeredCards;
+        const legacySeen = doc.seenThrough;
+        for (const field of Object.keys(doc)) {
+          if (field !== 'settingsState' && field !== 'settingsRevision' && field !== 'siblings') {
+            Reflect.deleteProperty(doc, field);
+          }
+        }
+        doc.scopeKey = owner;
+        if (Array.isArray(legacyCards)) doc.answeredCards = legacyCards;
+        if (legacySeen && isUiRecord(legacySeen)) doc.seenThrough = legacySeen;
+      }
+      if (doc.scopeKey === key) Object.assign(doc, snapshot);
       else (doc.siblings ??= {})[key] = snapshot;
-      doc.settingsState = this.settingsState;
+      if (!validUiRevision(doc.settingsRevision) || doc.settingsRevision <= settingsRevision) {
+        doc.settingsState = settings;
+        doc.settingsRevision = settingsRevision;
+      }
       const bytes = JSON.stringify(doc, null, 2);
-      await mkdir(localDir, { recursive: true });
+      await mkdir(localDir, { recursive: true, mode: 0o700 });
+      assertUiStatePath(root);
+      if (damaged !== undefined) {
+        const backup = path.join(localDir, 'ui-state-corrupt-' + randomBytes(12).toString('hex') + '.json');
+        await writeFile(backup, damaged, { flag: 'wx', mode: 0o600 });
+      }
       const temp = path.join(localDir, 'ui-state-' + randomBytes(12).toString('hex') + '.tmp');
+      let created = false;
       try {
         await writeFile(temp, bytes, { flag: 'wx', mode: 0o600 });
+        created = true;
+        assertUiStatePath(root);
         await rename(temp, path.join(localDir, 'ui-state.json'));
+        created = false;
+        local.nodeCommitReceipts.savedRevision = Math.max(local.nodeCommitReceipts.savedRevision, receiptRevision);
       } finally {
-        await rm(temp, { force: true });
+        if (created) await rm(temp, { force: true });
       }
     });
-    this.pendingSaves.set(root, write);
+    queue.set(root, write);
     try {
       await write;
     } finally {
-      if (this.pendingSaves.get(root) === write) this.pendingSaves.delete(root);
+      if (queue.get(root) === write) queue.delete(root);
     }
   }
 
@@ -602,7 +866,7 @@ export class WorkbenchHostAdapter {
       workflowDrivers: this.workflowDrivers,
       controlRecords: this.controlRecords,
       messageBodies: this.messageBodies,
-      nodeCommitReceipts: this.nodeCommitReceipts,
+      nodeCommitReceipts: local.nodeCommitReceipts,
       nodeCommitLocks: this.nodeCommitLocks,
       roleLimits: project.roleLimits,
       rules: project.rules,
@@ -656,6 +920,40 @@ export class WorkbenchHostAdapter {
     const meta = requestEnvelope ? asRec(requestEnvelope.meta) : asRec(rec.meta);
 
     const ctx = this.asRouteContext(ws);
+    const scopedRoutes = [
+      'requests/submit', 'requests/read', 'requests/ask', 'requests/select-idea',
+      'plans/apply', 'plans/abandon', 'goals/confirm-draft', 'secretaries/handoff',
+      'decisions/answer', 'architecture/proposal-batch-files', 'knowledge/recover', 'knowledge/recovery-items',
+    ];
+    if (scopedRoutes.includes(route) || route.startsWith('sessions/') || route.startsWith('autonomy-rules/')) {
+      for (const field of ['requestRoot', 'round', 'goalRef', 'proposalRef', 'batchRef', 'ruleRef',
+        'sessionRef', 'session', 'fromSessionRef', 'source']) {
+        const ref = asRec(input[field]);
+        if ((ref.projectId !== undefined && ref.projectId !== scope.projectId)
+          || (ref.workspaceId !== undefined && ref.workspaceId !== scope.workspaceId)) {
+          return reject(404, 'not_found', '引用不属于当前工作区');
+        }
+      }
+    }
+    if (route === 'activity/backfill') {
+      const gateIds = new Set<string>();
+      const epicIds = new Set<string>();
+      if (ctx.rolesEpic) {
+        for (const candidate of ctx.listEpicsForWorkspace(ws)) {
+          const { epic, gates } = ctx.getEpicAndGates(ws, candidate.id);
+          if (!epic) continue;
+          epicIds.add(epic.id);
+          for (const gate of gates) gateIds.add(gate.id);
+        }
+      }
+      const count = epicIds.size + gateIds.size;
+      const value = {
+        backfilled: false, supported: false, count, epicCount: epicIds.size, gateCount: gateIds.size,
+        reason: !ctx.rolesEpic ? '目标服务不可用' : count === 0
+          ? '当前工作区没有可统计的活动' : '已重新统计本地活动，未配置外部活动回填服务',
+      };
+      return { httpStatus: 200, body: { status: 'committed', value } };
+    }
     const handlers = [
       handleGoalsTasksRoute,
       handleArchitectureRoute,
@@ -665,7 +963,12 @@ export class WorkbenchHostAdapter {
     for (const handler of handlers) {
       const res = await handler(ctx, scope, ws, route, input, meta);
       if (res !== null) {
-        if (route === 'lines/pin' && res.httpStatus === 200) await ctx.saveLocalState(ws);
+        const local = this.localUi.get(ws)!;
+        const receipts = local.nodeCommitReceipts;
+        const changed = res.httpStatus >= 200 && res.httpStatus < 300 && [
+          'lines/pin', 'requests/submit', 'requests/ask', 'requests/select-idea', 'goals/confirm-draft',
+        ].includes(route);
+        if (changed || receipts.revision !== receipts.savedRevision) await ctx.saveLocalState(ws);
         return res;
       }
     }
