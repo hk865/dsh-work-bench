@@ -11,12 +11,12 @@
  */
 import { nodeDetail } from '../src/web/pages/ArchOverview/facts.js';
 import { buildView } from '../src/web/pages/ArchOverview/view.js';
-import { projectEpicToTaskGraph } from '../src/adapter/project-tasks.js';
+import { projectEpicToTaskGraph } from '@dsh-workbench/workbench-server/adapter/project-tasks';
 import { describe, expect, it } from 'vitest';
 import type { ProjectFileGraphV1 } from '@dsh-workbench/code-analysis';
 import type { LoadedArchitectureCatalog, ModuleFileV1 } from '@dsh-workbench/workbench-graph';
-import { projectCatalogToAdopted, projectFileGraphToObserved } from '../src/adapter/project-architecture.js';
-import type { CachedFileGraph } from '../src/adapter/shared.js';
+import { projectCatalogToAdopted, projectFileGraphToObserved } from '@dsh-workbench/workbench-server/adapter/project-architecture';
+import type { CachedFileGraph } from '@dsh-workbench/workbench-server/adapter/shared';
 import { ArchMap, edgeKindOf, maxNodesPerRow, widthKeyOf, type FilesLayout, type GraphLayout } from '../src/web/maps/arch-layout.js';
 import { adaptArchOverview, type ArchOverviewSource, type ArchRepoModel, type ArchRepoNode } from '../src/web/view-model/arch-overview.js';
 

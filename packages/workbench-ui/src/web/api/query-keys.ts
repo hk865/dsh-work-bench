@@ -3,7 +3,7 @@
  * reads; a core read keeps its `projectId` second so a project's notices find it. `input` is part of the key
  * (TanStack hashes it as stable JSON), so the same input is the same cached read.
  */
-import type { CoreRouteSuffix, CoreScope, WorkbenchPage } from '../../contracts/host-http.js';
+import type { CoreRouteSuffix, CoreScope, WorkbenchPage } from '@dsh-workbench/workbench-contracts/host-http';
 import type { SettingsRouteSuffix } from './client.js';
 
 export type WorkbenchPageName = WorkbenchPage['page'];

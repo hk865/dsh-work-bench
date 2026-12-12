@@ -10,24 +10,24 @@
  * `deliveryState` is chosen by the read order (`no_plan`/`no_gate`/`no_round`/
  * `many_gates`/`ready`), never guessed from `delivery === null` (§2.2).
  */
-import type { ArchitectureChangeScopeV1 } from '../../contracts/architecture-search.js';
-import type { ArtifactRef } from '../../contracts/artifact.js';
-import type { ContinuationBriefV1 } from '../../contracts/continuation-brief.js';
-import type { EvidenceOutcome } from '../../contracts/evidence.js';
-import type { GoalDeliveryAcceptanceV1 } from '../../contracts/goal-delivery.js';
-import type { SessionRef } from '../../contracts/core/identity.js';
-import type { CoreScope } from '../../contracts/host-http.js';
-import type { GoalRef } from '../../contracts/ledger.js';
-import type { RunRef } from '../../contracts/dispatch.js';
-import type { TaskExecutionRecord } from '../../contracts/execution-read.js';
-import type { TaskRow } from '../../contracts/task-graph.js';
-import type { UncommittedFileListV1, UncommittedFileV1 } from '../../contracts/workspace-files.js';
-import type { CheckHostActor, RoundCheckIncompleteCause } from '../../contracts/verification.js';
+import type { ArchitectureChangeScopeV1 } from '@dsh-workbench/workbench-contracts/architecture-search';
+import type { ArtifactRef } from '@dsh-workbench/workbench-contracts/artifact';
+import type { ContinuationBriefV1 } from '@dsh-workbench/workbench-contracts/continuation-brief';
+import type { EvidenceOutcome } from '@dsh-workbench/workbench-contracts/evidence';
+import type { GoalDeliveryAcceptanceV1 } from '@dsh-workbench/workbench-contracts/goal-delivery';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { GoalRef } from '@dsh-workbench/workbench-contracts/ledger';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { UncommittedFileListV1, UncommittedFileV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
+import type { CheckHostActor, RoundCheckIncompleteCause } from '@dsh-workbench/workbench-contracts/verification';
 import { asText } from './values.js';
 import { goalHref, type NavData } from './nav.js';
 import { AUTONOMY_TEXT, autonomyChoicesOf, FOLLOW_UP_RECEIPT, goalTaskIdsOf, taskProgressOf } from './goals.js';
 import type { AuxPanelData } from './aux-panel.js';
-import { splitWorkspacePath } from '../../contracts/workspace-path.js';
+import { splitWorkspacePath } from '@dsh-workbench/workbench-contracts/workspace-path';
 import { briefRowsOf } from './member.js';
 import { INCOMPLETE_CAUSE_WORD, WITNESS_CHECK_WORD } from './chain.js';
 import { fmtCount, goalTitleOf, idNamesOf, shortIdOf, type TextPart } from './text.js';

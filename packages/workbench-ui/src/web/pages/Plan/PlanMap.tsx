@@ -6,7 +6,7 @@
  * the legend keep Plan's own words. The sample's goal-1 overlap (`g1Touch`) and “这一版的改动” are not drawn.
  */
 import { useMemo, type ReactNode } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { pageTextOf } from '../../api/error-text.js';
 import { useCoreQueries, useCoreQuery, usePageQuery } from '../../api/hooks.js';
 import type { AuxState } from '../../components/AuxPanel/index.js';

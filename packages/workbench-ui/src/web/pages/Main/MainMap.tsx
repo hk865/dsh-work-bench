@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import type { ArchitectureWorkScopeV1 } from '../../../contracts/architecture-search.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { ArchitectureWorkScopeV1 } from '@dsh-workbench/workbench-contracts/architecture-search';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { RouteError } from '../../api/client.js';
 import { pageTextOf } from '../../api/error-text.js';
 import { useCoreQuery, usePageQuery } from '../../api/hooks.js';

@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useNavigate } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import type { WriteResult } from '../../api/hooks.js';
 import { usePanel } from '../../components/AppShell/index.js';
 import { Composer } from '../../components/Composer/index.js';

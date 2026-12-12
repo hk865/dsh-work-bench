@@ -21,35 +21,35 @@ import {
 } from './text.js';
 import { tasksOf } from './plan.js';
 import { CONFLICT_HOW, goalCauseSentenceOf } from './goals.js';
-import type { TaskGraph } from '../../contracts/task-graph.js';
-import type { MessageBody } from '../../contracts/mailbox.js';
-import type { PlanRevisionDraft } from '../../contracts/plan.js';
-import type { ReadResult } from '../../contracts/core/results.js';
-import type { PlanReviewReadV1 } from '../../contracts/plan-review.js';
-import type { TaskbookExportReadV1 } from '../../contracts/plan-round.js';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { MessageBody } from '@dsh-workbench/workbench-contracts/mailbox';
+import type { PlanRevisionDraft } from '@dsh-workbench/workbench-contracts/plan';
+import type { ReadResult } from '@dsh-workbench/workbench-contracts/core/results';
+import type { PlanReviewReadV1 } from '@dsh-workbench/workbench-contracts/plan-review';
+import type { TaskbookExportReadV1 } from '@dsh-workbench/workbench-contracts/plan-round';
 import {
   ACTOR_WORD, blockerTextOf, causeWordOf, decisionCardCountPartial, gapTextOf, goalDisplayState, localShortAt,
   planRefText, planVersionText, reworkLines, stopRunText, taskState,
 } from './task-map.js';
 import { dutyWordOf, goalHref, lineNameOfSession, sessionRefAtEdge, type NavData } from './nav.js';
 import { OUTCOME_WORD } from './member.js';
-import { canonicalJson, type JsonValue } from '../../contracts/canonical-json.js';
+import { canonicalJson, type JsonValue } from '@dsh-workbench/workbench-contracts/canonical-json';
 import { RULE_ACTION_TEXT, type SettingsCheckRow, type SettingsRuleView } from './settings.js';
-import type { SessionMessageRef } from '../../contracts/core/session-message.js';
-import type { SessionRef, WorkspaceScope } from '../../contracts/core/identity.js';
+import type { SessionMessageRef } from '@dsh-workbench/workbench-contracts/core/session-message';
+import type { SessionRef, WorkspaceScope } from '@dsh-workbench/workbench-contracts/core/identity';
 import type {
   DecisionObjectV1, DecisionOptionV1, DecisionSelectionV1, DecisionSourceV1, DecisionSubjectV1,
   NoticeCategoryV1, NoticePositionV1,
-} from '../../contracts/goal-decisions.js';
-import type { QueryJobRef } from '../../contracts/query-job.js';
-import type { ArtifactRef } from '../../contracts/artifact.js';
-import type { RunRef, TaskTriple } from '../../contracts/dispatch.js';
-import type { UncommittedFileV1 } from '../../contracts/workspace-files.js';
+} from '@dsh-workbench/workbench-contracts/goal-decisions';
+import type { QueryJobRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { ArtifactRef } from '@dsh-workbench/workbench-contracts/artifact';
+import type { RunRef, TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { UncommittedFileV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
 import type {
   KnowledgeFileSourceV1, KnowledgeProblemKindV1, KnowledgeProblemV1, KnowledgeRecoveryItemV1,
   KnowledgeRecoverySourceV1, ProposalBatchFileV1,
-} from '../../contracts/knowledge.js';
-import { rawModuleId } from '../../contracts/workspace-module-id.js';
+} from '@dsh-workbench/workbench-contracts/knowledge';
+import { rawModuleId } from '@dsh-workbench/workbench-contracts/workspace-module-id';
 import type { AuxPanelData } from './aux-panel.js';
 import type { MemberLine, MemberWriteBasis } from './member.js';
 

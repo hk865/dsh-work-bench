@@ -11,12 +11,12 @@
  * a line detail and `branched` only has heads.
  */
 
-import type { TaskGraph } from '../../contracts/task-graph.js';
-import type { GoalAutonomyV1 } from '../../contracts/goal-decisions.js';
-import type { GoalRef } from '../../contracts/ledger.js';
-import type { GoalAdviserQueueV1 } from '../../contracts/role-lines.js';
-import type { SessionRef } from '../../contracts/core/identity.js';
-import type { LineWokenByV1 } from '../../contracts/work-line.js';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { GoalAutonomyV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
+import type { GoalRef } from '@dsh-workbench/workbench-contracts/ledger';
+import type { GoalAdviserQueueV1 } from '@dsh-workbench/workbench-contracts/role-lines';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { LineWokenByV1 } from '@dsh-workbench/workbench-contracts/work-line';
 import { asRecord, asText } from './values.js';
 import { goalLabelOf, goalNameOf, goalTitleOf } from './text.js';
 import { decisionCardCountPartial, goalDisplayState, isFinishedGoalDisplayPhase, lineNameOf, lineStatusView, localShortAt,

@@ -26,7 +26,7 @@ import {
   projectDecisionQueue,
   type NoteReviewMeta,
   type NoteReviewSourceRead,
-} from '../src/adapter/project-decisions.js';
+} from '@dsh-workbench/workbench-server/adapter/project-decisions';
 import {
   adaptDecide,
   noteReviewNoteIdOf,

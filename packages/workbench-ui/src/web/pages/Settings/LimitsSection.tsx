@@ -4,7 +4,7 @@
  * `projects/role-limits/set`, `run-budget/save`, `resource-caps/save`, `command-review/save` (spec §4).
  */
 import { Fragment, useState } from 'react';
-import type { CoreRouteSuffix } from '../../../contracts/host-http.js';
+import type { CoreRouteSuffix } from '@dsh-workbench/workbench-contracts/host-http';
 import type { SettingsData, SettingsRoleLimitRow } from '../../view-model/settings.js';
 import { savedNow, useProjectWrite, useSettingWrite, type WriteState } from './actions.js';
 import { BlockHead, Field, Notes, SavedLine, Section } from './parts.js';

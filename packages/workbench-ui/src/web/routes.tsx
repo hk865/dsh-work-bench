@@ -5,7 +5,7 @@
  */
 import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from 'react';
 import { Navigate, Outlet, useLocation, type RouteObject } from 'react-router';
-import { WORKBENCH_PAGES, type WorkbenchPage } from '../contracts/host-http.js';
+import { WORKBENCH_PAGES, type WorkbenchPage } from '@dsh-workbench/workbench-contracts/host-http';
 import { HelpLayer } from './components/Help/index.js';
 import { HostGate } from './components/status/HostGate.js';
 import { PageLoading } from './components/status/PageStates.js';

@@ -4,7 +4,7 @@
  * restart serves a new token: a 403 reads it again once from the small `/workbench/` page (`refresh`), and a
  * changed token tells the change hub to read everything again.
  */
-import { PLATFORM_TOKEN_META_NAME } from '../../contracts/host-http.js';
+import { PLATFORM_TOKEN_META_NAME } from '@dsh-workbench/workbench-contracts/host-http';
 
 /** The token of the loaded document; a missing or empty content is `null`, never an empty header. */
 export function readDocumentToken(doc: Pick<Document, 'querySelector'>): string | null {

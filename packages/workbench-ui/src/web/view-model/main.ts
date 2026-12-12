@@ -8,17 +8,17 @@
  * does; `MainPageV1`/`MainPageCursorV1` here name only the fields this adapter
  * reads and are never a second copy of a rule.
  */
-import type { SessionRef } from '../../contracts/core/identity.js';
-import type { DecisionSubjectV1 } from '../../contracts/goal-decisions.js';
-import type { QueryJobRef, QueryRoundKind, QueryRunRef, RequestReferenceV1 } from '../../contracts/query-job.js';
-import type { RunRef } from '../../contracts/dispatch.js';
-import type { TaskGraph } from '../../contracts/task-graph.js';
-import type { SessionMessageRef } from '../../contracts/core/session-message.js';
-import type { RunStepsReadV1 } from '../../contracts/run-steps.js';
-import type { LineExecutionItemV1, LineMessageStateV1 } from '../../contracts/work-line.js';
-import type { SessionMessageReadV1, MessageBody } from '../../contracts/mailbox.js';
-import type { GoalCopyDraftResultV1, GoalCopyConfirmResultV1 } from '../../contracts/goal-card.js';
-import type { ControlIntentRef, ControlIntentSnapshotV1 } from '../../contracts/control-intent.js';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { DecisionSubjectV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
+import type { QueryJobRef, QueryRoundKind, QueryRunRef, RequestReferenceV1 } from '@dsh-workbench/workbench-contracts/query-job';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { SessionMessageRef } from '@dsh-workbench/workbench-contracts/core/session-message';
+import type { RunStepsReadV1 } from '@dsh-workbench/workbench-contracts/run-steps';
+import type { LineExecutionItemV1, LineMessageStateV1 } from '@dsh-workbench/workbench-contracts/work-line';
+import type { SessionMessageReadV1, MessageBody } from '@dsh-workbench/workbench-contracts/mailbox';
+import type { GoalCopyDraftResultV1, GoalCopyConfirmResultV1 } from '@dsh-workbench/workbench-contracts/goal-card';
+import type { ControlIntentRef, ControlIntentSnapshotV1 } from '@dsh-workbench/workbench-contracts/control-intent';
 import { asRecord, asText } from './values.js';
 import { idNamesOf, shortCommitOf, textOf, type IdNames, type TextPart } from './text.js';
 import {
@@ -41,7 +41,7 @@ import {
   type NavRunStopFact,
 } from './nav.js';
 import type { AuxPanelData } from './aux-panel.js';
-import { canonicalJson } from '../../contracts/canonical-json.js';
+import { canonicalJson } from '@dsh-workbench/workbench-contracts/canonical-json';
 
 /** One file quote of a user bubble (`RequestReferenceV1`'s four fields). */
 export type MainQuote = { path: string; a: number | null; b: number | null; snap: boolean; text: string };

@@ -6,8 +6,8 @@
  * layout and local tab state, and Plan B/Done-b reuse this module instead of a
  * second copy of these rules (ruling 2).
  */
-import { gitLines, lineEditScript, LINE_DIFF_MAX_DISTANCE } from '../../contracts/line-delta.js';
-import type { UncommittedFileListV1, UncommittedFilesV1 } from '../../contracts/workspace-files.js';
+import { gitLines, lineEditScript, LINE_DIFF_MAX_DISTANCE } from '@dsh-workbench/workbench-contracts/line-delta';
+import type { UncommittedFileListV1, UncommittedFilesV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
 import { catalogArchTree, goalTaskTree, type GoalsArchNode, type GoalsTaskNode } from './goals.js';
 import type { ArchSemanticData } from './arch-overview.js';
 import { localShortAt, type TaskMapNodeDetailData } from './task-map.js';

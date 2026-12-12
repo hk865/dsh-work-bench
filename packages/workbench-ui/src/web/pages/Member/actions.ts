@@ -6,9 +6,9 @@
  * the card that sent it; the partial-archive card and the attest card keep their failure inside (Member:2397-2403).
  */
 import { useRef, useState } from 'react';
-import type { SessionRecord, SessionWorkLink } from '../../../contracts/core/session.js';
-import type { ArchiveWaitChoiceV1 } from '../../../contracts/core/session-archive.js';
-import type { CoreRouteSuffix, CoreScope } from '../../../contracts/host-http.js';
+import type { SessionRecord, SessionWorkLink } from '@dsh-workbench/workbench-contracts/core/session';
+import type { ArchiveWaitChoiceV1 } from '@dsh-workbench/workbench-contracts/core/session-archive';
+import type { CoreRouteSuffix, CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { RouteError, committedValue, readyValue, type HostClient, type RouteReply } from '../../api/client.js';
 import { archiveWriteTextOf, attestWriteTextOf, logReadError, pageTextOf, writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

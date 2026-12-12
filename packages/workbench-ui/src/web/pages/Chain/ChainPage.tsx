@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import type { SessionRef } from '../../../contracts/core/identity.js';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
 import { AppShell, ReadColumn, useDensity, usePanel } from '../../components/AppShell/index.js';
 import { CenterHead } from '../../components/CenterHead/index.js';
 import { useConfirmFocus } from '../../components/ConfirmCard/index.js';

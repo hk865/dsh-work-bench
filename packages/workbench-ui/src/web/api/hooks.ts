@@ -7,7 +7,7 @@ import { createContext, createElement, useContext, useSyncExternalStore, type Re
 import {
   hashKey, QueryClientProvider, useMutation, useQueries, useQuery, type UseMutationResult, type UseQueryResult,
 } from '@tanstack/react-query';
-import type { BootstrapResponse, CoreRouteSuffix, CoreScope } from '../../contracts/host-http.js';
+import type { BootstrapResponse, CoreRouteSuffix, CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import type { StreamStatus } from './change-hub.js';
 import {
   acceptedReply, committedValue, readyValue, RouteError, type GraphWriteRequest, type HostClient, type SettingsRouteSuffix,

@@ -7,7 +7,7 @@ A Cordis plugin bundle built on **DeepSeek Harness (DSH)** and **`dsh-superagent
 - **Engineering Rules**: [AGENTS.md](./AGENTS.md)
 - **Bundle Assembly Patch**: [cordis.patch.yml](./cordis.patch.yml) (plus [cordis.yml](./cordis.yml) overlay note)
 
-当前验证基线为 `main`（`6fbedd1`）。五个插件包共 284 项单测，加上 3 项真实 DSH 宿主 E2E，合计 287 项通过。仓外 `../.eval-bench/` 的 76 项单测独立统计。
+工作区包含 7 个包，宿主通过 `cordis.patch.yml` 加载 5 个插件。
 
 ## Packages
 
@@ -17,18 +17,20 @@ A Cordis plugin bundle built on **DeepSeek Harness (DSH)** and **`dsh-superagent
 | `@dsh-workbench/workbench-graph` | M2 + Tracks 1–4 | `.workbench/` 明文知识、formal / observed diff、宿主六表存储与 FTS5 trigram + `RRF(k=60)` 混合检索、可重建的本地派生索引、1-hop Suspect 账本、`<=16 KiB` Scribe 整理与 `kind=reflection` 笔记 |
 | `@dsh-workbench/roles-epic` | M3 + Tracks 1–4 | Secretary/Advisor/Scribe/Reviewer presets, Epic DAG (`plan_only`), `upsertEpicContract`, `steer_node`, read-only `sessions.fork`, `overlap_gate` / `worktree` isolation & Fail-Closed recovery |
 | `@dsh-workbench/quality-gate` | M3 + Track 3 | Pre-PR deterministic check gate (`tools/pre-execute` + `tools.guard`), raw stderr retry/escalation, independent 4-layer isolated Reviewer, K3 side-effect check |
-| `@dsh-workbench/workbench-ui` | M4 + Tracks 1, 4 | React 19 Workbench UI + `/workbench/api/real/{core,settings}/*` host adapter, Worktree Overlay, Eval-to-Skill approval -> `.workbench/skills/`, DSH archived sessions (`exact`/`partial`/`unavailable`), SSE ChangeFeed |
+| `@dsh-workbench/workbench-contracts` | Shared | 浏览器与服务端共享的领域类型、传输契约、提示词和纯校验函数 |
+| `@dsh-workbench/workbench-server` | M4 + Tracks 1, 4 | 宿主状态适配、HTTP 路由、SSE、Worktree Overlay、Skill 审批和归档会话 |
+| `@dsh-workbench/workbench-ui` | M4 + Tracks 1, 4 | React 19 SPA、Cordis 装配、静态目录注入与兼容导出 |
 
 ## Distribution / Quick Setup
 
-The published bundle ships **only** the five packages' build output plus the root config/readme (see the `files` allowlist in [`package.json`](./package.json)); source code and tests are not included. On another machine, clone and build from source, then load the bundle through the DSH patch:
+The published bundle ships **only** the seven packages' build output plus the root config/readme (see the `files` allowlist in [`package.json`](./package.json)); source code and tests are not included. On another machine, clone and build from source, then load the bundle through the DSH patch:
 
 ```bash
 # 1) Environment: Node >= 22.19 (Node 24 recommended, for the built-in node:sqlite)
 node -v
 corepack enable && pnpm install
 
-# 2) Build and typecheck all five packages (each emits its own dist/)
+# 2) Build and typecheck all seven packages (each emits its own dist/)
 pnpm -r build && pnpm -r typecheck
 
 # 3) Load the Workbench bundle with an isolated temporary DSH_HOME (never pollutes ~/.dsh)
@@ -66,7 +68,7 @@ nvm use 24
 pnpm install
 pnpm -r build
 pnpm -r typecheck
-pnpm -r --workspace-concurrency=1 test   # 284 项单测：code-analysis 35、workbench-graph 129、roles-epic 43、quality-gate 16、workbench-ui 61
+pnpm -r --workspace-concurrency=1 test   # 运行全部 7 个包的测试
 pnpm test:e2e                           # Real DSH Host CLI (@deepseek-ai/dsh@0.2.3-alpha.4) + cordis.patch.yml E2E: 3 tests
 ```
 

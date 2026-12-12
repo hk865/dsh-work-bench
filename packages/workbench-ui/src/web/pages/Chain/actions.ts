@@ -6,7 +6,7 @@
  * the cancel card opening) does not show it.
  */
 import { useState } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { useLineActions, type LineWriteTarget } from '../../components/LineView/actions.js';
 import type { ChainData } from '../../view-model/chain.js';
 import type { MemberWriteBasis } from '../../view-model/member.js';

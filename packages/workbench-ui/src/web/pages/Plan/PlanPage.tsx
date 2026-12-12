@@ -6,8 +6,8 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryRunRef } from '../../../contracts/query-job.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
 import { pageTextOf } from '../../api/error-text.js';
 import { useApi } from '../../api/hooks.js';
 import { AppShell, usePaneArea, usePanel } from '../../components/AppShell/index.js';

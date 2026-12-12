@@ -3,7 +3,7 @@
  * project again (the write hook). The failure text is the old one: a stale save keeps its `source_stale` code
  * for the conflict bar and reads the project again first (仍然保存 needs the disk's new digest).
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { RouteError } from '../../api/client.js';
 import { commandWriteTextOf, writeTextOf } from '../../api/error-text.js';
 import { useApi, usePlainWrite } from '../../api/hooks.js';

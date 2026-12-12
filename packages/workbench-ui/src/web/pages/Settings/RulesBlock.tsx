@@ -4,7 +4,7 @@
  * check's 撤回 question, a rule's expiry form and its revoke question; opening one closes the others.
  */
 import { useEffect, useRef, useState, type Ref } from 'react';
-import type { CoreRouteSuffix } from '../../../contracts/host-http.js';
+import type { CoreRouteSuffix } from '@dsh-workbench/workbench-contracts/host-http';
 import { ModeSwitch } from '../../components/ModeSwitch/index.js';
 import { ruleExpiresAtOf, type SettingsData } from '../../view-model/settings.js';
 import { useProjectWrite } from './actions.js';

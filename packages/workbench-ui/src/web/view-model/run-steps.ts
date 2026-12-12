@@ -5,11 +5,11 @@
  *
  * 纯函数：不取数、不读时钟、不带选项；页面把路由回答原样交进来。
  */
-import type { RunStepsReadV1, RunStepsSummaryV1, RunStepV1 } from '../../contracts/run-steps.js';
-import type { RunActivityUnknownReason } from '../../contracts/run-activity.js';
-import type { RunRef } from '../../contracts/dispatch.js';
-import type { QueryRunRef } from '../../contracts/query-job.js';
-import type { SessionRef } from '../../contracts/core/identity.js';
+import type { RunStepsReadV1, RunStepsSummaryV1, RunStepV1 } from '@dsh-workbench/workbench-contracts/run-steps';
+import type { RunActivityUnknownReason } from '@dsh-workbench/workbench-contracts/run-activity';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
 import { localClockOf } from './task-map.js';
 
 /** A8: one `executions/running-commands` item, narrowed to what this page reads.

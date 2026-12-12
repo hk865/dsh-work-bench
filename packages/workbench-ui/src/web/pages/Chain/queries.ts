@@ -7,13 +7,13 @@
  * view-model's `adaptChain`; the process groups read on from the first steps page themselves (`useRunSteps`).
  */
 import { useEffect, useMemo, useRef } from 'react';
-import type { SessionRef } from '../../../contracts/core/identity.js';
-import type { TaskExecutionRecord } from '../../../contracts/execution-read.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { RunNetworkSnapshotV1 } from '../../../contracts/run-network.js';
-import type { RunStepsReadV1 } from '../../../contracts/run-steps.js';
-import type { TaskGraph } from '../../../contracts/task-graph.js';
-import type { WorkLineSectionPageV1 } from '../../../contracts/work-line.js';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { RunNetworkSnapshotV1 } from '@dsh-workbench/workbench-contracts/run-network';
+import type { RunStepsReadV1 } from '@dsh-workbench/workbench-contracts/run-steps';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { WorkLineSectionPageV1 } from '@dsh-workbench/workbench-contracts/work-line';
 import { readyValue, type HostClient } from '../../api/client.js';
 import { logReadError, pageTextOf } from '../../api/error-text.js';
 import { useCoreQueries, usePageQuery } from '../../api/hooks.js';

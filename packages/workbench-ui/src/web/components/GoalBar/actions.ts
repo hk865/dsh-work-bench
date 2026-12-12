@@ -5,12 +5,12 @@
  * again. One click sends one write: each hook keeps a latch that a second click in the same turn already sees.
  */
 import { useRef, useState } from 'react';
-import type { ControlIntentSnapshotV1 } from '../../../contracts/control-intent.js';
-import type { SessionMessageRef } from '../../../contracts/core/session-message.js';
-import type { GoalAutonomyV1 } from '../../../contracts/goal-decisions.js';
-import type { GoalCopyConfirmResultV1, GoalCopyDraftResultV1 } from '../../../contracts/goal-card.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { MessageBody } from '../../../contracts/mailbox.js';
+import type { ControlIntentSnapshotV1 } from '@dsh-workbench/workbench-contracts/control-intent';
+import type { SessionMessageRef } from '@dsh-workbench/workbench-contracts/core/session-message';
+import type { GoalAutonomyV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
+import type { GoalCopyConfirmResultV1, GoalCopyDraftResultV1 } from '@dsh-workbench/workbench-contracts/goal-card';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { MessageBody } from '@dsh-workbench/workbench-contracts/mailbox';
 import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import {
   acceptPartialTextOf, autonomyTextOf, copyConfirmTextOf, goalControlTextOf, logReadError, NO_GOAL_STATE_TEXT, PREVIOUS_GOAL_TEXT,

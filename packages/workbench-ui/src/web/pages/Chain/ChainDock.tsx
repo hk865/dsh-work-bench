@@ -4,7 +4,7 @@
  * 取消这次执行 card. The bar exists only with a Task (§2.12); the card opens from 取消 or a running command's 停止.
  */
 import type { MouseEvent } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { ConfirmCard, type ConfirmFocus } from '../../components/ConfirmCard/index.js';
 import { GoalBar, type GoalBarControl } from '../../components/GoalBar/index.js';
 import type { ChainData } from '../../view-model/chain.js';

@@ -3,7 +3,7 @@
  * address itself; ruling 3's address table). Beside `routes.tsx`, not in it: the route table will import the pages,
  * and the pages' components import these.
  */
-import { WORKBENCH_PAGES, type WorkbenchPage } from '../contracts/host-http.js';
+import { WORKBENCH_PAGES, type WorkbenchPage } from '@dsh-workbench/workbench-contracts/host-http';
 
 /** A page's route name (ruling 3: `main`, `tasks`, `plan`, …). */
 export type PageRoute = WorkbenchPage['route'];

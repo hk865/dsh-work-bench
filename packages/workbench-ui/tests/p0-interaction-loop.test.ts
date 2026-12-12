@@ -10,7 +10,7 @@
  *    提交前的旧目标（g-old）绝不误链，提交后新增的接续目标（g-new）一到就出现链接。
  */
 import { describe, expect, it } from 'vitest';
-import type { TaskGraph } from '../src/contracts/task-graph.js';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
 import type { PlanProposalShape } from '../src/web/view-model/plan.js';
 import type { DecideRow } from '../src/web/view-model/decide.js';
 import {

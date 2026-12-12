@@ -16,14 +16,14 @@
  * Not read: `graph/hover` (ruling 7: the old page read it and drew nothing from it).
  */
 import { useEffect, useMemo } from 'react';
-import type { ContinuationBriefV1 } from '../../../contracts/continuation-brief.js';
-import type { CreatorContactV1 } from '../../../contracts/role-lines.js';
-import type { SessionHistoryEntry } from '../../../contracts/session-activity.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
-import type { TaskExecutionRecord } from '../../../contracts/execution-read.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryExecutionRecord } from '../../../contracts/query-job.js';
-import type { RunNetworkSnapshotV1 } from '../../../contracts/run-network.js';
+import type { ContinuationBriefV1 } from '@dsh-workbench/workbench-contracts/continuation-brief';
+import type { CreatorContactV1 } from '@dsh-workbench/workbench-contracts/role-lines';
+import type { SessionHistoryEntry } from '@dsh-workbench/workbench-contracts/session-activity';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryExecutionRecord } from '@dsh-workbench/workbench-contracts/query-job';
+import type { RunNetworkSnapshotV1 } from '@dsh-workbench/workbench-contracts/run-network';
 import { logReadError, pageTextOf } from '../../api/error-text.js';
 import { useCoreQuery } from '../../api/hooks.js';
 import { useWorkspaceChanges } from '../../components/AuxPanel/index.js';

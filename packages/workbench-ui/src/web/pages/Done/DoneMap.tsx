@@ -6,7 +6,7 @@
  * Done legend and words stay this page's. The 轨道 view is never offered (`tpHasLanes:false`).
  */
 import { useMemo, useState, type ReactNode } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { pageTextOf } from '../../api/error-text.js';
 import { useCoreQueries, usePageQuery } from '../../api/hooks.js';
 import { Crumbs } from '../../components/Crumbs/index.js';

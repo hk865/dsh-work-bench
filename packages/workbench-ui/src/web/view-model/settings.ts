@@ -7,19 +7,19 @@
  * from the snapshot.
  */
 import { readyValue, RouteError, type RouteReply } from '../api/client.js';
-import type { CoreScope } from '../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { asRecord } from './values.js';
 import { goalLabelOf } from './text.js';
 import type { UiClient } from './line-shared.js';
 import { dutyWordOf } from './nav.js';
 import { localShortAt } from './task-map.js';
-import { rawModuleId } from '../../contracts/workspace-module-id.js';
-import type { ResumeOnStartupMode } from '../../contracts/task-requeue.js';
+import { rawModuleId } from '@dsh-workbench/workbench-contracts/workspace-module-id';
+import type { ResumeOnStartupMode } from '@dsh-workbench/workbench-contracts/task-requeue';
 import {
   DEFAULT_AUTO_REWORK_LIMIT, DEFAULT_TASK_AUTOMATION_POLICY, MAX_AUTO_REWORK_LIMIT,
-} from '../../contracts/task-automation-policy.js';
-import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '../../contracts/role-line-duties.js';
-import type { RuleActionV1 } from '../../contracts/goal-decisions.js';
+} from '@dsh-workbench/workbench-contracts/task-automation-policy';
+import { ROLE_LINE_DEFAULT_LIMITS, ROLE_LINE_DUTIES, type RoleLineDutyV1 } from '@dsh-workbench/workbench-contracts/role-line-duties';
+import type { RuleActionV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
 
 export type SettingsAccessFixed = 'startup_binding' | 'programmatic_runtime';
 /** C3–C6 read these fields only; a route answer carrying more stays at the boundary. */

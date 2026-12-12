@@ -12,14 +12,14 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EpicRecord } from '@dsh-workbench/roles-epic';
 import type { LoadedArchitectureCatalog } from '@dsh-workbench/workbench-graph';
-import { CORE_API_PREFIX, PLATFORM_TOKEN_HEADER } from '../src/contracts/host-http.js';
+import { CORE_API_PREFIX, PLATFORM_TOKEN_HEADER } from '@dsh-workbench/workbench-contracts/host-http';
 import {
   buildArchitectureWorkScope,
   type OverlayCollisionItem,
   type OverlayCollisionReport,
   type WorktreeOverlaySummary,
-} from '../src/adapter/project-architecture.js';
-import { startStandaloneWorkbenchServer, type StandaloneWorkbenchServer } from '../src/routes.js';
+} from '@dsh-workbench/workbench-server/adapter/project-architecture';
+import { startStandaloneWorkbenchServer, type StandaloneWorkbenchServer } from '../src/index.js';
 import { adaptGoals } from '../src/web/view-model/goals.js';
 
 /** 创建包含 `.workbench/architecture.json` 的临时工作区目录。 */

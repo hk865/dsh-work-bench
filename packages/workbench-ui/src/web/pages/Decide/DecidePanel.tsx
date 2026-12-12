@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import type { ArchitectureWorkScopeV1 } from '../../../contracts/architecture-search.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { ArchitectureWorkScopeV1 } from '@dsh-workbench/workbench-contracts/architecture-search';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { pageTextOf } from '../../api/error-text.js';
 import { useCoreQueries, useCoreQuery } from '../../api/hooks.js';
 import { usePanel } from '../../components/AppShell/index.js';
@@ -27,7 +27,7 @@ import { sqClassOf } from '../../maps/state.js';
 import { thumbBar, thumbLayout, thumbOffset, thumbViewport, type ThumbLayout, type ThumbPan } from '../../maps/thumb.js';
 import { crumbsOf, finishTree, type MapNode, type MapSource, type MapTree } from '../../maps/tree.js';
 import { catalogArchTree, goalTaskTree } from '../../view-model/aux-panel.js';
-import type { TaskGraph } from '../../../contracts/task-graph.js';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
 import type { NavData } from '../../view-model/nav.js';
 import { archMapOf, taskMapOf } from './panel-map.js';
 import type { MapUi } from './useDecideUi.js';

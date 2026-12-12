@@ -3,7 +3,7 @@
  * the words, the files with their change counts, whether the read is still on its way or failed, the note's label
  * and the secretary's draft. Pure: the page passes the card's view, the Goals it knows and the files it last sent.
  */
-import type { TaskTriple } from '../../../contracts/dispatch.js';
+import type { TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
 import { nodeDoneTitleOf, type DecideCard } from '../../view-model/decide.js';
 
 export type NodeReviewFile = { path: string; name: string; dir: string; lines: string; changed: boolean; note: string };

@@ -8,15 +8,15 @@
  * one unreadable Run only drops its row, a failed report only says so under the report.
  */
 import { useEffect, useMemo, useRef } from 'react';
-import type { ArchitectureChangeScopeV1 } from '../../../contracts/architecture-search.js';
-import type { ArtifactRef } from '../../../contracts/artifact.js';
-import type { ContinuationBriefV1 } from '../../../contracts/continuation-brief.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
-import type { TaskExecutionRecord } from '../../../contracts/execution-read.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { TaskRow } from '../../../contracts/task-graph.js';
-import type { UncommittedFileListV1, UncommittedFileV1 } from '../../../contracts/workspace-files.js';
-import { qualifyProjectPath, splitWorkspacePath } from '../../../contracts/workspace-path.js';
+import type { ArchitectureChangeScopeV1 } from '@dsh-workbench/workbench-contracts/architecture-search';
+import type { ArtifactRef } from '@dsh-workbench/workbench-contracts/artifact';
+import type { ContinuationBriefV1 } from '@dsh-workbench/workbench-contracts/continuation-brief';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { UncommittedFileListV1, UncommittedFileV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
+import { qualifyProjectPath, splitWorkspacePath } from '@dsh-workbench/workbench-contracts/workspace-path';
 import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError, pageTextOf } from '../../api/error-text.js';
 import { useCoreQueries, useCoreQuery, usePageQuery, type CoreRead } from '../../api/hooks.js';

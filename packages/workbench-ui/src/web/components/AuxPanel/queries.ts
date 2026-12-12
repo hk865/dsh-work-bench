@@ -3,8 +3,8 @@
  * listing and its changed files, one file, the two sides of a changed file, the installed checks and a command's
  * handle. Freshness comes from the change hub's kinds table, not from a page reread.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { UncommittedFilesV1 } from '../../../contracts/workspace-files.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { UncommittedFilesV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
 import type { RouteError } from '../../api/client.js';
 import { pageTextOf } from '../../api/error-text.js';
 import { useCoreQuery } from '../../api/hooks.js';

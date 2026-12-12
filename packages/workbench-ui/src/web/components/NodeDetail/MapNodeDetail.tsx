@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { UncommittedFilesV1 } from '../../../contracts/workspace-files.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { UncommittedFilesV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
 import { useCoreQuery } from '../../api/hooks.js';
 import type { WorkbenchPageName } from '../../api/query-keys.js';
 import { archSquare, taskSquare } from '../../maps/squares.js';

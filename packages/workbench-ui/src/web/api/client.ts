@@ -10,7 +10,7 @@
 import {
   BOOTSTRAP_SUFFIX, CORE_API_PREFIX, PLATFORM_TOKEN_HEADER, SETTINGS_API_PREFIX, WORKBENCH_PATH,
   type BootstrapResponse, type CoreRouteSuffix, type CoreScope,
-} from '../../contracts/host-http.js';
+} from '@dsh-workbench/workbench-contracts/host-http';
 import type { TokenSource } from './token.js';
 
 /** The raw route reply. Each route's success status is judged by the caller (`readyValue`, `committedValue`,

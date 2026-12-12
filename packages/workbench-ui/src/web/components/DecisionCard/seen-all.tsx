@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { noticesShownOf, type DecideData } from '../../view-model/decide.js';
 import { ConfirmCard, useConfirmFocus, type ConfirmFocus } from '../ConfirmCard/index.js';
 import { useMarkSeen } from './actions.js';

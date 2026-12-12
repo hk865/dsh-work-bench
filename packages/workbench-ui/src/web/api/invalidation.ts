@@ -7,7 +7,7 @@
  * thing (`messages/body`, `materials/open`, or a query marked `final`, e.g. an ended Run's steps) is never
  * read again (ruling 7).
  */
-import type { ChangeKind } from '../../contracts/host-http.js';
+import type { ChangeKind } from '@dsh-workbench/workbench-contracts/host-http';
 
 /** The nine kinds a commit can carry; "every kind" for a route the table is not sure about. */
 export const COMMIT_KINDS: readonly ChangeKind[] = [

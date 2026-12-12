@@ -16,10 +16,10 @@ import { conflictTitleOf, goalTitleOf, plainOf } from './text.js';
 import type { AuxPanelData } from './aux-panel.js';
 import { goalDisplayState, lineNameOf, stopWordOf, type GoalDisplayPhaseCode } from './task-map.js';
 import { completionRevisionOf, goalSuccessorsOf, type NavContinuationFact } from './nav.js';
-import type { DecisionSelectionV1, GoalAutonomyV1 } from '../../contracts/goal-decisions.js';
-import type { GoalRef } from '../../contracts/ledger.js';
-import type { TaskGraph, TaskRow } from '../../contracts/task-graph.js';
-import { pathOwnershipOf } from '../../contracts/path-ownership.js';
+import type { DecisionSelectionV1, GoalAutonomyV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
+import type { GoalRef } from '@dsh-workbench/workbench-contracts/ledger';
+import type { TaskGraph, TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import { pathOwnershipOf } from '@dsh-workbench/workbench-contracts/path-ownership';
 
 /** The four expanded-row facts (`Goals.dc.html:128-136`). */
 export type GoalsKv = {

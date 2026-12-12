@@ -3,9 +3,9 @@
  * copies): which steps a density shows, each step's meta / path link / 停止, how a later page merges into what was
  * read, and A8's running-command facts on the live command steps.
  */
-import type { QueryRunRef } from '../../../contracts/query-job.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
-import type { RunStepsReadV1, RunStepV1 } from '../../../contracts/run-steps.js';
+import type { QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { RunStepsReadV1, RunStepV1 } from '@dsh-workbench/workbench-contracts/run-steps';
 import type { MainRunStep, MainRunStepStop, MainRunSteps } from '../../view-model/main.js';
 import { runningMinutesText, type RunningCommandItemV1 } from '../../view-model/run-steps.js';
 

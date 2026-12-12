@@ -7,7 +7,7 @@
  */
 import {
   CHANGES_SUFFIX, CORE_API_PREFIX, LAST_EVENT_ID_HEADER, PLATFORM_TOKEN_HEADER,
-} from '../../contracts/host-http.js';
+} from '@dsh-workbench/workbench-contracts/host-http';
 import type { TokenSource } from './token.js';
 
 export type StreamFrame = { name: string; id: string | null; data: unknown };

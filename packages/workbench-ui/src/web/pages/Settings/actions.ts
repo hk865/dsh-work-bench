@@ -5,7 +5,7 @@
  * `projectWrite`). Failure words come from `api/error-text.ts` only (ruling 8).
  */
 import { useCallback, useState } from 'react';
-import type { CoreRouteSuffix, CoreScope } from '../../../contracts/host-http.js';
+import type { CoreRouteSuffix, CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { committedValue, RouteError } from '../../api/client.js';
 import { logReadError, projectWriteTextOf, settingsWriteTextOf } from '../../api/error-text.js';
 import { useApi, useCheckedWrite, useSettingsWrite, type CheckedWrite } from '../../api/hooks.js';

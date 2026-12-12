@@ -8,8 +8,8 @@
  * the typing pauses), the work scope (only while 只看当前工作 is on), the selected node's note and the semantic layer
  * (only while its switch is on). The answers become the page's data through `adaptArchOverview`, unchanged.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { SemanticFlowV1, SemanticLinkV1, SemanticPageV1 } from '../../../contracts/semantic-layer.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { SemanticFlowV1, SemanticLinkV1, SemanticPageV1 } from '@dsh-workbench/workbench-contracts/semantic-layer';
 import { RouteError, readyValue, type HostClient } from '../../api/client.js';
 import { logReadError, pageTextOf } from '../../api/error-text.js';
 import { useMemo } from 'react';

@@ -6,10 +6,10 @@
  * reads its own steps. The conversion stays view-model's (`adaptMain` + `adaptPlan`).
  */
 import { useEffect, useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryRunRef } from '../../../contracts/query-job.js';
-import type { SessionRef } from '../../../contracts/core/identity.js';
-import type { SessionHistoryEntry } from '../../../contracts/session-activity.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { SessionHistoryEntry } from '@dsh-workbench/workbench-contracts/session-activity';
 import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { useCoreQueries, useCoreQuery, usePageQuery } from '../../api/hooks.js';

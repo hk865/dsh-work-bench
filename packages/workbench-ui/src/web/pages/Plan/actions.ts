@@ -4,8 +4,8 @@
  * Each is api's `useCheckedWrite` around its own send; a success reads the project again. The card writes (answer,
  * ask about a card), the Goal bar's and the line view's writes are the shared components' own.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryJobRef, QueryRunRef } from '../../../contracts/query-job.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryJobRef, QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
 import { acceptedReply, committedValue, readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { planWriteTextOf, writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

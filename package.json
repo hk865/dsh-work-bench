@@ -28,6 +28,10 @@
     "packages/roles-epic/dist",
     "packages/quality-gate/package.json",
     "packages/quality-gate/dist",
+    "packages/workbench-contracts/package.json",
+    "packages/workbench-contracts/dist",
+    "packages/workbench-server/package.json",
+    "packages/workbench-server/dist",
     "packages/workbench-ui/package.json",
     "packages/workbench-ui/dist"
   ],

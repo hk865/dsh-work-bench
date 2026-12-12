@@ -5,7 +5,7 @@
  * words stay in the composer's foot until the next write (SPEC-9). A success reads the project again (api hooks).
  */
 import { useRef, useState } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { useGraphWrite, usePlainWrite } from '../../api/hooks.js';
 import { controlWriteTextOf, reviewWriteTextOf, reworkWriteTextOf, writeTextOf } from '../../api/error-text.js';
 import { reworkRefusalTextOf } from '../../view-model/decide.js';

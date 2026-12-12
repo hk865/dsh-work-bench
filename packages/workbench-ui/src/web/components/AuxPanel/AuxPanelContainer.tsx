@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { useBootstrap } from '../../api/hooks.js';
 import { auxDiffHunksOf, type AuxFilePage } from '../../view-model/aux-panel.js';
 import { DEFAULT_SPLITS, PANE_TOP_RIGHT, paneCellOf, paneShareOf, usePaneArea, usePaneFolds, usePaneSplits, useUiScale } from '../AppShell/index.js';

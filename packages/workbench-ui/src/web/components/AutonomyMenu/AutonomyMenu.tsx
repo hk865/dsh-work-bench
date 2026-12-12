@@ -1,4 +1,4 @@
-import type { GoalAutonomyV1 } from '../../../contracts/goal-decisions.js';
+import type { GoalAutonomyV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
 import { Icon } from '../Icon/index.js';
 import { Menu, MenuItem } from '../Menu/index.js';
 import './autonomy-menu.css';

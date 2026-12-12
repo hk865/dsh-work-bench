@@ -5,10 +5,10 @@
  * and the acceptedAt of the row's disposition change. Independent reads go side by side (ruling 7); the conversion is
  * the view-model's `adaptTaskMapDetail`.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import type { WorkbenchPageName } from '../../api/query-keys.js';
-import type { UncommittedFilesV1, UncommittedFileV1 } from '../../../contracts/workspace-files.js';
-import { qualifyProjectPath } from '../../../contracts/workspace-path.js';
+import type { UncommittedFilesV1, UncommittedFileV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
+import { qualifyProjectPath } from '@dsh-workbench/workbench-contracts/workspace-path';
 import { readyValue, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { usePageQuery } from '../../api/hooks.js';

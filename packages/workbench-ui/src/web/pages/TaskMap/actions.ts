@@ -4,9 +4,9 @@
  * page's own, per Task (the board's `stopBusy/holdBusy/dispBusy/gateBusy`), so each action here only sends.
  */
 import { useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
-import type { TaskTriple } from '../../../contracts/dispatch.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
 import { RouteError, committedValue, readyValue, type HostClient } from '../../api/client.js';
 import { gateWriteTextOf, planWriteTextOf, stopWriteTextOf, writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

@@ -10,7 +10,7 @@
  * 自动重试与手动重试共用同一个在途守卫（`createAdoptLock`），避免两边并发写入。
  * 这里不依赖 DOM 或网络，便于单测。
  */
-import type { TaskGraph } from '../../../contracts/task-graph.js';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
 import type { PlanProposalShape } from '../../view-model/plan.js';
 
 export type AffectedRow = { ref: string };

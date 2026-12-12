@@ -4,14 +4,14 @@
  * Member builds it; Chain imports it from the same file. Nothing here touches
  * the DOM or a page's local state.
  */
-import type { SessionRef } from '../../contracts/core/identity.js';
-import type { SubmittedControl } from '../../contracts/control-intent.js';
-import type { TaskRow } from '../../contracts/task-graph.js';
-import type { TaskTriple } from '../../contracts/dispatch.js';
-import type { UnknownCallReviewRef } from '../../contracts/unknown-call-review.js';
-import type { LineControlV1, WorkLineDetailV1 } from '../../contracts/work-line.js';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { SubmittedControl } from '@dsh-workbench/workbench-contracts/control-intent';
+import type { TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { UnknownCallReviewRef } from '@dsh-workbench/workbench-contracts/unknown-call-review';
+import type { LineControlV1, WorkLineDetailV1 } from '@dsh-workbench/workbench-contracts/work-line';
 import { committedValue, readyValue, type RouteClient } from '../api/client.js';
-import type { CoreScope } from '../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import type { LineKey } from './nav.js';
 
 /** The Host client type the seam takes; the tree has no exported name for it. */

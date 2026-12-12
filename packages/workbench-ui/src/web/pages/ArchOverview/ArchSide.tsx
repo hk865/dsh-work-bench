@@ -7,7 +7,7 @@
  */
 import { Fragment, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { Button } from '../../components/Button/index.js';
 import { ConfirmCard, type ConfirmFocus } from '../../components/ConfirmCard/index.js';
 import { Icon } from '../../components/Icon/index.js';

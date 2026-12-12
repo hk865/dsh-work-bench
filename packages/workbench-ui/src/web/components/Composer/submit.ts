@@ -5,8 +5,8 @@
  * answer. Only a `queued` reply is taken; a failed read only means there is no answer to show yet. Failure words come
  * from `api/error-text.ts` as boot.ts wrote them.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryJobRef } from '../../../contracts/query-job.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryJobRef } from '@dsh-workbench/workbench-contracts/query-job';
 import { acceptedReply, readyValue, type HostClient } from '../../api/client.js';
 import { writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

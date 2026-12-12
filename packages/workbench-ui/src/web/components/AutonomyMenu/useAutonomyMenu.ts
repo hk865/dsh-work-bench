@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { GoalAutonomyV1 } from '../../../contracts/goal-decisions.js';
+import type { GoalAutonomyV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
 import { AUTONOMY_EFFECT, AUTONOMY_TEXT, autonomyChoicesOf } from '../../view-model/goals.js';
 import { useGoalAutonomy } from '../GoalBar/actions.js';
 import type { MoreGroup } from '../MoreMenu/index.js';

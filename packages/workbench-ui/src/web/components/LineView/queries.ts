@@ -14,17 +14,17 @@
  * attest-unknown Query, `sessions/facts` (Member's head reads those itself).
  */
 import { useEffect, useRef, useState } from 'react';
-import { canonicalJson } from '../../../contracts/canonical-json.js';
-import type { ControlIntentSnapshotV1 } from '../../../contracts/control-intent.js';
-import type { SessionMessageRef } from '../../../contracts/core/session-message.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
-import type { TaskExecutionRecord } from '../../../contracts/execution-read.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { MessageBody, SessionMessageReadV1 } from '../../../contracts/mailbox.js';
-import type { QueryExecutionRecord, QueryJobAnswerSnapshot } from '../../../contracts/query-job.js';
-import type { RunStepsReadV1 } from '../../../contracts/run-steps.js';
-import type { TaskGraph } from '../../../contracts/task-graph.js';
-import type { WorkLineSectionPageV1 } from '../../../contracts/work-line.js';
+import { canonicalJson } from '@dsh-workbench/workbench-contracts/canonical-json';
+import type { ControlIntentSnapshotV1 } from '@dsh-workbench/workbench-contracts/control-intent';
+import type { SessionMessageRef } from '@dsh-workbench/workbench-contracts/core/session-message';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { MessageBody, SessionMessageReadV1 } from '@dsh-workbench/workbench-contracts/mailbox';
+import type { QueryExecutionRecord, QueryJobAnswerSnapshot } from '@dsh-workbench/workbench-contracts/query-job';
+import type { RunStepsReadV1 } from '@dsh-workbench/workbench-contracts/run-steps';
+import type { TaskGraph } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { WorkLineSectionPageV1 } from '@dsh-workbench/workbench-contracts/work-line';
 import { useCoreQueries, useCoreQuery } from '../../api/hooks.js';
 import { pageTextOf } from '../../api/error-text.js';
 import { requeueVisible, type LineReadValue } from '../../view-model/line-shared.js';

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { readyValue, RouteError } from '../../api/client.js';
 import { usePageQuery } from '../../api/hooks.js';
 import type { WorkbenchPageName } from '../../api/query-keys.js';

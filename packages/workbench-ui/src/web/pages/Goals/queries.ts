@@ -8,7 +8,7 @@
  * file, command and Diff reads are the shared AuxPanel's own.
  */
 import { useEffect, useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { logReadError } from '../../api/error-text.js';
 import { useBootstrap, useCoreQueries, useCoreQuery, usePageQuery, type CoreRead } from '../../api/hooks.js';
 import { scopeOfGoal } from '../../components/Rail/queries.js';

@@ -6,7 +6,7 @@
  * `archRowScope`). The in-flight and failure state is the page's own, per row, module or check, as on the board.
  */
 import { useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { RouteError, committedValue, readyValue, type HostClient } from '../../api/client.js';
 import { knowledgeWriteTextOf, logReadError } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

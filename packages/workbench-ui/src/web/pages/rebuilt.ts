@@ -4,7 +4,7 @@
  * in `lazy` behind the Host gate. Plain data (no JSX).
  */
 import type { ComponentType } from 'react';
-import type { WorkbenchPage } from '../../contracts/host-http.js';
+import type { WorkbenchPage } from '@dsh-workbench/workbench-contracts/host-http';
 
 type PageChunk = () => Promise<{ default: ComponentType }>;
 

@@ -6,7 +6,7 @@
  * `lines/list` again).
  */
 import { useMemo } from 'react';
-import type { BootstrapResponse, CoreRouteSuffix, CoreScope } from '../../../contracts/host-http.js';
+import type { BootstrapResponse, CoreRouteSuffix, CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { usePageQuery } from '../../api/hooks.js';

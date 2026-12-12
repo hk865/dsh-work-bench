@@ -3,11 +3,11 @@
  * that card is open. The queue itself is the shared `useDecisionQueue` (components/DecisionCard/queue.ts), the same
  * read the Decide page draws.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { readyValue, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import type { DecideSource, NodeReviewDeliveryRead } from '../../view-model/decide.js';
-import type { UncommittedFileV1 } from '../../../contracts/workspace-files.js';
+import type { UncommittedFileV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
 
 /** R13e: one node review card's body, `null` when the delivery read failed (that card's “暂时读不到”). */
 export type NodeReviewRead = NonNullable<DecideSource['nodeReviews']>[string];

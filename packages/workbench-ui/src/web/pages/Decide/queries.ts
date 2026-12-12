@@ -7,7 +7,7 @@
  * never the page's failure; the queue, the registration and the Task graphs fail the page as before.
  */
 import { useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { useCoreQueries, usePageQuery } from '../../api/hooks.js';

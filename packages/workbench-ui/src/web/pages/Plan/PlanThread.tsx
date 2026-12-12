@@ -6,7 +6,7 @@
  */
 import type { ReactNode } from 'react';
 import { Link } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { ReadColumn } from '../../components/AppShell/index.js';
 import { Hint } from '../../components/Help/index.js';
 import { AgentProse, SysLine, UserBubble, useStickToBottom } from '../../components/Conversation/index.js';

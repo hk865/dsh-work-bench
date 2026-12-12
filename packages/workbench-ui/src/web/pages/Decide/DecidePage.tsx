@@ -6,7 +6,7 @@
  */
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { AppShell, usePanel } from '../../components/AppShell/index.js';
 import { useAuxState, type AuxState } from '../../components/AuxPanel/index.js';
 import { CARD_DETAIL_TAB, CardDetailPane, useCardDetailTab } from '../../components/DecisionCard/index.js';

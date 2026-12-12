@@ -11,7 +11,7 @@
  * fails; the others are the page's read and fail it.
  */
 import { useCallback, useMemo, useRef } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { RouteError, readyValue, type HostClient } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { useCoreQuery, usePageQuery } from '../../api/hooks.js';

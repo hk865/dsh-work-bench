@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import {
   DecisionCard, nodeReviewFactsOf, SeenAllConfirm, useAnswerCard, useCandidateWrite, useNodeReviewWrite, useSeenAll,
   type CardWriteError, type DecisionCardProps, type NodeWriteInput,

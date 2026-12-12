@@ -3,8 +3,8 @@
  * `archivePrompt` :2320-2330 and `reactivationExplanation` :2332-2340), with the same words. Ruling 9: the archive
  * card's 交给… / 转给… were never connected, so only 放下 and 取消等待 are drawn.
  */
-import type { SessionWorkLink } from '../../../contracts/core/session.js';
-import type { ArchiveTaskChoiceV1, ArchiveWaitChoiceV1 } from '../../../contracts/core/session-archive.js';
+import type { SessionWorkLink } from '@dsh-workbench/workbench-contracts/core/session';
+import type { ArchiveTaskChoiceV1, ArchiveWaitChoiceV1 } from '@dsh-workbench/workbench-contracts/core/session-archive';
 import type { MemberLine } from '../../view-model/member.js';
 
 export type ArchiveTask = { name: string; choice: ArchiveTaskChoiceV1 };

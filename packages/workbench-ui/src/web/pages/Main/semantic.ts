@@ -3,7 +3,7 @@
  * semantic links (100 a page) and flows (50 a page), at most 100 pages each. One route failing is that block's text;
  * running past 100 pages is the cap. Only read while 语义联系 is on.
  */
-import type { CoreRouteSuffix, CoreScope } from '../../../contracts/host-http.js';
+import type { CoreRouteSuffix, CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError, pageTextOf } from '../../api/error-text.js';
 import type { ArchFlowRow, ArchSemanticEnd, ArchSemanticRead } from '../../view-model/arch-overview.js';

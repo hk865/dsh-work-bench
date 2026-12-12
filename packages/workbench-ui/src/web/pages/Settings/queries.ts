@@ -7,8 +7,8 @@
  */
 import { useEffect, useRef } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
-import type { BootstrapResponse, CoreScope } from '../../../contracts/host-http.js';
-import type { RoleLineDutyV1 } from '../../../contracts/role-line-duties.js';
+import type { BootstrapResponse, CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { RoleLineDutyV1 } from '@dsh-workbench/workbench-contracts/role-line-duties';
 import { readyValue, RouteError } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { useBootstrap, useCoreQueries, useCoreQuery, usePageQuery, useSettingsQuery, type CoreRead } from '../../api/hooks.js';

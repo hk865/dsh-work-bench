@@ -7,16 +7,16 @@
  * ten executions (§2.4); the page never re-sorts it. The task bar's words are
  * the TaskMap tables' own (`task-map.ts`), not a second copy here.
  */
-import type { ArchivedLinePageV1, LineControlV1, LineExecutionItemV1, LineRowV1, WorkLineDetailV1, WorkLineSectionPageV1 } from '../../contracts/work-line.js';
-import type { RunOutcome, RunRef, TaskTriple } from '../../contracts/dispatch.js';
-import type { TaskExecutionRecord } from '../../contracts/execution-read.js';
-import type { SessionHistoryEntry } from '../../contracts/session-activity.js';
-import type { RoundCheckIncompleteCause, VerificationRoundRef } from '../../contracts/verification.js';
-import type { ContinuationBriefV1 } from '../../contracts/continuation-brief.js';
-import type { RunNetworkSnapshotV1 } from '../../contracts/run-network.js';
-import type { ControlIntentSnapshotV1 } from '../../contracts/control-intent.js';
-import type { TaskGraph, TaskRow } from '../../contracts/task-graph.js';
-import type { SessionRef } from '../../contracts/core/identity.js';
+import type { ArchivedLinePageV1, LineControlV1, LineExecutionItemV1, LineRowV1, WorkLineDetailV1, WorkLineSectionPageV1 } from '@dsh-workbench/workbench-contracts/work-line';
+import type { RunOutcome, RunRef, TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { SessionHistoryEntry } from '@dsh-workbench/workbench-contracts/session-activity';
+import type { RoundCheckIncompleteCause, VerificationRoundRef } from '@dsh-workbench/workbench-contracts/verification';
+import type { ContinuationBriefV1 } from '@dsh-workbench/workbench-contracts/continuation-brief';
+import type { RunNetworkSnapshotV1 } from '@dsh-workbench/workbench-contracts/run-network';
+import type { ControlIntentSnapshotV1 } from '@dsh-workbench/workbench-contracts/control-intent';
+import type { TaskGraph, TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
 import { asRecord, asText } from './values.js';
 import { shortIdOf, unnamedIdOf, type TextPart } from './text.js';
 import {

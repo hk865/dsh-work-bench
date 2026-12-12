@@ -7,21 +7,21 @@
  * `controls`, `pins`, `goalRef`, ...) enter the page; `MemberData` carries the
  * board's own words and rows.
  */
-import type { GraphHoverReadV1, LineArchivedTagV1, LineControlV1, LineExecutionItemV1, LineMessageStateV1, LineRowV1, WorkLineDetailV1 } from '../../contracts/work-line.js';
-import type { CoreScope } from '../../contracts/host-http.js';
-import type { SessionHistoryEntry } from '../../contracts/session-activity.js';
-import type { TaskExecutionRecord } from '../../contracts/execution-read.js';
-import type { TaskGraph, TaskRow } from '../../contracts/task-graph.js';
-import type { ControlIntentSnapshotV1 } from '../../contracts/control-intent.js';
-import type { ContinuationBriefV1, ContinuationSessionContinuity } from '../../contracts/continuation-brief.js';
-import type { SessionRef } from '../../contracts/core/identity.js';
-import type { QueryExecutionRecord, QueryJobAnswerSnapshot, QueryRunRef } from '../../contracts/query-job.js';
-import type { SessionMessageReadV1, MessageBody } from '../../contracts/mailbox.js';
-import type { SessionMessageRef } from '../../contracts/core/session-message.js';
-import type { RunOutcome, RunRef, TaskTriple } from '../../contracts/dispatch.js';
-import type { GoalRef } from '../../contracts/ledger.js';
-import type { UncommittedFilesV1 } from '../../contracts/workspace-files.js';
-import type { CreatorContactV1 } from '../../contracts/role-lines.js';
+import type { GraphHoverReadV1, LineArchivedTagV1, LineControlV1, LineExecutionItemV1, LineMessageStateV1, LineRowV1, WorkLineDetailV1 } from '@dsh-workbench/workbench-contracts/work-line';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { SessionHistoryEntry } from '@dsh-workbench/workbench-contracts/session-activity';
+import type { TaskExecutionRecord } from '@dsh-workbench/workbench-contracts/execution-read';
+import type { TaskGraph, TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { ControlIntentSnapshotV1 } from '@dsh-workbench/workbench-contracts/control-intent';
+import type { ContinuationBriefV1, ContinuationSessionContinuity } from '@dsh-workbench/workbench-contracts/continuation-brief';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { QueryExecutionRecord, QueryJobAnswerSnapshot, QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { SessionMessageReadV1, MessageBody } from '@dsh-workbench/workbench-contracts/mailbox';
+import type { SessionMessageRef } from '@dsh-workbench/workbench-contracts/core/session-message';
+import type { RunOutcome, RunRef, TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { GoalRef } from '@dsh-workbench/workbench-contracts/ledger';
+import type { UncommittedFilesV1 } from '@dsh-workbench/workbench-contracts/workspace-files';
+import type { CreatorContactV1 } from '@dsh-workbench/workbench-contracts/role-lines';
 import { asRecord, asText } from './values.js';
 import { goalLabelOf, idNamesOf, idTextOf, textOf, textPartsOf, type IdNames, type TextPart } from './text.js';
 import { firstLine } from './run-steps.js';
@@ -35,7 +35,7 @@ import { auxChangedRowsOf } from './aux-panel.js';
 
 /** One copies-section item, its deterministic Query and that Query's last answer. */
 export type MemberCopySource = {
-  item: Extract<import('../../contracts/work-line.js').WorkLineSectionPageV1, { section: 'copies' }>['items'][number];
+  item: Extract<import('@dsh-workbench/workbench-contracts/work-line').WorkLineSectionPageV1, { section: 'copies' }>['items'][number];
   query: QueryExecutionRecord | null;
   answer: QueryJobAnswerSnapshot | null;
 };

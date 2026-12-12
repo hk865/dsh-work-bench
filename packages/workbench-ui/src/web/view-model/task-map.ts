@@ -12,16 +12,16 @@
  * `definition.taskKind === 'gate'` — no node is synthesized for a Goal.
  */
 
-import { pathOwnershipOf } from '../../contracts/path-ownership.js';
-import { catalogForWorkspace } from '../../contracts/workspace-catalog.js';
-import { displayProjectPath, qualifyProjectPath } from '../../contracts/workspace-path.js';
-import type { AdoptedArchitecture } from '../../contracts/architecture-catalog.js';
-import type { TaskRow } from '../../contracts/task-graph.js';
-import type { ModuleOverlapGateRef } from '../../contracts/module-overlap-gate.js';
-import type { RunRef, TaskTriple } from '../../contracts/dispatch.js';
-import type { SessionRef } from '../../contracts/core/identity.js';
-import type { QueryExecutionStateV1 } from '../../contracts/query-job.js';
-import { revisionAssignments } from '../../contracts/plan.js';
+import { pathOwnershipOf } from '@dsh-workbench/workbench-contracts/path-ownership';
+import { catalogForWorkspace } from '@dsh-workbench/workbench-contracts/workspace-catalog';
+import { displayProjectPath, qualifyProjectPath } from '@dsh-workbench/workbench-contracts/workspace-path';
+import type { AdoptedArchitecture } from '@dsh-workbench/workbench-contracts/architecture-catalog';
+import type { TaskRow } from '@dsh-workbench/workbench-contracts/task-graph';
+import type { ModuleOverlapGateRef } from '@dsh-workbench/workbench-contracts/module-overlap-gate';
+import type { RunRef, TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { SessionRef } from '@dsh-workbench/workbench-contracts/core/identity';
+import type { QueryExecutionStateV1 } from '@dsh-workbench/workbench-contracts/query-job';
+import { revisionAssignments } from '@dsh-workbench/workbench-contracts/plan';
 import { asRecord, asText, type JsonRecord } from './values.js';
 import { goalTitleOf, idNamesFrom, textPartsOf, type IdNames, type TextPart } from './text.js';
 import { firstLine, runningMinutesText, type RunningCommandItemV1 } from './run-steps.js';

@@ -6,7 +6,7 @@
  */
 import { Fragment, useState } from 'react';
 import { Link } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { usePanel } from '../../components/AppShell/index.js';
 import { Button } from '../../components/Button/index.js';
 import { AgentProse } from '../../components/Conversation/index.js';

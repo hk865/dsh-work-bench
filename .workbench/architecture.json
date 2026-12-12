@@ -14,7 +14,7 @@
         "scope": "../refs/*"
       }
     ],
-    "description": "dsh-workbench 五插件分层架构（DSH Host + Cordis 非侵入集成，SQLite 严格 6 表）"
+    "description": "dsh-workbench 七包五插件分层架构（DSH Host + Cordis 非侵入集成，SQLite 严格 6 表）"
   },
   "crossWorkspace": {
     "contains": [],
@@ -24,7 +24,9 @@
     "code-analysis",
     "quality-gate",
     "roles-epic",
+    "workbench-contracts",
     "workbench-graph",
+    "workbench-server",
     "workbench-ui"
   ]
 }

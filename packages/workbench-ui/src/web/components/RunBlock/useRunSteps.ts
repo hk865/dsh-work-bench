@@ -12,10 +12,10 @@
  *   polled with the open live blocks) gives its running command the Host's minute count and 停止.
  */
 import { useEffect, useState } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryRunRef } from '../../../contracts/query-job.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
-import { RUN_STEPS_PAGE_LIMIT, type RunStepsReadV1 } from '../../../contracts/run-steps.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
+import { RUN_STEPS_PAGE_LIMIT, type RunStepsReadV1 } from '@dsh-workbench/workbench-contracts/run-steps';
 import { useCoreQueries, useCoreQuery } from '../../api/hooks.js';
 import { pageTextOf } from '../../api/error-text.js';
 import { failedRunStepsOf, mainRunStepsOf, type MainRunSteps } from '../../view-model/main.js';

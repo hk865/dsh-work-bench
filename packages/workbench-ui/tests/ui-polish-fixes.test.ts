@@ -13,8 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
-import { WorkbenchHostAdapter } from '../src/adapter.js';
-import { mapEpicToDisplayPhase, MAX_READ_FILE_BYTES } from '../src/adapter/shared.js';
+import { WorkbenchHostAdapter } from '@dsh-workbench/workbench-server/adapter';
+import { mapEpicToDisplayPhase, MAX_READ_FILE_BYTES } from '@dsh-workbench/workbench-server/adapter/shared';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -29,7 +29,7 @@ import {
 import { ApiProvider } from '../src/web/api/hooks.js';
 import { createApiRuntime } from '../src/web/api/runtime.js';
 import type { SettingsData } from '../src/web/view-model/settings.js';
-import { startStandaloneWorkbenchServer, WORKBENCH_FAVICON_SVG } from '../src/routes.js';
+import { startStandaloneWorkbenchServer, WORKBENCH_FAVICON_SVG } from '../src/index.js';
 
 const FAVICON_DATA_PREFIX = 'data:image/svg+xml,';
 const TOKEN_BUDGET = { saved: null, effective: 200_000, max: 2_000_000 } as const;

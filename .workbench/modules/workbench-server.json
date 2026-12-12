@@ -1,0 +1,53 @@
+{
+  "dependsOn": [
+    {
+      "reason": "查询观测文件图、外部符号与隔离探针 diffstat",
+      "to": "code-analysis"
+    },
+    {
+      "reason": "投影验证链与 unknownCallReview 决策卡，并消费其在线 Eval 轨迹导出与 Skill 候选能力",
+      "to": "quality-gate"
+    },
+    {
+      "reason": "投影 Epic DAG、Worktree 状态、活跃/归档工作线并订阅事件",
+      "to": "roles-epic"
+    },
+    {
+      "reason": "共享领域类型、传输契约与校验函数",
+      "to": "workbench-contracts"
+    },
+    {
+      "reason": "投影正式架构、Doc Linter 与语义链接/调用流",
+      "to": "workbench-graph"
+    }
+  ],
+  "id": "workbench-server",
+  "interfaces": [
+    {
+      "description": "WorkbenchHostAdapter 多工作区读缓存与域路由分发",
+      "id": "adapter",
+      "paths": [
+        "packages/workbench-server/src/adapter.ts"
+      ]
+    },
+    {
+      "description": "WorkbenchChangeFeed 单调游标与 512 重放流",
+      "id": "sse",
+      "paths": [
+        "packages/workbench-server/src/sse.ts"
+      ]
+    },
+    {
+      "description": "RunStepStore 运行步骤内存与 JSONL 存储",
+      "id": "run-step-store",
+      "paths": [
+        "packages/workbench-server/src/adapter/run-step-store.ts"
+      ]
+    }
+  ],
+  "name": "Workbench Server",
+  "paths": [
+    "packages/workbench-server"
+  ],
+  "responsibility": "将四个领域服务的状态投影为共享 DTO，提供 HTTP 路由、SSE 推流和工作区持久化。"
+}

@@ -14,7 +14,7 @@
  *   that arrives during a read is never lost (E3-3 ruling 3).
  */
 import type { Query, QueryClient } from '@tanstack/react-query';
-import type { ChangeKind } from '../../contracts/host-http.js';
+import type { ChangeKind } from '@dsh-workbench/workbench-contracts/host-http';
 import type { ConnectStream, StreamEnd, StreamFrame } from './change-stream.js';
 import { COMMIT_KINDS, queryAffected, type Dirty, type Touch } from './invalidation.js';
 import type { TokenSource } from './token.js';

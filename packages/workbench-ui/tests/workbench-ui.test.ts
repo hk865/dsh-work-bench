@@ -27,12 +27,12 @@ import {
   PLATFORM_TOKEN_HEADER,
   PLATFORM_TOKEN_PLACEHOLDER,
   SETTINGS_API_PREFIX,
-} from '../src/contracts/host-http.js';
+} from '@dsh-workbench/workbench-contracts/host-http';
 import {
   resolveDefaultPublicDir,
   startStandaloneWorkbenchServer,
   type StandaloneWorkbenchServer,
-} from '../src/routes.js';
+} from '../src/index.js';
 import * as workbenchUiPlugin from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -685,7 +685,7 @@ describe('M4 @dsh-workbench/workbench-ui HTTP + SSE + Adapter', () => {
     expect(staleQueueAfterOk.value!.waitingAnswer.some((c) => c.cardKey === 'note-stale:engine-contract-note')).toBe(false);
 
     // 恢复 clean 并验证 EdgeAnchorV1 投影不伪造 interface / file 可点击路径
-    const { projectSemanticLinkToDto } = await import('../src/adapter/project-architecture.js');
+    const { projectSemanticLinkToDto } = await import('@dsh-workbench/workbench-server/adapter/project-architecture');
     const edgeDto = projectSemanticLinkToDto({
       noteId: 'edge-proj-check',
       kind: 'link',

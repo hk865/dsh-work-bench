@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { linePageHref } from '../../hrefs.js';
 import { FOLLOW_UP_RECEIPT } from '../../view-model/goals.js';
 import type { LineKey, NavData } from '../../view-model/nav.js';

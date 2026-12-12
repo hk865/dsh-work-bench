@@ -8,7 +8,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { AppShell } from '../../components/AppShell/index.js';
 import type { ConvView } from '../../components/ConvTabs/index.js';
 import { RailContainer, useNav } from '../../components/Rail/index.js';

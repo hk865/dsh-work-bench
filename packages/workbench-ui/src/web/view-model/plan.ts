@@ -10,9 +10,9 @@
  * fields the page reads; the plan draft itself is `PlanRevisionDraft` from the
  * published contracts.
  */
-import type { QueryJobRef } from '../../contracts/query-job.js';
-import type { PlanRevisionDraft } from '../../contracts/plan.js';
-import type { GoalAutonomyV1 } from '../../contracts/goal-decisions.js';
+import type { QueryJobRef } from '@dsh-workbench/workbench-contracts/query-job';
+import type { PlanRevisionDraft } from '@dsh-workbench/workbench-contracts/plan';
+import type { GoalAutonomyV1 } from '@dsh-workbench/workbench-contracts/goal-decisions';
 import { asRecord, asText } from './values.js';
 import { AUTONOMY_EFFECT, AUTONOMY_TEXT, autonomyChoicesOf, goalTaskIdsOf, taskStageOf } from './goals.js';
 import { decideTextOf, goalControlsOf, type NavInbox } from './nav.js';

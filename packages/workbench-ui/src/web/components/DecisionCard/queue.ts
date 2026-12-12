@@ -9,7 +9,7 @@
  * what their failure means (Decide: the page's read failure; Main: no cards).
  */
 import { useMemo } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { readyValue, type RouteError } from '../../api/client.js';
 import { logReadError } from '../../api/error-text.js';
 import { useBootstrap, useCoreQueries, useCoreQuery, usePageQuery } from '../../api/hooks.js';
@@ -19,7 +19,7 @@ import {
 } from '../../view-model/decide.js';
 import type { NavData } from '../../view-model/nav.js';
 import { candidateReadOf } from '../../view-model/plan.js';
-import type { MessageBody } from '../../../contracts/mailbox.js';
+import type { MessageBody } from '@dsh-workbench/workbench-contracts/mailbox';
 
 export type DecisionQueueTab = 'open' | 'done';
 

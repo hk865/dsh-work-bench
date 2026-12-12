@@ -5,7 +5,7 @@
  * failure sentences (`api/error-text.ts`). The card's other writes are the shared `DecisionCard` hooks. Each is api's
  * `useCheckedWrite`: a success reads the project again.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { committedValue, readyValue, RouteError, type HostClient } from '../../api/client.js';
 import { logReadError, planWriteTextOf, reworkWriteTextOf, settingsWriteTextOf, writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite, type CheckedWrite } from '../../api/hooks.js';

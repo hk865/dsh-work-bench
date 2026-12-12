@@ -6,7 +6,7 @@
  * page's one-row-per-step buttons that open a step's detail and its raw record in 轨迹.
  */
 import type { MouseEvent } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { Icon, type IconName } from '../../components/Icon/index.js';
 import { AttemptSep, SysLine } from '../../components/Conversation/index.js';
 import { stepObjClassOf, useRunSteps, type Density } from '../../components/RunBlock/index.js';

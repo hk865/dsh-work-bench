@@ -1,4 +1,4 @@
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { Button } from '../../components/Button/index.js';
 import { SeenAllConfirm, useSeenAll } from '../../components/DecisionCard/index.js';
 import type { DecideData } from '../../view-model/decide.js';

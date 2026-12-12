@@ -5,7 +5,7 @@
  * `requests/submit` for the current Goal, then the one `requests/read` for the answer). The file page's save and the
  * command rows are the shared AuxPanel's. Failure words come from `api/error-text.ts`.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { committedValue, type HostClient } from '../../api/client.js';
 import { writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

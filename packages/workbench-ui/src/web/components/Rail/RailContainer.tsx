@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { useBootstrap } from '../../api/hooks.js';
 import { adaptNav } from '../../view-model/nav.js';
 import { settingsHrefOf } from '../../hrefs.js';

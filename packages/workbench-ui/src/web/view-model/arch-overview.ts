@@ -10,20 +10,20 @@
  * keeps its own `levelEdges`/`data()`.
  */
 
-import type { AdoptedArchitecture, ModuleDefinition } from '../../contracts/architecture-catalog.js';
-import type { CodeGraphEdge, CodeGraphNode } from '../../contracts/architecture-inspection.js';
-import type { ArchitectureObservationStateV1 } from '../../contracts/architecture-observation.js';
+import type { AdoptedArchitecture, ModuleDefinition } from '@dsh-workbench/workbench-contracts/architecture-catalog';
+import type { CodeGraphEdge, CodeGraphNode } from '@dsh-workbench/workbench-contracts/architecture-inspection';
+import type { ArchitectureObservationStateV1 } from '@dsh-workbench/workbench-contracts/architecture-observation';
 import type {
   ArchitectureChangeScopeV1, ArchitectureFindResultV1, ArchitectureWorkScopeV1,
-} from '../../contracts/architecture-search.js';
-import type { KnowledgeCommitStatus } from '../../contracts/knowledge.js';
-import type { LinkEvidenceRoleV1, NoteAnchorV1, NoteSourceV1, SemanticRelationV1 } from '../../contracts/note.js';
-import type { SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '../../contracts/semantic-layer.js';
-import { PLATFORM_PROMPT_PACK_V1 } from '../../contracts/prompts/platform-pack.generated.js';
-import type { WorkLineListV1 } from '../../contracts/work-line.js';
-import { pathOwnershipOf } from '../../contracts/path-ownership.js';
-import { canonicalJson } from '../../contracts/canonical-json.js';
-import { rawModuleId } from '../../contracts/workspace-module-id.js';
+} from '@dsh-workbench/workbench-contracts/architecture-search';
+import type { KnowledgeCommitStatus } from '@dsh-workbench/workbench-contracts/knowledge';
+import type { LinkEvidenceRoleV1, NoteAnchorV1, NoteSourceV1, SemanticRelationV1 } from '@dsh-workbench/workbench-contracts/note';
+import type { SemanticFlowStepV1, SemanticFlowV1, SemanticLinkV1 } from '@dsh-workbench/workbench-contracts/semantic-layer';
+import { PLATFORM_PROMPT_PACK_V1 } from '@dsh-workbench/workbench-contracts/prompts/platform-pack.generated';
+import type { WorkLineListV1 } from '@dsh-workbench/workbench-contracts/work-line';
+import { pathOwnershipOf } from '@dsh-workbench/workbench-contracts/path-ownership';
+import { canonicalJson } from '@dsh-workbench/workbench-contracts/canonical-json';
+import { rawModuleId } from '@dsh-workbench/workbench-contracts/workspace-module-id';
 import { adaptTaskMap, type TaskMapGraphRead } from './task-map.js';
 import { dutyWordOf } from './nav.js';
 import { NOT_CONNECTED_TEXT } from './not-connected.js';

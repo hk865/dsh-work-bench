@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { Icon } from '../../components/Icon/index.js';
 import { RunSteps, useRunSteps, type Density } from '../../components/RunBlock/index.js';
 import { linePageHref } from '../../hrefs.js';

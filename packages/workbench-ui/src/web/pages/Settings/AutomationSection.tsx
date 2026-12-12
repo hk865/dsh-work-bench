@@ -4,7 +4,7 @@
  */
 import { useState } from 'react';
 import { ModeSwitch } from '../../components/ModeSwitch/index.js';
-import type { ResumeOnStartupMode } from '../../../contracts/task-requeue.js';
+import type { ResumeOnStartupMode } from '@dsh-workbench/workbench-contracts/task-requeue';
 import type { SettingsData, StructuralApprovalMode } from '../../view-model/settings.js';
 import { useSettingWrite } from './actions.js';
 import { BlockHead, Field, Notes, SavedLine, Section, withDefault } from './parts.js';

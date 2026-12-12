@@ -4,8 +4,8 @@
  * `useCheckedWrite` around its own send; a success reads the project again. The pins are the delivery read's own
  * (`DoneDeliveryWrite`), never a guessed revision; the Goal bar's writes are the shared component's.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryJobRef } from '../../../contracts/query-job.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryJobRef } from '@dsh-workbench/workbench-contracts/query-job';
 import { acceptedReply, committedValue, readyValue, type HostClient } from '../../api/client.js';
 import { deliveryWriteTextOf, writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

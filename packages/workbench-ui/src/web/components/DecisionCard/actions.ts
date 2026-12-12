@@ -11,9 +11,9 @@
  * `reverifyCard`, `withdrawAndReverify`, `changeDisposition`, `addRepairTask`). They need the Decide read's plans and
  * Task rows, and go with that form in the Decide page package.
  */
-import type { TaskTriple } from '../../../contracts/dispatch.js';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryJobRef } from '../../../contracts/query-job.js';
+import type { TaskTriple } from '@dsh-workbench/workbench-contracts/dispatch';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryJobRef } from '@dsh-workbench/workbench-contracts/query-job';
 import { acceptedReply, committedValue, readyValue, RouteError, type GraphWriteRequest, type HostClient } from '../../api/client.js';
 import {
   attestWriteTextOf, cardWriteTextOf, knowledgeWriteTextOf, nodeWriteTextOf, planWriteTextOf, projectWriteTextOf,

@@ -1,5 +1,5 @@
 import { createBrowserRouter, RouterProvider } from 'react-router';
-import { WORKBENCH_PATH } from '../contracts/host-http.js';
+import { WORKBENCH_PATH } from '@dsh-workbench/workbench-contracts/host-http';
 import { ApiProvider } from './api/hooks.js';
 import type { ApiRuntime } from './api/runtime.js';
 import { appRoutes } from './routes.js';

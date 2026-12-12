@@ -1,4 +1,4 @@
-import type { ArchitectureWorkScopeV1 } from '../../../contracts/architecture-search.js';
+import type { ArchitectureWorkScopeV1 } from '@dsh-workbench/workbench-contracts/architecture-search';
 import { FullPageLink } from '../FullPageLink/index.js';
 import { Seg } from '../Seg/index.js';
 

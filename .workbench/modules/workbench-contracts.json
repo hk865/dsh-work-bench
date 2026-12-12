@@ -1,0 +1,18 @@
+{
+  "dependsOn": [],
+  "id": "workbench-contracts",
+  "interfaces": [
+    {
+      "description": "定义浏览器与服务端共享的领域类型、传输契约、提示词与纯校验函数。",
+      "id": "index",
+      "paths": [
+        "packages/workbench-contracts/src/index.ts"
+      ]
+    }
+  ],
+  "name": "Workbench Contracts",
+  "paths": [
+    "packages/workbench-contracts"
+  ],
+  "responsibility": "定义浏览器与服务端共享的领域类型、传输契约、提示词与纯校验函数。"
+}

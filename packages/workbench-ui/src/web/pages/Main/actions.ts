@@ -4,8 +4,8 @@
  * card's hooks; the Goal bar's are the Goal bar's; the folded check notice's 撤回 (W24) is `useWithdrawCheck`. Failure
  * words come from `api/error-text.ts` as boot.ts wrote them; a success reads the project again.
  */
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { QueryJobRef, QueryRunRef } from '../../../contracts/query-job.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { QueryJobRef, QueryRunRef } from '@dsh-workbench/workbench-contracts/query-job';
 import { acceptedReply, type HostClient } from '../../api/client.js';
 import { writeTextOf } from '../../api/error-text.js';
 import { useCheckedWrite } from '../../api/hooks.js';

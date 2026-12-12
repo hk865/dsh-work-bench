@@ -1,4 +1,4 @@
-import type { CoreScope } from '../../../contracts/host-http.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
 import { useCoreQuery } from '../../api/hooks.js';
 import { Icon } from '../Icon/index.js';
 

@@ -1,3 +1,4 @@
+import { isBuiltin } from 'node:module';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,7 @@ function noNodeBuiltins(): Plugin {
     name: 'no-node-builtins',
     enforce: 'pre',
     resolveId(source, importer) {
-      if (source.startsWith('node:')) {
+      if (isBuiltin(source) || source.startsWith('node:')) {
         throw new Error(`browser bundle imports ${source} (from ${importer ?? '?'})`);
       }
       return null;

@@ -1,6 +1,6 @@
 import { createContext, Fragment, useContext, type ReactNode } from 'react';
-import type { CoreScope } from '../../../contracts/host-http.js';
-import type { RunRef } from '../../../contracts/dispatch.js';
+import type { CoreScope } from '@dsh-workbench/workbench-contracts/host-http';
+import type { RunRef } from '@dsh-workbench/workbench-contracts/dispatch';
 import type { MainRunStepStop, MainRunSteps } from '../../view-model/main.js';
 import { ReadColumn } from '../AppShell/index.js';
 import { AgentProse } from '../Conversation/index.js';
