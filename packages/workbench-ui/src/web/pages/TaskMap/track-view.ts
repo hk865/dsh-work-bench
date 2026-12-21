@@ -132,6 +132,11 @@ export function trackRows(I: TrackRowInput, frozen: { current: Frozen }): TrackR
     const byRank = units.slice().sort((p, q) => at(p) - at(q));
     const p = byRank.find(actAt) ?? byRank.find((u) => (u.first ?? Infinity) <= tCur && tCur <= (u.end ?? -Infinity)) ?? byRank[0]!;
     const others = units.filter((u) => u !== p);
+    if (others.length === 1) {
+      const other = others[0]!;
+      const suffix = (other.end ?? 0) <= tCur ? '（已结束）' : '（在后）';
+      return p.short + ' + ' + other.short + suffix;
+    }
     const ended = others.filter((u) => (u.end ?? 0) <= tCur).length; const later = others.length - ended;
     const parts = [ended ? ended + ' 条已结束' : '', later ? later + ' 条在后' : ''].filter(Boolean);
     return p.short + (parts.length ? ' + ' + parts.join('、') : '');
@@ -188,7 +193,12 @@ export function trackRows(I: TrackRowInput, frozen: { current: Frozen }): TrackR
     if (g.packed) prow.forEach((pr) => lineRow(pr, true));
     else if (single && none) lineRow(gu, false, cell ? '这一小时没有活动' : '这段时间没有活动');
     else act.forEach((u) => lineRow([u], false));
-    if (quiet.length && !none) push({ ...blank, key: 'F:' + gk, kind: 'fold', h: 26, cls: 'lane wl-fold', name: '另 ' + quiet.length + ' ' + g.unit[0] + '这段时间没有活动', title: quiet.map((u) => u.name).join('、') });
+    if (quiet.length && !none) {
+      const quietNames = quiet.map((u) => u.name).join('、');
+      push({ ...blank, key: 'F:' + gk, kind: 'fold', h: 26, cls: 'lane wl-fold',
+        name: '另 ' + quiet.length + ' ' + g.unit[0] + '这段时间没有活动' + (quiet.length <= 2 && quietNames ? '（' + quietNames + '）' : ''),
+        title: quietNames });
+    }
   }
   if (attn && !visible.length) push({ ...blank, key: 'F:attn', kind: 'fold', h: 26, cls: 'lane wl-fold', name: by === 'task' ? '没有需要关注的任务' : '没有需要关注的工作线', title: '需要你决定、失败、受阻或待核对的都没有' });
   const archCount = I.time?.archivedCount ?? null;

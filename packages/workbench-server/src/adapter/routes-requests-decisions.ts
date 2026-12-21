@@ -17,6 +17,7 @@ import type { AdapterRouteContext } from './route-context.js';
 import {
   asRec,
   asStr,
+  mapEpicToDisplayPhase,
   okCommitted,
   okReady,
   presetSessionId,
@@ -187,14 +188,19 @@ export async function handleRequestsDecisionsRoute(
         const epics = ctx.listEpicsForWorkspace(ws);
         if (ctx.rolesEpic && epics.length > 0) {
           const targetEpic = (goalId ? epics.find((e) => e.id === goalId) : epics[0]) ?? epics[0]!;
-          const graph = projectEpicToTaskGraph(scope, targetEpic, ctx.collectGatesForEpic(targetEpic));
+          const epicGates = ctx.collectGatesForEpic(targetEpic);
+          const graph = projectEpicToTaskGraph(scope, targetEpic, epicGates);
           const gates = graph.tasks.filter((task) => task.definition.taskKind === 'gate').length;
+          const displayPhase = mapEpicToDisplayPhase(targetEpic, epicGates);
+          const goalPhaseWords: Record<string, string> = {
+            PLANNING: '规划中', RUNNING: '进行中', BLOCKED: '受阻', FAILED: '失败', COMPLETED: '已完成', CANCELLED: '已取消',
+          };
           const words: Record<string, string> = {
             active: '进行中', done: '已完成', pending: '待执行', blocked: '受阻', failed: '失败',
             verifying: '验证中', awaiting_decision: '待决定', draft: '草稿', ready: '就绪', awaiting_confirm: '待确认', cancelled: '已取消', paused: '已暂停',
           };
           const progress = targetEpic.nodes.map((n) => `${n.title}（${words[n.status] ?? '状态待确认'}）`).join('、');
-          replyAnswer = `当前目标「${targetEpic.title}」（${words[targetEpic.status] ?? '状态待确认'}），共 ${graph.tasks.length - gates} 个执行任务、${gates} 个质量门禁。` + (progress ? `最新进度：${progress}。` : '');
+          replyAnswer = `当前目标「${targetEpic.title}」（${goalPhaseWords[displayPhase] ?? words[targetEpic.status] ?? '状态待确认'}），共 ${graph.tasks.length - gates} 个执行任务、${gates} 个质量门禁。` + (progress ? `最新进度：${progress}。` : '');
         } else {
           const loaded = await ctx.loadCatalogSafe(ws);
           if (loaded?.status === 'ready') {

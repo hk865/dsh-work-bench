@@ -4,15 +4,17 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import type { EpicRecord, RolesEpicService } from '@dsh-workbench/roles-epic';
 import { WorkbenchHostAdapter } from '@dsh-workbench/workbench-server/adapter';
-import { projectWorkLinesList, projectEpicToGoalRow, projectEpicToGoalDisplay } from '@dsh-workbench/workbench-server/adapter/project-tasks';
+import { projectWorkLinesList, projectEpicToGoalRow, projectEpicToGoalDisplay, projectEpicToTaskGraph } from '@dsh-workbench/workbench-server/adapter/project-tasks';
 import { projectActivityForEpic } from '@dsh-workbench/workbench-server/adapter/project-activity';
 import { emptyDiffNoteOf } from '../src/web/components/AuxPanel/queries.js';
 import { adaptNav, goalCandidatesOf, railCardOf } from '../src/web/view-model/nav.js';
-import { adaptTaskMapTime, localShortAt } from '../src/web/view-model/task-map.js';
+import { adaptTaskMap, adaptTaskMapTime, localShortAt, type TaskMapHoverRead } from '../src/web/view-model/task-map.js';
 import { conversationOf, type MainRequestRead } from '../src/web/view-model/main.js';
 import { lineViewOf } from '../src/web/components/LineView/line-view.js';
 import { adaptDone, usageSectionOf, type DoneDeliveryRead, type DoneRunActivity } from '../src/web/view-model/done.js';
 import { runStepsHeadOf } from '../src/web/view-model/run-steps.js';
+import { trackModel, trackUnits, trackWindow, workLines } from '../src/web/maps/track.js';
+import { trackRows } from '../src/web/pages/TaskMap/track-view.js';
 
 const scope = { projectId: 'proj', workspaceId: 'ws' };
 const startedAt = '2026-12-12T07:09:00Z';
@@ -108,4 +110,67 @@ it('空 Diff 区分未提交和交付改动，只检查部分文件时说明范�
   expect(note).toContain('git show');
   expect(emptyDiffNoteOf({ list: null, diff: { ...diff, checkedFirst: 100 }, error: null })).toContain('前 100 个文件');
   expect(emptyDiffNoteOf({ list: null, diff: null, error: '读取失败' })).toBe('读取失败');
+});
+
+it('轨道合并行明确写出已结束工作线名称，且静默折叠行注明待命角色', () => {
+  const twoRoundEpic: EpicRecord = {
+    id: 'g-track', repoKey: scope.projectId, rootTicketId: null, title: '两轮探索', status: 'active', mode: 'execute',
+    contracts: [], createdAt: '2026-12-12T08:00:00Z', updatedAt: '2026-12-12T08:40:00Z',
+    nodes: [
+      { id: 't1', title: '第 1 轮（阶段 1）', status: 'done', dependsOn: [], ticketId: null,
+        assigneeRole: 'executor', sessionId: 'worker-r1', attempts: [
+          { runId: 'run-r1', attempt: 1, status: 'passed', sessionId: 'worker-r1', startedAt: '2026-12-12T08:05:00Z', finishedAt: '2026-12-12T08:10:00Z' },
+        ] },
+      { id: 't2', title: '第 2 轮（阶段 2）', status: 'failed', dependsOn: ['t1'], ticketId: null,
+        assigneeRole: 'executor', sessionId: 'worker-r2', attempts: [
+          { runId: 'run-r2', attempt: 1, status: 'failed', sessionId: 'worker-r2', startedAt: '2026-12-12T08:20:00Z', finishedAt: '2026-12-12T08:30:00Z' },
+        ] },
+    ],
+  };
+  const projected = projectWorkLinesList(scope, [twoRoundEpic], new Set());
+  const act = projectActivityForEpic({
+    scope, epic: twoRoundEpic, gateRuns: [], requests: [],
+    from: '2026-12-12T00:00:00Z', to: '2026-12-12T23:59:59Z',
+    recordedTotals: () => ({ steps: 10, edits: 0 }),
+  });
+  const time = adaptTaskMapTime([act.track], act.calendar, null, [...projected.list.rows, ...projected.archivedRows], '2026-12-12T08:45:00Z');
+  const std = new Map([
+    ['task:t1', { id: 'task:t1', name: '第 1 轮（阶段 1）', st: 'satisfied', why: '', stageId: null, reworkCap: null }],
+    ['task:t2', { id: 'task:t2', name: '第 2 轮（阶段 2）', st: 'failed', why: '', stageId: null, reworkCap: null }],
+  ]);
+  const M = trackModel(time);
+  const WL = workLines(time, M, std);
+  const U = trackUnits('role', WL, M, std, [], {});
+  const Wn = trackWindow(time, M, 'today', null, null);
+  const S = { map: new Map(), t: M.now, now: M.now, live: true };
+  const result = trackRows({
+    M, WL, U, Wn, S, std, time, by: 'role', full: true, tCur: M.now, win: 'today', day: null, cell: null,
+    st: { wlArch: true, wlAttn: false, wlClosed: {}, wlSel: null, wHover: null, sel: null, relHover: null, wlSort: 0 },
+  }, { current: null });
+  const execLineRow = result.rows.find((r) => r.kind === 'line' && r.group === 'executor');
+  const execFoldRow = result.rows.find((r) => r.kind === 'fold' && r.group === 'executor');
+  expect(execLineRow?.name).toBe('第 2 轮（阶段 2） + 第 1 轮（阶段 1）（已结束）');
+  expect(execFoldRow?.name).toContain('（执行者）');
+});
+
+it('adaptTaskMap 从 graph/hover 解析 duty_only 负责人为中文角色名', () => {
+  const goalRow = projectEpicToGoalRow(scope, epic, 1, [], 0);
+  const display = projectEpicToGoalDisplay(scope, epic, []);
+  const graph = projectEpicToTaskGraph(scope, epic, []);
+  const hover: TaskMapHoverRead = {
+    goalRef: { aggregateType: 'Goal', projectId: scope.projectId, goalId: epic.id },
+    groups: [],
+    tasks: [{
+      task: { projectId: scope.projectId, goalId: epic.id, taskId: 'task' },
+      owners: [{
+        key: { projectId: scope.projectId, sessionId: 'worker' },
+        duty: 'executor',
+        name: { source: 'duty_only', primary: 'executor', extraCount: 0, ordinal: null, tasks: [], goalRef: null, complete: true },
+      }],
+    }],
+    modules: [],
+    files: { availability: 'available', value: [], possiblyIncomplete: false, sourceCursor: null },
+  } as unknown as TaskMapHoverRead;
+  const adapted = adaptTaskMap({ goal: goalRow, ordinal: 1 }, graph, display, { hover });
+  expect(adapted.dag.owners['task']).toBe('执行者，第 2 次尝试');
 });

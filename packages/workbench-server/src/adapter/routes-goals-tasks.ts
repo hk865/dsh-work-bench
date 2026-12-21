@@ -53,6 +53,85 @@ function markAwaitingReview(rolesEpic: Exclude<AdapterRouteContext['rolesEpic'],
   rolesEpic.updateNodeStatus(epicId, nodeId, 'awaiting_decision');
 }
 
+const ANOMALY_CODE_LABELS: Record<string, string> = {
+  failed_redline: '触发红线失败',
+  compile_or_crash: '编译或运行崩溃',
+  test_failure: '测试未通过',
+  timeout: '执行超时',
+  gate_failed: '质量门禁未通过',
+  discarded: '结果未采纳',
+  watchdog_timeout: '巡检超时',
+  redline: '触发红线',
+};
+
+const REUSE_VERDICT_LABELS: Record<string, string> = {
+  discard: '结果未复用',
+  discarded: '结果未复用',
+  reusable: '可复用',
+  salvageable: '部分可复用',
+};
+
+function capSummaryText(text: string, maxLen = 120): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) return normalized;
+  return normalized.slice(0, maxLen - 1).trimEnd() + '…';
+}
+
+function replaceAnomalyCodes(text: string): string {
+  let out = text;
+  for (const [code, label] of Object.entries(ANOMALY_CODE_LABELS)) {
+    out = out.replace(new RegExp(`\\b${code}\\b`, 'g'), label);
+  }
+  return out;
+}
+
+/** 将原始异常状态码与嵌入 JSON 摘要整理为简短、可读的中文说明。 */
+export function summarizeAnomalyReason(raw: string | undefined): string {
+  const text = (raw ?? '').trim();
+  if (!text) return '异常中断';
+
+  const parts: string[] = [];
+  const pushPart = (value: string) => {
+    const cleaned = value.replace(/\s+/g, ' ').trim();
+    if (cleaned && !parts.includes(cleaned)) parts.push(cleaned);
+  };
+
+  const jsonStart = text.indexOf('{');
+  const jsonEnd = text.lastIndexOf('}');
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
+    const prefix = text.slice(0, jsonStart).trim();
+    if (prefix) pushPart(replaceAnomalyCodes(prefix));
+
+    const jsonSlice = text.slice(jsonStart, jsonEnd + 1);
+    try {
+      const parsed = asRec(JSON.parse(jsonSlice));
+      const category = asStr(parsed.failureCategory).trim();
+      if (category) {
+        pushPart(ANOMALY_CODE_LABELS[category] ?? category);
+      }
+      const reuse = asStr(parsed.reuseVerdict).trim();
+      if (reuse) {
+        pushPart(REUSE_VERDICT_LABELS[reuse] ?? `复用判定：${reuse}`);
+      }
+      for (const field of ['reason', 'summary', 'message'] as const) {
+        const msg = asStr(parsed[field]).trim();
+        if (msg) pushPart(replaceAnomalyCodes(msg));
+      }
+      if (Array.isArray(parsed.watchdogActions) && parsed.watchdogActions.length > 0) {
+        pushPart(`巡检动作 ${parsed.watchdogActions.length} 项`);
+      }
+      const suffix = text.slice(jsonEnd + 1).trim();
+      if (suffix) pushPart(replaceAnomalyCodes(suffix));
+      if (parts.length > 0) return capSummaryText(parts.join('；'));
+    } catch {
+      // JSON 非法或被截断时回退到纯文本码替换。
+    }
+  }
+
+  const fallback = replaceAnomalyCodes(text);
+  return capSummaryText(fallback || '异常中断');
+}
+
 /** 同一 `(epicId, nodeId)` 串行化提交/返工，防止并发覆盖。 */
 async function withNodeCommitLock<T>(
   ctx: AdapterRouteContext,
@@ -546,6 +625,10 @@ export async function handleGoalsTasksRoute(
           const recordedAt = lastFailed?.finishedAt ?? lastFailed?.startedAt ?? epic!.updatedAt;
           const sid = epicNode.sessionId || epicNode.lineRef || presetSessionId(dutyForRoleName(epicNode.assigneeRole));
           const claimPaths = epicNode.claimPaths ?? [];
+          const summary = summarizeAnomalyReason(epicNode.statusReason || lastFailed?.summary);
+          const lineTitle = epicNode.title.endsWith('）')
+            ? `${epicNode.title} · ${summary}`
+            : `${epicNode.title}（${summary}）`;
           return okReady({
             items: [
               {
@@ -560,9 +643,9 @@ export async function handleGoalsTasksRoute(
                 },
                 line: {
                   key: { projectId: scope.projectId, sessionId: sid },
-                  name: { primary: epicNode.statusReason || lastFailed?.summary || '异常中断' },
+                  name: { primary: lineTitle },
                 },
-                problem: epicNode.statusReason || lastFailed?.summary || null,
+                problem: summary,
                 pickedUpBy: null,
               },
             ],
@@ -686,20 +769,39 @@ export async function handleGoalsTasksRoute(
         return okReady({
           goalRef: makeGoalRef(scope.projectId, gid),
           groups: [],
-          tasks: (graph?.tasks ?? []).map((t) => ({
-            task: t.ref,
-            planRef: graph!.plan.ref,
-            title: t.definition.title,
-            phase: t.effectivePhase,
-            phaseCause: t.phaseCause ?? null,
-            disposition: t.disposition,
-            display: { neverRanTerminal: null, anomaly: null, attention: null },
-            module: t.definition.scope.kind === 'module'
-              ? { projectId: scope.projectId, moduleId: t.definition.scope.moduleRef }
-              : null,
-            owners: [],
-            participatedLines: { status: 'exact', value: 1 },
-          })),
+          tasks: (graph?.tasks ?? []).map((t) => {
+            const epicNode = epic?.nodes.find((n) => n.id === t.definition.taskId);
+            const duty = t.definition.taskKind === 'gate' ? 'reviewer' : dutyForRoleName(epicNode?.assigneeRole);
+            const sid = epicNode?.sessionId || epicNode?.lineRef || presetSessionId(duty);
+            return {
+              task: t.ref,
+              planRef: graph!.plan.ref,
+              title: t.definition.title,
+              phase: t.effectivePhase,
+              phaseCause: t.phaseCause ?? null,
+              disposition: t.disposition,
+              display: { neverRanTerminal: null, anomaly: null, attention: null },
+              module: t.definition.scope.kind === 'module'
+                ? { projectId: scope.projectId, moduleId: t.definition.scope.moduleRef }
+                : null,
+              owners: [
+                {
+                  key: { projectId: scope.projectId, sessionId: sid },
+                  duty,
+                  name: {
+                    source: 'duty_only',
+                    primary: duty,
+                    extraCount: 0,
+                    ordinal: null,
+                    tasks: [],
+                    goalRef: makeGoalRef(scope.projectId, gid),
+                    complete: true,
+                  },
+                },
+              ],
+              participatedLines: { status: 'exact', value: 1 },
+            };
+          }),
           modules: (loaded?.modules ?? []).map((m) => ({
             module: { projectId: scope.projectId, moduleId: m.id },
             parent: null,

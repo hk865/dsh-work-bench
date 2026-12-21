@@ -413,3 +413,64 @@ it('真实笔记的漂移、损坏、对账与归档反映在文件和路由读�
     db.close();
   }
 });
+
+it('失败态目标下秘书摘要、异常锚点与悬停负责人口径一致', async () => {
+  const dag = new EpicDagService();
+  try {
+    const epic = dag.createEpic({
+      repoKey: root,
+      title: '探索失败态回归',
+      nodes: [
+        { id: 't1', title: '第 1 轮（阶段 1）', assigneeRole: 'executor', dependsOn: [] },
+        { id: 't2', title: '第 2 轮（阶段 2）', assigneeRole: 'executor', dependsOn: ['t1'] },
+      ],
+    });
+    dag.confirmEpic(epic.id);
+    dag.updateNodeStatus(epic.id, 't1', 'done');
+    dag.updateNodeStatus(epic.id, 't2', 'failed', {
+      statusReason: 'failed_redline\n{"failureCategory":"compile_or_crash","reuseVerdict":"discard","watchdogActions":["steer:wrap_up"]}',
+    });
+    restart({ rolesEpic: dag as unknown as RolesEpicService });
+
+    const submitted = await value<{ requestRoot: { queryJobId: string } }>('requests/submit', {
+      text: '总结当前目标进度',
+      goalId: epic.id,
+    });
+    const readBack = await value<{ rounds: Array<{ answer: string }> }>('requests/read', submitted);
+    expect(readBack.rounds[0]?.answer).toContain('（失败）');
+    expect(readBack.rounds[0]?.answer).not.toContain('（进行中）');
+
+    const anomalies = await value<{
+      items: Array<{ line: { name: { primary: string } }; problem: string | null }>;
+    }>('graph/detail', {
+      goalRef: { projectId: scope.projectId, goalId: epic.id },
+      node: { kind: 'task', ref: { taskId: 't2' } },
+      section: 'anomalies',
+    });
+    expect(anomalies.items).toHaveLength(1);
+    const problem = anomalies.items[0]!.problem ?? '';
+    const linePrimary = anomalies.items[0]!.line.name.primary;
+    expect(problem).toContain('触发红线失败');
+    expect(problem).toContain('编译或运行崩溃');
+    expect(problem).toContain('巡检动作 1 项');
+    expect(problem).not.toContain('failed_redline');
+    expect(problem).not.toMatch(/[{}]/);
+    expect(linePrimary).not.toContain('failed_redline');
+    expect(linePrimary).not.toMatch(/[{}]/);
+
+    const hover = await value<{
+      tasks: Array<{ task: { taskId: string }; owners: Array<{ duty: string; name: { source: string; primary: string } }> }>;
+    }>('graph/hover', {
+      goalRef: { projectId: scope.projectId, goalId: epic.id },
+    });
+    const t2Hover = hover.tasks.find((t) => t.task.taskId === 't2');
+    expect(t2Hover?.owners).toEqual([
+      expect.objectContaining({
+        duty: 'executor',
+        name: expect.objectContaining({ source: 'duty_only', primary: 'executor' }),
+      }),
+    ]);
+  } finally {
+    dag.close();
+  }
+});

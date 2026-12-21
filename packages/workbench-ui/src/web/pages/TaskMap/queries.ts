@@ -406,9 +406,14 @@ export function useTaskMapReads(goalId: string | null, demand: TaskMapDemand): T
   (client, signal) => (trackOn ? readTrack(client, found, linesQ.data!, demand, signal) : Promise.resolve(null)));
   const detailId = withPlan ? demand.detailTaskId : null;
   const mapRow = detailId === null ? undefined : base?.tasks.find((t) => t.id === detailId);
-  const detailQ = usePageQuery<TaskMapNodeDetailData | null>(PAGE, { part: 'detail', ...key, task: detailId, review: String(cards?.nodeReview === true) },
-    (client, signal) => (has && graph !== null && base !== null && detailId !== null
-      ? readDetail(client, found, graph, detailId, { st: mapRow?.st ?? '', why: mapRow?.why ?? '' }, cards?.nodeReview === true, base, signal) : Promise.resolve(null)));
+  const detailReady = has && graph !== null && base !== null && detailId !== null;
+  const detailQ = usePageQuery<TaskMapNodeDetailData | null>(
+    PAGE,
+    { part: 'detail', ...key, task: detailId, ready: String(detailReady), review: String(cards?.nodeReview === true) },
+    (client, signal) => (detailReady
+      ? readDetail(client, found, graph, detailId, { st: mapRow?.st ?? '', why: mapRow?.why ?? '' }, cards?.nodeReview === true, base, signal)
+      : Promise.resolve(null)),
+  );
   const droppedOn = withPlan && demand.dropped && !!base && base.dag.dropped.length > 0;
   const droppedQ = usePageQuery<Record<string, string> | null>(PAGE, { part: 'dropped', ...key, on: String(droppedOn) }, async (client, signal) => {
     if (!droppedOn || !has || base === null) return null;
